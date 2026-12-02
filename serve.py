@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import io
 import json
 import os
@@ -98,6 +99,7 @@ RESPONSES_ONLY = re.compile(
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 DEFAULT_MAX_TURNS = 120
+DEFAULT_MAX_CONSECUTIVE_IMAGE_TURNS = 4
 DEFAULT_IMAGE_MAX_DIM = 1600
 MAX_IMAGE_PNG_BYTES = 1_500_000
 TOOL_RESULT_CHARS = 30_000
@@ -105,7 +107,21 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
-RETRY_WAITS = (5, 15, 30, 60, 120)
+DEFAULT_MAX_API_RETRIES = 3
+RETRY_BASE_DELAYS = (2.0, 5.0, 10.0)
+RETRY_WAITS = RETRY_BASE_DELAYS
+RETRYABLE_5XX_CODES = frozenset({500, 502, 503, 504, 520, 522, 524, 530})
+RETRYABLE_STATUS_CODES = frozenset({408, 409, 429}) | RETRYABLE_5XX_CODES
+RETRYABLE_EXC_NAMES = frozenset({
+    "APIConnectionError",
+    "APITimeoutError",
+    "ConnectError",
+    "ProtocolError",
+    "ReadError",
+    "RemoteDisconnected",
+    "RemoteProtocolError",
+    "WriteError",
+})
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
     r" tokens|prompt is too long|maximum prompt length"
@@ -165,16 +181,18 @@ bash (starts in {workdir}), read_file, view_image, write_file, edit_file, plus h
 (index_workspace, pin_invariant, verify_and_checkpoint, optimize_objective). The container has no internet access.{mcp}
 
 Scoring & Execution Protocol (s = 0.4 * p + 0.6 * G * O'):
-- Read the entire task and inspect workspace files (use index_workspace for multi-file directories) before choosing an approach.
-- Multimodal Drawings & Images: ALWAYS use `view_image` (with optional `crop=[x0, y0, x1, y1]` to zoom into schedule tables, \
-dimensions, notes, or legends) for any `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp` drawings or rendered PDF pages — NEVER write ASCII-art \
-pixel readers or `pgrid` scripts!
+- Structured-Data-First Inspection: Read the entire task and inspect structured/machine-readable workspace files FIRST via `bash` \
+or `index_workspace` (JSON, CSV, YAML, Python scripts, DXF, IFC, extracted PDF text, and existing stubs/checkers/validators) \
+BEFORE calling `view_image`.
+- Multimodal Drawings & Images: Reserve `view_image` (with optional `crop=[x0, y0, x1, y1]` to zoom into schedule tables, \
+dimensions, notes, or legends) for visual drawings/diagrams not available in text/structured files — NEVER write ASCII-art \
+pixel readers or `pgrid` scripts! Avoid spending consecutive turns on `view_image` without running `bash` or writing code.
 - Immediately call `pin_invariant` on key extracted numbers, dimensions, equipment ratings, safety factors, load factors, and code \
-clauses after viewing an image or reading specs so they survive visual eviction and context compaction.
+clauses after reading specs or viewing an image so they survive visual eviction and context compaction.
 - Do NOT write unrequested scratch files into {workdir} if the task asks you not to create extra files.
 - Phase 1 (G=1 Hard-Constraint Gate FIRST): Compute with python3 code (not by hand), verify units/equations/constraints, \
-write each required deliverable in the requested format early (aim for a verified G=1 deliverable by ~30% budget), and call \
-verify_and_checkpoint to persist a verified G=1 snapshot.
+write each required deliverable in the requested format early (aim for a verified G=1 candidate within the first ~10-12% of budget), \
+and call verify_and_checkpoint to persist a verified G=1 snapshot.
 - Phase 2 (O' -> 1 Optimization): Once G=1 is persisted, refine design objective O' toward 1.0 using code/SciPy or optimize_objective, \
 re-verifying G=1 at every step (any regression automatically rolls back to the last G=1 checkpoint).
 - Before finishing, open every deliverable to confirm it is complete and readable.
@@ -798,6 +816,9 @@ class Agent:
         state_dir: Path | None = None,
         max_turns: int | None = None,
         max_active_images: int | None = None,
+        max_consecutive_image_turns: int | None = None,
+        max_api_retries: int | None = None,
+        sleep_fn: Any = None,
     ) -> None:
         self.session = session
         self.model = model_name or os.environ.get("MODEL_NAME", MODEL)
@@ -829,6 +850,26 @@ class Agent:
                 else os.environ.get("MAX_ACTIVE_IMAGES", str(DEFAULT_MAX_ACTIVE_IMAGES))
             ),
         )
+        self.max_consecutive_image_turns = max(
+            0,
+            int(
+                max_consecutive_image_turns
+                if max_consecutive_image_turns is not None
+                else os.environ.get(
+                    "MAX_CONSECUTIVE_IMAGE_TURNS",
+                    str(DEFAULT_MAX_CONSECUTIVE_IMAGE_TURNS),
+                )
+            ),
+        )
+        self.max_api_retries = max(
+            0,
+            int(
+                max_api_retries
+                if max_api_retries is not None
+                else os.environ.get("MAX_API_RETRIES", str(DEFAULT_MAX_API_RETRIES))
+            ),
+        )
+        self._sleep = sleep_fn if sleep_fn is not None else asyncio.sleep
         self.start_time = time.monotonic()
 
         # Per-task serve-container scratch directory (never touches /app in task container)
@@ -859,7 +900,11 @@ class Agent:
         self.usage_totals = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
         self._pending_images: list[dict[str, Any]] = []
         self.has_deliverable_write = False
+        self.has_bash_exec = False
+        self.consecutive_image_turns = 0
         self._early_pacing_sent = False
+        self._pacing_25_sent = False
+        self._pacing_50_sent = False
         self._wrapup_pacing_sent = False
 
     def _append_user_steering(self, text: str) -> None:
@@ -874,34 +919,85 @@ class Agent:
                 return
         self.messages.append({"role": "user", "content": text})
 
-    def _maybe_inject_pacing(self, left: float | None, initial_budget: float | None) -> None:
-        """Inject 30% early-write G=1 and near-end wrap-up pacing nudges."""
-        early_turn = max(2, int(self.max_turns * 0.30))
-        time_30_pct = (
-            initial_budget is not None
-            and initial_budget > 0
-            and left is not None
-            and (initial_budget - left) >= 0.30 * initial_budget
-        )
-        if not self._early_pacing_sent and not self.has_deliverable_write and (
-            self.turn_counter >= early_turn or time_30_pct
-        ):
-            self._early_pacing_sent = True
-            self._append_user_steering(
-                "[PACING] You are 30% through budget with no deliverable written yet. "
-                "Write a clean, verified feasible G=1 deliverable NOW (early-write checkpoint) before optimizing O'!"
-            )
+    def _early_write_turn(self) -> int:
+        """Compute the initial G=1 early-write nudge turn (Turn 10 when MAX_TURNS=100)."""
+        base = min(10, max(5, int(self.max_turns * 0.12)))
+        return min(max(2, self.max_turns - 1), base) if self.max_turns >= 3 else 1
 
+    def _maybe_inject_pacing(self, left: float | None, initial_budget: float | None) -> None:
+        """Inject early-write G=1 nudges (Turn ~10/12%, 25%, 50%) and near-end wrap-up nudge."""
+        early_turn = self._early_write_turn()
         wrap_turn = max(2, self.max_turns - 5) if self.max_turns >= 7 else max(2, self.max_turns - 1)
+        followup_25_turn = max(early_turn + 1, int(self.max_turns * 0.25))
+        followup_50_turn = max(followup_25_turn + 1, int(self.max_turns * 0.50))
+
+        elapsed_ratio = (
+            (initial_budget - left) / initial_budget
+            if initial_budget is not None and initial_budget > 0 and left is not None
+            else 0.0
+        )
         time_wrap = (
             left is not None
             and left <= self.finish_margin + 60
             and (initial_budget is None or initial_budget > self.finish_margin + 120)
         )
-        if not self._wrapup_pacing_sent and (self.turn_counter >= wrap_turn or time_wrap):
+        wrapping_now = self.turn_counter >= wrap_turn or time_wrap
+
+        if not self.has_deliverable_write:
+            action_note = (
+                "no bash execution or deliverable write has occurred yet"
+                if not self.has_bash_exec
+                else "no deliverable has been written or verified yet"
+            )
+            if not self._early_pacing_sent and (self.turn_counter >= early_turn or elapsed_ratio >= 0.12):
+                self._early_pacing_sent = True
+                self._append_user_steering(
+                    f"[PACING] Early-write check (turn {self.turn_counter}/{self.max_turns}): {action_note}. "
+                    "Inspect structured workspace files via bash if needed, then write and verify a clean feasible "
+                    "G=1 candidate deliverable NOW (early-write checkpoint) before optimizing O'!"
+                )
+            elif (
+                self._early_pacing_sent
+                and not self._pacing_25_sent
+                and not self._wrapup_pacing_sent
+                and not wrapping_now
+                and (self.turn_counter >= followup_25_turn or elapsed_ratio >= 0.25)
+            ):
+                self._pacing_25_sent = True
+                self._append_user_steering(
+                    f"[PACING] 25% budget check (turn {self.turn_counter}/{self.max_turns}): {action_note}. "
+                    "Write and verify a working G=1 candidate deliverable immediately so your score floor is protected."
+                )
+            elif (
+                self._pacing_25_sent
+                and not self._pacing_50_sent
+                and not self._wrapup_pacing_sent
+                and not wrapping_now
+                and (self.turn_counter >= followup_50_turn or elapsed_ratio >= 0.50)
+            ):
+                self._pacing_50_sent = True
+                self._append_user_steering(
+                    f"[PACING] 50% budget check (turn {self.turn_counter}/{self.max_turns}): {action_note}. "
+                    "Stop exploring and write/verify a feasible G=1 deliverable immediately!"
+                )
+
+        if not self._wrapup_pacing_sent and wrapping_now:
             self._wrapup_pacing_sent = True
             self._append_user_steering(
                 "[WRAP-UP] Finalize and verify your deliverable on disk and finish cleanly."
+            )
+
+    def _maybe_inject_image_guard(self) -> None:
+        """Pause consecutive view_image loops and steer toward bash inspection + G=1 write."""
+        if (
+            self.max_consecutive_image_turns > 0
+            and self.consecutive_image_turns >= self.max_consecutive_image_turns
+        ):
+            self._append_user_steering(
+                f"[IMAGE-GUARD] You called view_image for {self.consecutive_image_turns} consecutive turns "
+                "without a non-image action. Pause image inspection now: inspect structured/machine-readable "
+                "workspace files (JSON, CSV, YAML, Python, DXF, IFC, PDF text, stubs/checkers) via bash, and "
+                "write/test a G=1 candidate deliverable immediately."
             )
 
     def _flush_pending_images(self) -> None:
@@ -983,6 +1079,7 @@ class Agent:
                     return await self.finish(f"Reached MAX_TURNS ({self.max_turns}).")
 
                 self._maybe_inject_pacing(left=left, initial_budget=initial_budget)
+                self._maybe_inject_image_guard()
 
                 try:
                     reply = await self.complete(head=head)
@@ -1028,6 +1125,10 @@ class Agent:
                 if left is not None:
                     self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
                 self._flush_pending_images()
+                if tool_names and all(tname == "view_image" for tname in tool_names):
+                    self.consecutive_image_turns += 1
+                elif tool_names:
+                    self.consecutive_image_turns = 0
                 self._emit_turn_telemetry(reply, tool_names)
                 if self.prompt_tokens > self.compact_at():
                     await self.compact()
@@ -1129,6 +1230,25 @@ class Agent:
             found.pop()
         return "\n\n".join(found)
 
+    def _retry_waits(self) -> list[float]:
+        """Return bounded exponential backoff delays for MAX_API_RETRIES attempts."""
+        waits: list[float] = []
+        for idx in range(self.max_api_retries):
+            if idx < len(RETRY_BASE_DELAYS):
+                waits.append(RETRY_BASE_DELAYS[idx])
+            else:
+                waits.append(min(60.0, RETRY_BASE_DELAYS[-1] * (2 ** (idx - len(RETRY_BASE_DELAYS) + 1))))
+        return waits
+
+    @staticmethod
+    def _extract_status_code(exc: BaseException) -> int | None:
+        raw = getattr(exc, "status_code", getattr(exc, "status", None))
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str) and raw.isdigit():
+            return int(raw)
+        return None
+
     async def complete(
         self,
         tool_choice: str = "auto",
@@ -1138,7 +1258,7 @@ class Agent:
         if self.client is None:
             raise RuntimeError("No LLM client available (install openai SDK or inject client).")
         reserve = self.finish_margin if reserve is None else reserve
-        waits = iter(RETRY_WAITS)
+        waits = iter(self._retry_waits())
         while True:
             try:
                 reply = await self.stream(self.messages, tool_choice, reserve, head)
@@ -1146,18 +1266,26 @@ class Agent:
                     raise StreamCut("the stream ended without a finish reason")
                 await self.record(reply)
                 return reply
-            except _APIStatusError as exc:
-                if exc.status_code == 400 and await self.remedy(str(exc)):
-                    continue
-                if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
-                    raise
-                failure: Exception = exc
+            except (CutOff, asyncio.CancelledError):
+                raise
             except StreamBadRequest as exc:
                 if await self.remedy(str(exc)):
                     continue
                 raise
-            except (_APIError, StreamCut) as exc:
+            except _APIStatusError as exc:
+                if exc.status_code == 400 and await self.remedy(str(exc)):
+                    continue
+                if exc.status_code not in RETRYABLE_STATUS_CODES and exc.status_code < 500:
+                    raise
+                failure: Exception = exc
+            except (_APIError, StreamCut, ConnectionError) as exc:
                 failure = exc
+            except Exception as exc:
+                status = self._extract_status_code(exc)
+                if status in RETRYABLE_STATUS_CODES or type(exc).__name__ in RETRYABLE_EXC_NAMES:
+                    failure = exc
+                else:
+                    raise
             wait = next(waits, None)
             if wait is None:
                 raise failure
@@ -1166,7 +1294,9 @@ class Agent:
                 await self.session.log(f"model call failed ({str(failure)[:300]}); no time left to wait {wait}s")
                 raise OutOfTime(str(failure)[:300]) from failure
             await self.session.log(f"model call failed ({str(failure)[:300]}); again in {wait}s")
-            await asyncio.sleep(wait)
+            sleep_res = self._sleep(wait)
+            if inspect.isawaitable(sleep_res):
+                await sleep_res
 
     async def remedy(self, error: str) -> bool:
         if CONTEXT_FULL.search(error):
@@ -1417,6 +1547,7 @@ class Agent:
         return path if path.startswith("/") else posixpath.join(self.session.workdir, path)
 
     async def bash(self, command: str, timeout_sec: int = 120) -> str:
+        self.has_bash_exec = True
         cap = int(self.session.limits.get("exec_timeout_sec") or 600)
         left = self.session.time_left()
         if left is not None:

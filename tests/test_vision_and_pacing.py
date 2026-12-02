@@ -49,9 +49,13 @@ async def _run_ws_agent(
     turns: list[Any],
     max_turns: int | None = None,
     max_active_images: int | None = None,
+    max_consecutive_image_turns: int | None = None,
+    max_api_retries: int | None = None,
+    sleep_fn: Any = None,
     agent_timeout_sec: int = 600,
-) -> tuple[_ScriptedClient, list[dict[str, Any]], serve.Agent]:
-    fake_client = _SnapshotClient(turns)
+    client: Any = None,
+) -> tuple[Any, list[dict[str, Any]], serve.Agent]:
+    fake_client = client if client is not None else _SnapshotClient(turns)
     captured_agent: list[serve.Agent] = []
 
     async def handler(session: taskbridge.Session) -> str:
@@ -62,6 +66,9 @@ async def _run_ws_agent(
             state_dir=state_dir,
             max_turns=max_turns,
             max_active_images=max_active_images,
+            max_consecutive_image_turns=max_consecutive_image_turns,
+            max_api_retries=max_api_retries,
+            sleep_fn=sleep_fn,
         )
         captured_agent.append(agent)
         return await agent.run()
@@ -285,12 +292,12 @@ async def test_crystal_image_eviction_keeps_newest_n(tmp_path: Path, monkeypatch
 async def test_max_turns_cap_pacing_nudges_and_telemetry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify MAX_TURNS hard stop, 30% early-write G=1 pacing nudge, wrap-up nudge, and telemetry."""
+    """Verify MAX_TURNS hard stop, early-write G=1 pacing nudge, wrap-up nudge, and telemetry."""
     monkeypatch.setenv("MAX_TURNS", "10")
     workdir = tmp_path / "app"
     workdir.mkdir()
 
-    # 12 tool turns without ever writing a deliverable -> hits 30% nudge (turn 3), wrap-up (turn 5), hard stop (turn 10) + finish call
+    # 12 tool turns without ever writing a deliverable -> hits early-write nudge (turn 5), wrap-up (turn 5), hard stop (turn 10) + finish call
     turns = [_tool_turn(f"b{i}", "bash", {"command": "echo working"}) for i in range(1, 13)] + [
         _text_turn("Final summary at MAX_TURNS.")
     ]
@@ -304,10 +311,11 @@ async def test_max_turns_cap_pacing_nudges_and_telemetry(
     done_frames = [f for f in frames if f.get("type") == "done"]
     assert len(done_frames) == 1
 
-    # Inspect messages sent on turn 3 (30% of 10) and turn 5 (10 - 5)
+    # With MAX_TURNS=10, early_turn = min(10, max(5, int(10 * 0.12))) = 5 and wrap_turn = 5
     turn3_msgs = fake_client.chat.completions.calls[2]["messages"]
-    assert any("[PACING]" in str(m.get("content", "")) for m in turn3_msgs)
+    assert not any("[PACING]" in str(m.get("content", "")) for m in turn3_msgs)
     turn5_msgs = fake_client.chat.completions.calls[4]["messages"]
+    assert any("[PACING]" in str(m.get("content", "")) for m in turn5_msgs)
     assert any("[WRAP-UP]" in str(m.get("content", "")) for m in turn5_msgs)
 
     # Verify per-turn telemetry output on stderr
@@ -318,10 +326,10 @@ async def test_max_turns_cap_pacing_nudges_and_telemetry(
 
 
 @pytest.mark.asyncio
-async def test_early_write_suppresses_30pct_pacing_nudge(
+async def test_early_write_suppresses_pacing_nudge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """If a deliverable is written before 30% budget, the [PACING] warning is NOT injected."""
+    """If a deliverable is written before early_turn, the [PACING] warning is NOT injected."""
     monkeypatch.setenv("MAX_TURNS", "10")
     workdir = tmp_path / "app"
     workdir.mkdir()
@@ -330,9 +338,204 @@ async def test_early_write_suppresses_30pct_pacing_nudge(
         _tool_turn("w1", "write_file", {"path": "output/solution.py", "content": "print('G=1')\n"}),
         _tool_turn("b2", "bash", {"command": "echo step2"}),
         _tool_turn("b3", "bash", {"command": "echo step3"}),
+        _tool_turn("b4", "bash", {"command": "echo step4"}),
+        _tool_turn("b5", "bash", {"command": "echo step5"}),
         _text_turn("Completed early deliverable."),
     ]
     fake_client, _, agent = await _run_ws_agent(workdir, tmp_path / "state", turns)
     assert agent.has_deliverable_write is True
-    turn3_msgs = fake_client.chat.completions.calls[2]["messages"]
-    assert not any("[PACING]" in str(m.get("content", "")) for m in turn3_msgs)
+    turn5_msgs = fake_client.chat.completions.calls[4]["messages"]
+    assert not any("[PACING]" in str(m.get("content", "")) for m in turn5_msgs)
+
+
+@pytest.mark.asyncio
+async def test_early_turn10_pacing_and_followups_at_100_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At MAX_TURNS=100, initial [PACING] fires at Turn 10 and follow-ups fire at Turns 25 and 50."""
+    monkeypatch.setenv("MAX_TURNS", "100")
+    workdir = tmp_path / "app"
+    workdir.mkdir()
+
+    # 51 read_file/non-write turns so neither bash nor deliverable write occurs initially
+    (workdir / "notes.txt").write_text("spec\n", encoding="utf-8")
+    turns = [_tool_turn(f"r{i}", "read_file", {"path": "notes.txt"}) for i in range(1, 52)] + [
+        _text_turn("Done after 51 turns.")
+    ]
+    fake_client, _, agent = await _run_ws_agent(workdir, tmp_path / "state", turns)
+    assert agent.max_turns == 100
+
+    # Turn 9 has no pacing; Turn 10 has initial pacing
+    assert not any("[PACING]" in str(m.get("content", "")) for m in fake_client.chat.completions.calls[8]["messages"])
+    turn10_pacing = [
+        str(m.get("content", ""))
+        for m in fake_client.chat.completions.calls[9]["messages"]
+        if "[PACING]" in str(m.get("content", ""))
+    ]
+    assert len(turn10_pacing) == 1
+    assert "turn 10/100" in turn10_pacing[0]
+    assert "no bash execution or deliverable write" in turn10_pacing[0]
+
+    # Turn 25 adds 25% follow-up; Turn 50 adds 50% follow-up
+    turn25_pacing = [
+        str(m.get("content", ""))
+        for m in fake_client.chat.completions.calls[24]["messages"]
+        if "[PACING]" in str(m.get("content", ""))
+    ]
+    assert len(turn25_pacing) == 2
+    assert "25% budget check" in turn25_pacing[1]
+
+    turn50_pacing = [
+        str(m.get("content", ""))
+        for m in fake_client.chat.completions.calls[49]["messages"]
+        if "[PACING]" in str(m.get("content", ""))
+    ]
+    assert len(turn50_pacing) == 3
+    assert "50% budget check" in turn50_pacing[2]
+
+
+@pytest.mark.asyncio
+async def test_structured_first_prompt_and_consecutive_view_image_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify structured-data-first prompt and MAX_CONSECUTIVE_IMAGE_TURNS steering guard."""
+    assert "Structured-Data-First" in serve.SYSTEM
+    assert "BEFORE calling `view_image`" in serve.SYSTEM
+
+    monkeypatch.setenv("MAX_CONSECUTIVE_IMAGE_TURNS", "4")
+    workdir = tmp_path / "app"
+    workdir.mkdir()
+    (workdir / "plan.png").write_bytes(_make_image_bytes(320, 240, "PNG"))
+
+    # 4 consecutive view_image turns -> Turn 5 sees [IMAGE-GUARD]; Turn 5 runs bash (resets streak);
+    # Turns 6-7 view_image again -> streak is only 2, so Turn 7 does NOT re-trigger guard.
+    turns = [
+        _tool_turn("v1", "view_image", {"path": "plan.png"}),
+        _tool_turn("v2", "view_image", {"path": "plan.png"}),
+        _tool_turn("v3", "view_image", {"path": "plan.png"}),
+        _tool_turn("v4", "view_image", {"path": "plan.png"}),
+        _tool_turn("b5", "bash", {"command": "ls -la"}),
+        _tool_turn("v6", "view_image", {"path": "plan.png"}),
+        _tool_turn("v7", "view_image", {"path": "plan.png"}),
+        _text_turn("Finished after inspecting structured files."),
+    ]
+    fake_client, frames, agent = await _run_ws_agent(workdir, tmp_path / "state", turns)
+    assert any(f.get("type") == "done" for f in frames)
+    assert agent.max_consecutive_image_turns == 4
+    assert agent.has_bash_exec is True
+
+    # Turns 1..4 do not have [IMAGE-GUARD]
+    for idx in range(4):
+        assert not any("[IMAGE-GUARD]" in str(m.get("content", "")) for m in fake_client.chat.completions.calls[idx]["messages"])
+
+    # Turn 5 (after 4 consecutive view_image turns) receives [IMAGE-GUARD]
+    turn5_text = json.dumps(fake_client.chat.completions.calls[4]["messages"])
+    assert "[IMAGE-GUARD]" in turn5_text
+    assert "4 consecutive turns" in turn5_text
+    assert "G=1 candidate deliverable" in turn5_text
+
+    # After Turn 5 bash reset, Turn 7 (streak=2) should have no new [IMAGE-GUARD]
+    turn7_guard_count = json.dumps(fake_client.chat.completions.calls[6]["messages"]).count("[IMAGE-GUARD]")
+    assert turn7_guard_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retryable_5xx_530_and_connection_reset_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify bounded exponential backoff retry on 530/502 and ConnectionResetError with injectable sleep."""
+    monkeypatch.setenv("MAX_API_RETRIES", "3")
+    workdir = tmp_path / "app"
+    workdir.mkdir()
+
+    class _StatusErr(serve._APIStatusError):
+        def __init__(self, status_code: int, message: str = "upstream error") -> None:
+            Exception.__init__(self, message)
+            self.status_code = status_code
+            self.message = message
+
+    class _FlakyCompletions:
+        def __init__(self, outcomes: list[Any]) -> None:
+            self._outcomes = list(outcomes)
+            self.calls: list[dict[str, Any]] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            nxt = self._outcomes.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            from tests.test_protocol import _FakeStream
+
+            return _FakeStream(nxt)
+
+    class _FlakyClient:
+        def __init__(self, outcomes: list[Any]) -> None:
+            import types
+
+            self.chat = types.SimpleNamespace(completions=_FlakyCompletions(outcomes))
+
+    # 1. Transient 530 -> 502 -> ConnectionResetError -> 200 OK on 4th attempt
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    flaky_ok = _FlakyClient([
+        _StatusErr(530, "Cloudflare 530"),
+        _StatusErr(502, "Bad Gateway"),
+        ConnectionResetError("Connection reset by peer"),
+        _text_turn("Recovered after transient errors."),
+    ])
+    client_ok, frames_ok, _ = await _run_ws_agent(
+        workdir,
+        tmp_path / "state_ok",
+        turns=[],
+        sleep_fn=fake_sleep,
+        client=flaky_ok,
+    )
+    assert len(client_ok.chat.completions.calls) == 4
+    assert sleeps == [2.0, 5.0, 10.0]
+    done_ok = [f for f in frames_ok if f.get("type") == "done"]
+    assert len(done_ok) == 1
+    assert "Recovered" in done_ok[0]["final_message"]
+
+    # 2. Exhausting MAX_API_RETRIES=3 raises after 4 attempts (3 sleeps)
+    sleeps_fail: list[float] = []
+
+    async def fake_sleep_fail(delay: float) -> None:
+        sleeps_fail.append(delay)
+
+    flaky_exhaust = _FlakyClient([
+        _StatusErr(530, "Cloudflare 530 #1"),
+        _StatusErr(530, "Cloudflare 530 #2"),
+        _StatusErr(503, "Service Unavailable #3"),
+        _StatusErr(524, "Origin Timeout #4"),
+    ])
+    _, frames_err, _ = await _run_ws_agent(
+        workdir,
+        tmp_path / "state_err",
+        turns=[],
+        sleep_fn=fake_sleep_fail,
+        client=flaky_exhaust,
+    )
+    assert len(flaky_exhaust.chat.completions.calls) == 4
+    assert sleeps_fail == [2.0, 5.0, 10.0]
+    assert any(f.get("type") == "error" for f in frames_err)
+
+    # 3. Non-retryable 401 fails immediately with zero sleeps
+    sleeps_401: list[float] = []
+
+    async def fake_sleep_401(delay: float) -> None:
+        sleeps_401.append(delay)
+
+    client_401 = _FlakyClient([_StatusErr(401, "Unauthorized")])
+    _, frames_401, _ = await _run_ws_agent(
+        workdir,
+        tmp_path / "state_401",
+        turns=[],
+        sleep_fn=fake_sleep_401,
+        client=client_401,
+    )
+    assert len(client_401.chat.completions.calls) == 1
+    assert sleeps_401 == []
+    assert any(f.get("type") == "error" for f in frames_401)

@@ -292,3 +292,10 @@ def test_colab_ple_server_dry_run_vllm_and_ollama_overrides(capsys: pytest.Captu
     assert "Backend:  ollama" in out2
     assert "Model:    gpt-oss:20b" in out2
     assert "ollama serve" in out2
+    assert "--http-host-header localhost:4000" in out2
+    assert "--http-host-header localhost:8000" in out2
+    assert "Colab Keep-Alive" in out2
+
+    tunnels = colab_ple_server.build_tunnel_commands(gate_port=4123, upstream_port=8123)
+    assert "--http-host-header localhost:4123" in tunnels["cloudflared_quick"]
+    assert "--http-host-header localhost:8123" in tunnels["cloudflared_ollama"]

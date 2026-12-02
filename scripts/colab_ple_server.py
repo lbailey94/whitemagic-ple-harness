@@ -117,7 +117,14 @@ def build_tunnel_commands(
 ) -> dict[str, str]:
     """Return exact cloudflared and SSH reverse-tunnel commands."""
     return {
-        "cloudflared_quick": f"cloudflared tunnel --url http://127.0.0.1:{gate_port}",
+        "cloudflared_quick": (
+            f"cloudflared tunnel --url http://127.0.0.1:{gate_port} "
+            f"--http-host-header localhost:{gate_port}"
+        ),
+        "cloudflared_ollama": (
+            f"cloudflared tunnel --url http://127.0.0.1:{upstream_port} "
+            f"--http-host-header localhost:{upstream_port}"
+        ),
         "ssh_reverse": f"ssh -N -R {upstream_port}:127.0.0.1:{upstream_port} {ssh_target}",
         "ssh_reverse_gate": f"ssh -N -R {gate_port}:127.0.0.1:{gate_port} {ssh_target}",
     }
@@ -168,12 +175,18 @@ def print_bridge_instructions(
     print(f"UPSTREAM_URL=http://{host}:{port} GATE_PORT={gate_port} python3 scripts/local_auth_gate.py")
     print("\n--- 2. Tunnel Options (when GPU is remote / Colab) ---")
     print(f"Cloudflared:        {tunnels['cloudflared_quick']}")
+    if backend == "ollama":
+        print(f"Cloudflared Ollama: {tunnels['cloudflared_ollama']}")
     print(f"SSH Reverse (GPU):  {tunnels['ssh_reverse']}")
     print(f"SSH Reverse (Gate): {tunnels['ssh_reverse_gate']}")
     print("\n--- 3. Local Harbor Evaluation (run in google-research-ple) ---")
     for cmd in eval_cmds:
         print(cmd)
     print(f"\nDirect eval/run.py flag: eval/run.py --model-base-url http://localhost:{gate_port}/v1")
+    print("\n--- 4. Colab Keep-Alive (prevent ~35 min headless idle reap) ---")
+    print(
+        f"while true; do curl -fsS http://{host}:{port}/v1/models >/dev/null && date; sleep 300; done"
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
