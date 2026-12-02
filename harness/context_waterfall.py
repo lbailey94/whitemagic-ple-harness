@@ -377,3 +377,69 @@ class CrystalWaterfall:
         wf._span_seq = int(data.get("span_seq", len(wf._spans)))
         wf.pruned_lesson_ids = list(data.get("pruned_lesson_ids", []))
         return wf
+
+
+DEFAULT_MAX_ACTIVE_IMAGES = 3
+
+
+def _extract_image_label(content: list[Any], part_idx: int) -> str:
+    """Infer a concise human-readable label for an image_url block from its preceding text part."""
+    if part_idx > 0 and isinstance(content[part_idx - 1], dict) and content[part_idx - 1].get("type") == "text":
+        prev = str(content[part_idx - 1].get("text", "")).strip()
+        if prev.startswith("Image: "):
+            body = prev[len("Image: "):]
+            # Strip trailing size metadata like " (800x600, orig 1600x1200)"
+            idx = body.rfind(" (")
+            label = body[:idx] if idx > 0 else body
+            if label.strip():
+                return label.strip()
+        if prev:
+            return prev[:80]
+    return "image"
+
+
+def count_active_images(messages: list[dict[str, Any]]) -> int:
+    """Count active `image_url` blocks currently retained in chat messages."""
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    total += 1
+    return total
+
+
+def evict_old_images(
+    messages: list[dict[str, Any]],
+    max_active_images: int = DEFAULT_MAX_ACTIVE_IMAGES,
+) -> int:
+    """Crystal Image Eviction: retain only the newest `max_active_images` raw base64 payloads.
+
+    Older `image_url` blocks are replaced in place with a concise text placeholder reminding
+    the model that extracted values should already be pinned via `pin_invariant` (or can be
+    re-inspected via `view_image`). Guarantees O(1) vision token footprint across long runs.
+    """
+    keep = max(0, int(max_active_images))
+    locations: list[tuple[list[Any], int, str]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for idx, part in enumerate(content):
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                locations.append((content, idx, _extract_image_label(content, idx)))
+
+    evict_count = len(locations) - keep
+    if evict_count <= 0:
+        return 0
+
+    for content, idx, label in locations[:evict_count]:
+        content[idx] = {
+            "type": "text",
+            "text": (
+                f"[Evicted visual attachment: {label} — values should be in pinned invariants; "
+                "call view_image again if needed]"
+            ),
+        }
+    return evict_count

@@ -28,16 +28,26 @@ Integrates:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import tempfile
+import time
 import types
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+try:
+    from PIL import Image, ImageOps  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Pillow is installed via requirements.txt
+    Image = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
 
 try:
     import openai  # type: ignore[import-not-found]
@@ -47,7 +57,13 @@ except ImportError:  # pragma: no cover - allows offline unit testing without op
 import taskbridge
 from harness.code_mode import CodeSandbox
 from harness.config import ZDRViolationError
-from harness.context_waterfall import CrystalWaterfall, PinImmutabilityError
+from harness.context_waterfall import (
+    DEFAULT_MAX_ACTIVE_IMAGES,
+    CrystalWaterfall,
+    PinImmutabilityError,
+    count_active_images,
+    evict_old_images,
+)
 from harness.optimizer import ObjectiveOptimizer
 from harness.planner import EngineeringPlanner, build_remote_index_command
 from harness.receipts import build_receipt, write_receipt
@@ -81,6 +97,9 @@ RESPONSES_ONLY = re.compile(
 )
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+DEFAULT_MAX_TURNS = 120
+DEFAULT_IMAGE_MAX_DIM = 1600
+MAX_IMAGE_PNG_BYTES = 1_500_000
 TOOL_RESULT_CHARS = 30_000
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
@@ -142,19 +161,24 @@ _DISALLOWED_ZDR_PATTERNS = (
 _SAFE_PROXY_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 
 SYSTEM = """You are an expert engineering agent working on a task in a Linux container. Your tools act inside it: \
-bash (starts in {workdir}), read_file, write_file, edit_file, plus harness verification/indexing tools \
+bash (starts in {workdir}), read_file, view_image, write_file, edit_file, plus harness verification/indexing tools \
 (index_workspace, pin_invariant, verify_and_checkpoint, optimize_objective). The container has no internet access.{mcp}
 
 Scoring & Execution Protocol (s = 0.4 * p + 0.6 * G * O'):
 - Read the entire task and inspect workspace files (use index_workspace for multi-file directories) before choosing an approach.
-- Pin immutable units, safety factors, load factors, and code clauses with pin_invariant so they survive compaction.
+- Multimodal Drawings & Images: ALWAYS use `view_image` (with optional `crop=[x0, y0, x1, y1]` to zoom into schedule tables, \
+dimensions, notes, or legends) for any `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp` drawings or rendered PDF pages — NEVER write ASCII-art \
+pixel readers or `pgrid` scripts!
+- Immediately call `pin_invariant` on key extracted numbers, dimensions, equipment ratings, safety factors, load factors, and code \
+clauses after viewing an image or reading specs so they survive visual eviction and context compaction.
 - Do NOT write unrequested scratch files into {workdir} if the task asks you not to create extra files.
 - Phase 1 (G=1 Hard-Constraint Gate FIRST): Compute with python3 code (not by hand), verify units/equations/constraints, \
-write each required deliverable in the requested format early, and call verify_and_checkpoint to persist a verified G=1 snapshot.
+write each required deliverable in the requested format early (aim for a verified G=1 deliverable by ~30% budget), and call \
+verify_and_checkpoint to persist a verified G=1 snapshot.
 - Phase 2 (O' -> 1 Optimization): Once G=1 is persisted, refine design objective O' toward 1.0 using code/SciPy or optimize_objective, \
 re-verifying G=1 at every step (any regression automatically rolls back to the last G=1 checkpoint).
 - Before finishing, open every deliverable to confirm it is complete and readable.
-- You have about {minutes} minutes in total; remaining time is shown after tool outputs.
+- You have about {minutes} minutes in total (and at most {max_turns} turns); remaining time is shown after tool outputs.
 
 {plan}
 
@@ -233,7 +257,27 @@ TOOLS = [
         command={"type": "string"},
         timeout_sec={"type": "integer", "description": "Stop command after N seconds (default 120)."},
     ),
-    tool("read_file", "Read a text file from the task container.", ["path"], path={"type": "string"}),
+    tool(
+        "read_file",
+        "Read a text file from the task container (auto-detects and attaches image files if binary PNG/JPEG/GIF/WEBP).",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "view_image",
+        "Inspect an image file (PNG, JPEG, GIF, WEBP, or PDF page) visually. Supports optional crop=[x0, y0, x1, y1] "
+        "(normalized 0.0..1.0 floats OR pixel coordinates > 1) to zoom into schedule tables, legends, or fine print.",
+        ["path"],
+        path={"type": "string", "description": "Path to the image (or PDF) file in the task container."},
+        crop={
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Optional [x0, y0, x1, y1] bounding box (normalized 0.0..1.0 or pixel coords > 1).",
+        },
+        max_dim={"type": "integer", "description": "Maximum width or height in pixels after downscaling (default 1600)."},
+        detail={"type": "string", "enum": ["low", "high", "auto"], "description": "Vision detail mode (default 'high')."},
+        page={"type": "integer", "description": "1-based page number if path is a PDF (default 1)."},
+    ),
     tool(
         "write_file",
         "Create or overwrite a file in the task container; parent directories are created.",
@@ -427,6 +471,112 @@ def marked(messages: list[dict[str, Any]], model_name: str = "") -> list[dict[st
     return out
 
 
+def detect_image_mime(data: bytes) -> str | None:
+    """Detect supported raster image MIME type from raw magic bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")) or data.startswith(b"GIF8"):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _resolve_crop_box(crop: Any, width: int, height: int) -> tuple[int, int, int, int]:
+    """Parse normalized (0..1) or pixel (>1) [x0, y0, x1, y1] crop coordinates."""
+    if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+        raise ValueError("crop must be a 4-element list [x0, y0, x1, y1]")
+    vals: list[float] = []
+    for v in crop:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("crop coordinates must be numeric")
+        vals.append(float(v))
+    is_normalized = all(0.0 <= v <= 1.0 for v in vals)
+    if is_normalized:
+        px0 = int(round(vals[0] * width))
+        py0 = int(round(vals[1] * height))
+        px1 = int(round(vals[2] * width))
+        py1 = int(round(vals[3] * height))
+    else:
+        px0 = int(round(vals[0]))
+        py0 = int(round(vals[1]))
+        px1 = int(round(vals[2]))
+        py1 = int(round(vals[3]))
+    px0 = max(0, min(px0, width))
+    px1 = max(0, min(px1, width))
+    py0 = max(0, min(py0, height))
+    py1 = max(0, min(py1, height))
+    if px1 <= px0 or py1 <= py0:
+        raise ValueError(f"invalid or empty crop box {crop!r} for image dimensions {width}x{height}")
+    return (px0, py0, px1, py1)
+
+
+def process_image_bytes(
+    data: bytes,
+    crop: list[float | int] | None = None,
+    max_dim: int = DEFAULT_IMAGE_MAX_DIM,
+) -> dict[str, Any]:
+    """Crop, downscale, and encode image bytes as compact PNG/JPEG data URL via Pillow."""
+    if Image is None:
+        raise RuntimeError("Pillow is required on the serve side for multimodal image inspection.")
+    with Image.open(io.BytesIO(data)) as opened:
+        img = ImageOps.exif_transpose(opened) if ImageOps is not None else opened
+        img.load()
+        orig_w, orig_h = img.size
+        applied_crop: list[int] | None = None
+        if crop is not None:
+            box = _resolve_crop_box(crop, orig_w, orig_h)
+            img = img.crop(box)
+            applied_crop = list(box)
+
+        dim_cap = max(64, int(max_dim))
+        cur_w, cur_h = img.size
+        if max(cur_w, cur_h) > dim_cap:
+            scale = dim_cap / float(max(cur_w, cur_h))
+            new_w = max(1, int(round(cur_w * scale)))
+            new_h = max(1, int(round(cur_h * scale)))
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            img = img.resize((new_w, new_h), resampling)
+
+        sent_w, sent_h = img.size
+        if img.mode == "P":
+            img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+        elif img.mode not in ("RGB", "RGBA", "L", "LA"):
+            img = img.convert("RGB")
+
+        png_buf = io.BytesIO()
+        img.save(png_buf, format="PNG", optimize=True)
+        raw_out = png_buf.getvalue()
+        out_mime = "image/png"
+
+        if len(raw_out) > MAX_IMAGE_PNG_BYTES:
+            if img.mode in ("RGBA", "LA"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                alpha = img.split()[-1]
+                bg.paste(img.convert("RGB"), mask=alpha)
+                rgb_img = bg
+            else:
+                rgb_img = img.convert("RGB")
+            jpg_buf = io.BytesIO()
+            rgb_img.save(jpg_buf, format="JPEG", quality=85, optimize=True)
+            jpg_bytes = jpg_buf.getvalue()
+            if len(jpg_bytes) < len(raw_out):
+                raw_out = jpg_bytes
+                out_mime = "image/jpeg"
+
+    b64 = base64.b64encode(raw_out).decode("ascii")
+    return {
+        "data_url": f"data:{out_mime};base64,{b64}",
+        "mime": out_mime,
+        "orig_size": [orig_w, orig_h],
+        "sent_size": [sent_w, sent_h],
+        "crop": applied_crop,
+        "encoded_bytes": len(raw_out),
+    }
+
+
 def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert Chat Completions history to Responses API input items."""
     items = []
@@ -434,7 +584,24 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if m["role"] == "tool":
             items.append({"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]})
         elif m["role"] != "assistant":
-            items.append({"role": m["role"], "content": m["content"]})
+            content = m["content"]
+            if isinstance(content, list):
+                converted = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text":
+                        converted.append({"type": "input_text", "text": part.get("text", "")})
+                    elif part.get("type") == "image_url":
+                        img_info = part.get("image_url") or {}
+                        converted.append({
+                            "type": "input_image",
+                            "image_url": img_info.get("url", ""),
+                            **({"detail": img_info["detail"]} if img_info.get("detail") else {}),
+                        })
+                items.append({"role": m["role"], "content": converted})
+            else:
+                items.append({"role": m["role"], "content": content})
         elif "output_items" in m:
             calls = iter(m.get("tool_calls") or [])
             for item in m["output_items"]:
@@ -629,6 +796,8 @@ class Agent:
         client: Any = None,
         model_name: str | None = None,
         state_dir: Path | None = None,
+        max_turns: int | None = None,
+        max_active_images: int | None = None,
     ) -> None:
         self.session = session
         self.model = model_name or os.environ.get("MODEL_NAME", MODEL)
@@ -648,6 +817,19 @@ class Agent:
         self.effort = {"reasoning_effort": effort} if effort else {}
         self.responses = self.model.lower().startswith(RESPONSES_MODELS)
         self.finish_margin = FINISH_MARGIN_SEC
+        self.max_turns = max(
+            1,
+            int(max_turns if max_turns is not None else os.environ.get("MAX_TURNS", str(DEFAULT_MAX_TURNS))),
+        )
+        self.max_active_images = max(
+            0,
+            int(
+                max_active_images
+                if max_active_images is not None
+                else os.environ.get("MAX_ACTIVE_IMAGES", str(DEFAULT_MAX_ACTIVE_IMAGES))
+            ),
+        )
+        self.start_time = time.monotonic()
 
         # Per-task serve-container scratch directory (never touches /app in task container)
         task_id = str(session.task.get("session") or "default")
@@ -675,11 +857,102 @@ class Agent:
         self.last_verification: dict[str, Any] = {}
         self.g1_container_snapshot: dict[str, bytes] = {}
         self.usage_totals = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+        self._pending_images: list[dict[str, Any]] = []
+        self.has_deliverable_write = False
+        self._early_pacing_sent = False
+        self._wrapup_pacing_sent = False
+
+    def _append_user_steering(self, text: str) -> None:
+        """Append steering text without creating consecutive user messages."""
+        if self.messages and self.messages[-1].get("role") == "user":
+            content = self.messages[-1].get("content")
+            if isinstance(content, list):
+                content.append({"type": "text", "text": text})
+                return
+            if isinstance(content, str):
+                self.messages[-1]["content"] = f"{content}\n\n{text}" if content else text
+                return
+        self.messages.append({"role": "user", "content": text})
+
+    def _maybe_inject_pacing(self, left: float | None, initial_budget: float | None) -> None:
+        """Inject 30% early-write G=1 and near-end wrap-up pacing nudges."""
+        early_turn = max(2, int(self.max_turns * 0.30))
+        time_30_pct = (
+            initial_budget is not None
+            and initial_budget > 0
+            and left is not None
+            and (initial_budget - left) >= 0.30 * initial_budget
+        )
+        if not self._early_pacing_sent and not self.has_deliverable_write and (
+            self.turn_counter >= early_turn or time_30_pct
+        ):
+            self._early_pacing_sent = True
+            self._append_user_steering(
+                "[PACING] You are 30% through budget with no deliverable written yet. "
+                "Write a clean, verified feasible G=1 deliverable NOW (early-write checkpoint) before optimizing O'!"
+            )
+
+        wrap_turn = max(2, self.max_turns - 5) if self.max_turns >= 7 else max(2, self.max_turns - 1)
+        time_wrap = (
+            left is not None
+            and left <= self.finish_margin + 60
+            and (initial_budget is None or initial_budget > self.finish_margin + 120)
+        )
+        if not self._wrapup_pacing_sent and (self.turn_counter >= wrap_turn or time_wrap):
+            self._wrapup_pacing_sent = True
+            self._append_user_steering(
+                "[WRAP-UP] Finalize and verify your deliverable on disk and finish cleanly."
+            )
+
+    def _flush_pending_images(self) -> None:
+        """Append all queued visual attachments as ONE role='user' message after tool results."""
+        if not self._pending_images:
+            return
+        content_blocks: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": f"Visual attachment(s) from turn {self.turn_counter} ({len(self._pending_images)} image(s)):",
+            }
+        ]
+        for att in self._pending_images:
+            content_blocks.append({
+                "type": "text",
+                "text": (
+                    f"Image: {att['label']} "
+                    f"({att['sent_size'][0]}x{att['sent_size'][1]}, orig {att['orig_size'][0]}x{att['orig_size'][1]})"
+                ),
+            })
+            img_url_obj: dict[str, Any] = {"url": att["data_url"]}
+            if att.get("detail") in ("low", "high", "auto"):
+                img_url_obj["detail"] = att["detail"]
+            content_blocks.append({
+                "type": "image_url",
+                "image_url": img_url_obj,
+            })
+        self.messages.append({"role": "user", "content": content_blocks})
+        self._pending_images.clear()
+        evict_old_images(self.messages, max_active_images=self.max_active_images)
+
+    def _emit_turn_telemetry(self, reply: Reply, tool_names: list[str]) -> None:
+        """Emit concise unbuffered per-turn telemetry to stderr."""
+        elapsed = max(0.0, time.monotonic() - self.start_time)
+        in_tok = (reply.usage.prompt_tokens or 0) if reply.usage is not None else self.prompt_tokens
+        out_tok = (reply.usage.completion_tokens or 0) if reply.usage is not None else 0
+        imgs = count_active_images(self.messages)
+        tools_str = ",".join(tool_names)
+        print(
+            f"[wm-ple] turn={self.turn_counter}/{self.max_turns} "
+            f"elapsed={int(elapsed)}s in={in_tok} out={out_tok} imgs={imgs} tools=[{tools_str}]",
+            file=sys.stderr,
+            flush=True,
+        )
 
     async def run(self) -> str:
         try:
+            self.start_time = time.monotonic()
             mcp = await self.connect_mcp()
             left = self.session.time_left()
+            initial_budget = left
             self.finish_margin = FINISH_MARGIN_SEC if left is None else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
 
             dag = self.planner.build_plan({"task_id": self.task_id, "prompt": self.session.instruction})
@@ -693,6 +966,7 @@ class Agent:
                         workdir=self.session.workdir,
                         mcp=mcp,
                         minutes=int(left / 60) if left else "unlimited",
+                        max_turns=self.max_turns,
                         plan=plan_text,
                     ),
                 },
@@ -705,6 +979,11 @@ class Agent:
                 left = self.session.time_left()
                 if left is not None and left < self.finish_margin:
                     return await self.finish("Time is almost up.")
+                if self.turn_counter > self.max_turns:
+                    return await self.finish(f"Reached MAX_TURNS ({self.max_turns}).")
+
+                self._maybe_inject_pacing(left=left, initial_budget=initial_budget)
+
                 try:
                     reply = await self.complete(head=head)
                 except OutOfTime:
@@ -719,28 +998,27 @@ class Agent:
                 if text:
                     self.session.final_message = text
                 if not reply.calls:
+                    self._emit_turn_telemetry(reply, [])
                     if visible(reply.text) and reply.finish == "length":
                         nudges, head = 0, head + reply.text
-                        self.messages.append({
-                            "role": "user",
-                            "content": (
-                                f"Your reply was cut off at the {self.max_output}-token output limit. "
-                                "Continue where it stopped, and put long content in files with write_file."
-                            ),
-                        })
+                        self._append_user_steering(
+                            f"Your reply was cut off at the {self.max_output}-token output limit. "
+                            "Continue where it stopped, and put long content in files with write_file."
+                        )
                         continue
                     if visible(reply.text) or nudges >= 2:
                         await self._emit_receipt()
                         return text or self.session.final_message
                     nudges += 1
-                    self.messages.append({
-                        "role": "user",
-                        "content": "Continue the task; when done, answer with your summary of the deliverables.",
-                    })
+                    self._append_user_steering(
+                        "Continue the task; when done, answer with your summary of the deliverables."
+                    )
                     continue
 
                 nudges, head = 0, ""
+                tool_names: list[str] = []
                 for call, args in zip(reply.calls.values(), arguments):
+                    tool_names.append(call["name"])
                     result = await self.run_tool(call["name"], args) if isinstance(args, dict) else args
                     if reply.finish == "length" and isinstance(args, str):
                         result += f" Your reply hit the {self.max_output}-token output limit; write large files in parts."
@@ -749,6 +1027,8 @@ class Agent:
                 left = self.session.time_left()
                 if left is not None:
                     self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+                self._flush_pending_images()
+                self._emit_turn_telemetry(reply, tool_names)
                 if self.prompt_tokens > self.compact_at():
                     await self.compact()
         finally:
@@ -778,13 +1058,10 @@ class Agent:
         # Ensure container has verified G=1 snapshot if an interrupted step broke G=1
         if self.g1_container_snapshot and self.last_verification.get("score_breakdown", {}).get("G") == 0:
             await self._restore_container_g1()
-        self.messages.append({
-            "role": "user",
-            "content": (
-                f"{why} Stop working now and answer with your final summary: "
-                "what you delivered, where, and the key results."
-            ),
-        })
+        self._append_user_steering(
+            f"{why} Stop working now and answer with your final summary: "
+            "what you delivered, where, and the key results."
+        )
         left = self.session.time_left()
         reserve = 0 if left is None else left - max(5, taskbridge.time_share(left, 30))
         try:
@@ -986,6 +1263,7 @@ class Agent:
         reserve: float,
         head: str | None = None,
     ) -> Reply:
+        evict_old_images(messages, max_active_images=self.max_active_images)
         left = self.session.time_left()
         self.max_output = self.output_limit()
         reply = Reply()
@@ -1121,6 +1399,7 @@ class Agent:
             handler = {
                 "bash": self.bash,
                 "read_file": self.read_file,
+                "view_image": self.view_image,
                 "write_file": self.write_file,
                 "edit_file": self.edit_file,
                 "index_workspace": self.index_workspace,
@@ -1146,27 +1425,140 @@ class Agent:
         note = " (timed out)" if result.get("timed_out") else ""
         return f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
 
+    def _queue_image_attachment(
+        self,
+        cpath: str,
+        data: bytes,
+        crop: list[float | int] | None = None,
+        max_dim: int = DEFAULT_IMAGE_MAX_DIM,
+        detail: str = "high",
+        page: int | None = None,
+    ) -> dict[str, Any]:
+        meta = process_image_bytes(data, crop=crop, max_dim=max_dim)
+        label = cpath
+        if page is not None:
+            label = f"{label}#page={page}"
+        if meta["crop"] is not None:
+            label = f"{label} crop={meta['crop']}"
+        self._pending_images.append({
+            "label": label,
+            "data_url": meta["data_url"],
+            "orig_size": meta["orig_size"],
+            "sent_size": meta["sent_size"],
+            "crop": meta["crop"],
+            "mime": meta["mime"],
+            "detail": detail if detail in ("low", "high", "auto") else "high",
+        })
+        return meta
+
+    async def _render_pdf_page(self, cpath: str, page: int = 1) -> bytes:
+        page_num = max(1, int(page))
+        tmp_prefix = f"/tmp/wm_pdf_{os.getpid()}_{self.turn_counter}_{page_num}"
+        q_path = shlex.quote(cpath)
+        q_prefix = shlex.quote(tmp_prefix)
+        cmd = (
+            f"if command -v pdftoppm >/dev/null 2>&1; then "
+            f"pdftoppm -png -r 150 -f {page_num} -l {page_num} -singlefile {q_path} {q_prefix} "
+            f"&& test -f {q_prefix}.png && echo RENDER_OK; "
+            f"else echo NO_PDFTOPPM; fi"
+        )
+        res = await self.session.exec(cmd, timeout_sec=30)
+        out = res.get("output") or ""
+        png_path = f"{tmp_prefix}.png"
+        if "RENDER_OK" in out:
+            try:
+                return await self.session.read_file(png_path)
+            finally:
+                await self.session.exec(f"rm -f {shlex.quote(png_path)}", timeout_sec=10)
+        raise RuntimeError(
+            "PDF page rendering requires `pdftoppm` in the task container; "
+            "extract text/tables via bash (`pdftotext` / `pypdf`) instead."
+        )
+
+    async def view_image(
+        self,
+        path: str,
+        crop: list[float | int] | None = None,
+        max_dim: int = DEFAULT_IMAGE_MAX_DIM,
+        detail: str = "high",
+        page: int = 1,
+    ) -> str:
+        cpath = self.path(path)
+        data = await self.session.read_file(cpath)
+        rendered_page: int | None = None
+        if data.startswith(b"%PDF") or (detect_image_mime(data) is None and cpath.lower().endswith(".pdf")):
+            data = await self._render_pdf_page(cpath, page=page)
+            rendered_page = max(1, int(page))
+        elif detect_image_mime(data) is None:
+            raise ValueError(
+                f"{cpath} is not a supported image (PNG/JPEG/GIF/WEBP) or PDF; use read_file instead."
+            )
+        meta = self._queue_image_attachment(
+            cpath,
+            data,
+            crop=crop,
+            max_dim=max_dim,
+            detail=detail,
+            page=rendered_page,
+        )
+        return json.dumps({
+            "ok": True,
+            "path": cpath,
+            "orig_size": meta["orig_size"],
+            "sent_size": meta["sent_size"],
+            "crop": meta["crop"],
+            "mime": meta["mime"],
+            "hint": "Image attached below. Extract exact dimensions/values and pin them via pin_invariant.",
+        })
+
     async def read_file(self, path: str) -> str:
-        data = await self.session.read_file(self.path(path))
+        cpath = self.path(path)
+        data = await self.session.read_file(cpath)
+        mime = detect_image_mime(data)
+        if mime is not None:
+            meta = self._queue_image_attachment(cpath, data)
+            return json.dumps({
+                "ok": True,
+                "path": cpath,
+                "detected_image": mime,
+                "orig_size": meta["orig_size"],
+                "sent_size": meta["sent_size"],
+                "hint": (
+                    "Image auto-detected and attached below. Use view_image(path, crop=...) to zoom into "
+                    "schedule tables/fine print, and pin_invariant key extracted values."
+                ),
+            })
         if b"\0" in data[:8192]:
             return f"{path} is a binary file ({len(data)} bytes); inspect it with bash (python3, unzip -l, ...)"
         return data.decode("utf-8", "replace") or "(empty file)"
 
+    def _is_deliverable_path(self, raw_path: str, cpath: str) -> bool:
+        workdir_prefix = self.session.workdir.rstrip("/") + "/"
+        if cpath.startswith(workdir_prefix):
+            return True
+        return not raw_path.startswith("/tmp/") and not cpath.startswith("/tmp/")
+
     async def write_file(self, path: str, content: str, append: bool = False) -> str:
-        size = await self.session.write_file(self.path(path), content, append=bool(append))
+        cpath = self.path(path)
+        size = await self.session.write_file(cpath, content, append=bool(append))
+        if self._is_deliverable_path(path, cpath):
+            self.has_deliverable_write = True
         return f"{path} now holds {size} bytes"
 
     async def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
-        text = (await self.session.read_file(self.path(path))).decode("utf-8")
+        cpath = self.path(path)
+        text = (await self.session.read_file(cpath)).decode("utf-8")
         count = text.count(old_text) if old_text else 0
         if count == 0:
             return f"error: old_text was not found in {path}"
         if count > 1 and not replace_all:
             return f"error: old_text occurs {count} times in {path}; add context to make it unique, or set replace_all"
         await self.session.write_file(
-            self.path(path),
+            cpath,
             text.replace(old_text, new_text, -1 if replace_all else 1),
         )
+        if self._is_deliverable_path(path, cpath):
+            self.has_deliverable_write = True
         return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
     async def index_workspace(self, workdir: str | None = None, max_files: int = 200) -> str:
@@ -1249,6 +1641,7 @@ class Agent:
         self.last_deliverable = deliverable
 
         if g_final == 1:
+            self.has_deliverable_write = True
             ckpt = self.g1_checkpoint.persist_g1(
                 task_id=self.task_id,
                 deliverable=deliverable,
@@ -1326,6 +1719,12 @@ class Agent:
 
     async def compact(self, force: bool = False) -> bool:
         self.waterfall.compact(current_turn=self.turn_counter)
+        evicted_imgs = evict_old_images(self.messages, max_active_images=self.max_active_images)
+        if evicted_imgs:
+            await self.session.log(f"context: evicted {evicted_imgs} old visual attachment(s)")
+            self.prompt_tokens = self.estimate_prompt_tokens()
+            if not force and self.prompt_tokens <= self.compact_at():
+                return True
         unread = {id(m) for m in self.unread()}
         results = [(n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"]
         cuts, size = [], max(self.estimate_prompt_tokens(), self.prompt_tokens if force else 0)
