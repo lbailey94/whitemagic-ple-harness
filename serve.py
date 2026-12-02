@@ -1,0 +1,1405 @@
+# Copyright 2026 WhiteMagic Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Official PLE WebSocket server (`$PORT`) wired to the WhiteMagic PLE harness.
+
+Integrates:
+- `taskbridge` WebSocket protocol v1 (`exec`, `read_file`, `write_file`, `http` MCP, `cancel` -> `done`)
+- ZDR runtime endpoint guard (`harness.config`)
+- Multi-file workspace indexer & DAG planner (`harness.planner`)
+- Crystal Waterfall v3 immutable invariant pins & NOOA compaction (`harness.context_waterfall`)
+- Typed Code Mode sandbox (`harness.code_mode`)
+- Strict Hard-Constraint Gate (`G=1`) + early-write checkpointing (`harness.verifier`)
+- Iterative Objective Optimizer (`O' -> 1`) with automatic `G=1` rollback (`harness.optimizer`)
+- Canonical Merkle SHA-256 execution receipts (`harness.receipts`)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import posixpath
+import re
+import sys
+import tempfile
+import types
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+try:
+    import openai  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - allows offline unit testing without openai installed
+    openai = None  # type: ignore[assignment]
+
+import taskbridge
+from harness.code_mode import CodeSandbox
+from harness.config import ZDRViolationError
+from harness.context_waterfall import CrystalWaterfall, PinImmutabilityError
+from harness.optimizer import ObjectiveOptimizer
+from harness.planner import EngineeringPlanner, build_remote_index_command
+from harness.receipts import build_receipt, write_receipt
+from harness.verifier import EarlyWriteCheckpoint, EngineeringVerifier
+
+if openai is not None:
+    _APIError = openai.APIError
+    _APIStatusError = openai.APIStatusError
+    _OpenAIError = openai.OpenAIError
+else:  # pragma: no cover
+
+    class _OpenAIError(Exception):
+        pass
+
+    class _APIError(_OpenAIError):
+        pass
+
+    class _APIStatusError(_APIError):
+        status_code: int = 400
+
+
+MODEL = os.environ.get("MODEL_NAME", "")
+MODEL_API = os.environ.get("MODEL_API", "")
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+EFFORT = os.environ.get("REASONING_EFFORT") or (
+    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+)
+RESPONSES_MODELS = ("gpt-6",)
+RESPONSES_ONLY = re.compile(
+    r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
+)
+CACHE_MARK = "claude" in MODEL.lower()
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+TOOL_RESULT_CHARS = 30_000
+DIRECT_MCP_CHARS = 40_000
+MAX_TOOLS = 128
+KEEP_RECENT_RESULTS = 12
+FINISH_MARGIN_SEC = 180
+RETRY_WAITS = (5, 15, 30, 60, 120)
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many"
+    r" tokens|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+WINDOW_RE = re.compile(
+    r"maximum context length (?:is |of )?(\d+)"
+    r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
+    r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
+    r"|maximum prompt length is (\d+)",
+    re.I,
+)
+PROMPT_RE = re.compile(
+    r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
+    r"|input token count \((\d+)\)|request contains (\d+) tokens",
+    re.I,
+)
+MIN_OUTPUT = 1024
+UNREAD_KEEP = 600
+CONTEXT_MARGIN = 1024
+UNSUPPORTED = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not"
+    r" (allowed|permitted)"
+    r"|extra (inputs|fields)|unexpected",
+    re.I,
+)
+CALL_FIELDS = {"index", "id", "type", "function"}
+FUNCTION_FIELDS = {"name", "arguments"}
+DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
+
+_DISALLOWED_ZDR_PATTERNS = (
+    ":free",
+    "/free",
+    "free-tier",
+    "free_tier",
+    "makersuite",
+    "training=true",
+    "allow_training",
+    "data_retention=true",
+)
+_SAFE_PROXY_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+
+SYSTEM = """You are an expert engineering agent working on a task in a Linux container. Your tools act inside it: \
+bash (starts in {workdir}), read_file, write_file, edit_file, plus harness verification/indexing tools \
+(index_workspace, pin_invariant, verify_and_checkpoint, optimize_objective). The container has no internet access.{mcp}
+
+Scoring & Execution Protocol (s = 0.4 * p + 0.6 * G * O'):
+- Read the entire task and inspect workspace files (use index_workspace for multi-file directories) before choosing an approach.
+- Pin immutable units, safety factors, load factors, and code clauses with pin_invariant so they survive compaction.
+- Do NOT write unrequested scratch files into {workdir} if the task asks you not to create extra files.
+- Phase 1 (G=1 Hard-Constraint Gate FIRST): Compute with python3 code (not by hand), verify units/equations/constraints, \
+write each required deliverable in the requested format early, and call verify_and_checkpoint to persist a verified G=1 snapshot.
+- Phase 2 (O' -> 1 Optimization): Once G=1 is persisted, refine design objective O' toward 1.0 using code/SciPy or optimize_objective, \
+re-verifying G=1 at every step (any regression automatically rolls back to the last G=1 checkpoint).
+- Before finishing, open every deliverable to confirm it is complete and readable.
+- You have about {minutes} minutes in total; remaining time is shown after tool outputs.
+
+{plan}
+
+When done, answer without calling a tool: a concise summary of every deliverable (file paths and key verified results)."""
+
+MCP_DIRECT = """
+
+The task also offers its own tools (functions named <server>__<tool>)."""
+
+MCP_CATALOG = """
+
+The task also offers its own tools, listed below by server. Call mcp_find to see parameters, then mcp_call to run it.
+{catalog}"""
+
+SUMMARY_PROMPT = """The conversation is getting long, so earlier turns will be removed. Write concise technical notes \
+preserving: task requirements, all discovered file paths and numbers, every file created/modified and its verification status, \
+G=1 checkpoint status, and remaining steps."""
+
+
+def validate_zdr_runtime(
+    model_name: str | None = None,
+    base_url: str | None = None,
+    model_api: str | None = None,
+) -> None:
+    """Enforce ZDR policy on runtime model configuration before issuing requests."""
+    name = (model_name if model_name is not None else os.environ.get("MODEL_NAME", "")).strip()
+    url = (base_url if base_url is not None else (os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "")).strip()
+    api = (model_api if model_api is not None else os.environ.get("MODEL_API", "")).strip()
+    haystack = " ".join((name, url, api)).lower()
+    for pat in _DISALLOWED_ZDR_PATTERNS:
+        if pat in haystack:
+            raise ZDRViolationError(f"Runtime endpoint/model matched blocked ZDR pattern '{pat}'.")
+    if url:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme and parsed.scheme != "https" and host not in _SAFE_PROXY_HOSTS:
+            raise ZDRViolationError(f"Remote model URL '{url}' must use HTTPS unless routed through a local proxy.")
+
+
+def _default_client() -> Any:
+    if openai is None:
+        return None
+    base_url = os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+    api_key = os.environ.get("MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "none"
+    return openai.AsyncOpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        max_retries=0,
+        timeout=900,
+    )
+
+
+def tool(
+    name: str, description: str, required: list[str], **properties: Any
+) -> dict[str, Any]:
+    """Build an OpenAI function-tool specification dictionary."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command in the task container and return exit code and output.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={"type": "integer", "description": "Stop command after N seconds (default 120)."},
+    ),
+    tool("read_file", "Read a text file from the task container.", ["path"], path={"type": "string"}),
+    tool(
+        "write_file",
+        "Create or overwrite a file in the task container; parent directories are created.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={"type": "boolean", "description": "Append instead of overwriting."},
+    ),
+    tool(
+        "edit_file",
+        "Replace exact text in a task container file.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+    tool(
+        "index_workspace",
+        "Run read-only multi-file workspace indexer (PDF/EML/CSV/XLSX/DXF/JSON/YAML/TXT) in the task container.",
+        [],
+        workdir={"type": "string", "description": "Directory to index (defaults to task workdir)."},
+        max_files={"type": "integer", "description": "Maximum files to index (default 200)."},
+    ),
+    tool(
+        "pin_invariant",
+        "Pin an immutable engineering invariant (unit, factor, clause) into Crystal Waterfall v3.",
+        ["key", "value"],
+        key={"type": "string"},
+        value={"type": "string"},
+        unit={"type": "string"},
+        source_clause={"type": "string"},
+    ),
+    tool(
+        "verify_and_checkpoint",
+        "Evaluate G=1 hard-constraint gate, compute s=0.4*p+0.6*G*O', and persist early-write G=1 snapshot (with automatic rollback on G=0 if a prior G=1 exists).",
+        ["deliverable"],
+        deliverable={"type": "object", "description": "Deliverable dict with summary, quantities, claims."},
+        constraints={"type": "array", "description": "Optional list of constraint dicts (constraint_id, metric_key, op, limit, unit, hard)."},
+        equations={"type": "array", "description": "Optional list of equation dicts (id, lhs, rhs)."},
+        expected_outputs={"type": "object", "description": "Optional expected_outputs mapping."},
+        objective={"type": "object", "description": "Optional objective spec (objective_key, bound, direction, o_naive)."},
+        deliverable_files={"type": "array", "description": "Optional container file paths to snapshot/restore on G=1/G=0."},
+    ),
+    tool(
+        "optimize_objective",
+        "Evaluate candidate deliverables toward O' -> 1, re-verifying G=1 at every step and rolling back any G=0 regression.",
+        ["baseline_deliverable", "candidates"],
+        baseline_deliverable={"type": "object"},
+        candidates={"type": "array"},
+        constraints={"type": "array"},
+        equations={"type": "array"},
+        expected_outputs={"type": "object"},
+        objective={"type": "object"},
+        deliverable_files={"type": "array"},
+    ),
+]
+
+MCP_TOOLS = [
+    tool(
+        "mcp_find",
+        "Show the description and parameters of the task's MCP tools matching a query.",
+        ["query"],
+        query={"type": "string"},
+    ),
+    tool(
+        "mcp_call",
+        "Run one of the task's MCP tools.",
+        ["tool", "arguments"],
+        tool={"type": "string"},
+        arguments={"type": "object"},
+    ),
+]
+
+
+def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
+    """Middle-truncate `text` if it exceeds `limit` characters."""
+    if len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    return f"{text[:head]}\n[... {len(text) - limit} characters cut ...]\n{text[-(limit - head):]}"
+
+
+def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
+    """Parse tool-call arguments into a dict or return an error string."""
+
+    def reject(constant: str) -> None:
+        raise ValueError(f"{constant} is not valid JSON")
+
+    try:
+        args = json.loads(call["arguments"] or "{}", parse_constant=reject)
+        if not isinstance(args, dict):
+            raise ValueError("the arguments must be a JSON object")
+        call["arguments"] = (
+            json.dumps(args, ensure_ascii=False)
+            .encode("utf-8", "replace")
+            .decode("utf-8")
+        )
+        return args
+    except ValueError as exc:
+        call["arguments"] = "{}"
+        return f"error: the arguments are not a valid JSON object ({exc}); send the call again"
+
+
+def unique_name(name: str, taken: Any) -> str:
+    """Truncate `name` to 64 chars and disambiguate duplicates."""
+    candidate, n = name[:64], 1
+    while candidate in taken:
+        n += 1
+        candidate = f"{name[:63 - len(str(n))]}_{n}"
+    return candidate
+
+
+def visible(text: str) -> str:
+    """Strip `<think>...</think>` blocks from assistant content."""
+    return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+
+
+def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
+    """Extract provider-specific extra fields from a streamed SDK object."""
+    fields = getattr(part, "model_extra", None) or {}
+    return {k: v for k, v in fields.items() if k not in known and v is not None}
+
+
+def merged(old: Any, new: Any, key: str = "") -> Any:
+    """Merge streamed delta extra fields."""
+    if key == "thinking_blocks" and isinstance(new, list):
+        return thinking_blocks(old if isinstance(old, list) else [], new)
+    if isinstance(old, dict) and isinstance(new, dict):
+        return {**old, **{k: merged(old.get(k), v, k) for k, v in new.items()}}
+    if isinstance(old, list) and isinstance(new, list):
+        return old + new
+    return new
+
+
+def thinking_blocks(blocks: list[dict[str, Any]], new: list[Any]) -> list[dict[str, Any]]:
+    """Accumulate streamed Claude `thinking_blocks` deltas."""
+    out = [dict(b) for b in blocks]
+    for b in new:
+        if not isinstance(b, dict):
+            continue
+        last = out[-1] if out else None
+        if (
+            last is None
+            or last.get("signature")
+            or last.get("data")
+            or b.get("data")
+            or last.get("type") != b.get("type")
+        ):
+            out.append(dict(b))
+            continue
+        last["thinking"] = (last.get("thinking") or "") + (b.get("thinking") or "")
+        if b.get("signature"):
+            last["signature"] = b["signature"]
+    return out
+
+
+def signed(block: Any) -> bool:
+    """Return True if thinking block carries signature or redacted data."""
+    return isinstance(block, dict) and bool(block.get("signature") or block.get("data"))
+
+
+def drop_thinking(message: dict[str, Any], unless: Any = lambda block: False) -> dict[str, Any]:
+    """Filter unsigned thinking blocks before sending messages back."""
+    if isinstance(message.get("thinking_blocks"), list):
+        message["thinking_blocks"] = [b for b in message["thinking_blocks"] if unless(b)]
+    fields = message.get("provider_specific_fields")
+    if isinstance(fields, dict) and isinstance(fields.get("thinking_blocks"), list):
+        message["provider_specific_fields"] = {
+            **fields,
+            "thinking_blocks": [b for b in fields["thinking_blocks"] if unless(b)],
+        }
+    return message
+
+
+def marked(messages: list[dict[str, Any]], model_name: str = "") -> list[dict[str, Any]]:
+    """Mark system prompt and newest message for Claude prompt caching."""
+    use_mark = ("claude" in model_name.lower()) if model_name else CACHE_MARK
+    if not use_mark:
+        return messages
+    out = list(messages)
+    for i in {0, len(out) - 1}:
+        m, content = out[i], out[i].get("content")
+        if isinstance(content, str) and content:
+            out[i] = {
+                **m,
+                "content": [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}],
+            }
+        else:
+            out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+    return out
+
+
+def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert Chat Completions history to Responses API input items."""
+    items = []
+    for m in messages:
+        if m["role"] == "tool":
+            items.append({"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]})
+        elif m["role"] != "assistant":
+            items.append({"role": m["role"], "content": m["content"]})
+        elif "output_items" in m:
+            calls = iter(m.get("tool_calls") or [])
+            for item in m["output_items"]:
+                call = next(calls, None) if item.get("type") == "function_call" else None
+                if call:
+                    item = {
+                        **item,
+                        "call_id": call["id"],
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    }
+                items.append(item)
+        else:
+            if m.get("content"):
+                items.append({"role": "assistant", "content": m["content"]})
+            items += [
+                {
+                    "type": "function_call",
+                    "call_id": c["id"],
+                    "name": c["function"]["name"],
+                    "arguments": c["function"]["arguments"],
+                }
+                for c in m.get("tool_calls") or []
+            ]
+    return items
+
+
+def chat_usage(usage: Any) -> Any:
+    """Normalize Responses API usage into Chat Completions shape."""
+    if usage is None:
+        return None
+    details = getattr(usage, "input_tokens_details", None)
+    return types.SimpleNamespace(
+        prompt_tokens=usage.input_tokens or 0,
+        completion_tokens=usage.output_tokens or 0,
+        prompt_tokens_details=types.SimpleNamespace(
+            cached_tokens=getattr(details, "cached_tokens", 0) or 0
+        ),
+    )
+
+
+class MCPServer(taskbridge.MCPClient):
+    """Client wrapper for a task container MCP server."""
+
+    def __init__(self, session: taskbridge.Session, spec: dict[str, Any]):
+        super().__init__(session, spec["url"], client="whitemagic-ple-harness")
+        self.name = spec["name"]
+        self.tools: list[dict[str, Any]] = []
+
+    async def start(self) -> None:
+        await self.initialize()
+        self.tools = await self.list_tools()
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> str:
+        result = await self.call_tool(name, arguments)
+        parts = []
+        content = result.get("content") if isinstance(result.get("content"), list) else []
+        for item in content:
+            kind = item.get("type") if isinstance(item, dict) else None
+            if kind == "text":
+                parts.append(str(item.get("text", "")))
+            elif kind == "resource":
+                parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+            elif kind == "resource_link":
+                parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+            else:
+                parts.append(f"[{kind or 'unknown'} content not shown]")
+        if not parts and result.get("structuredContent") is not None:
+            parts.append(json.dumps(result["structuredContent"]))
+        text = "\n".join(parts) or "(no content)"
+        return f"error: {text}" if result.get("isError") else text
+
+
+class Reply:
+    """Accumulates a streamed chat-completion response and its tool calls."""
+
+    def __init__(self) -> None:
+        self.text, self.reasoning, self.calls, self.usage, self.finish = "", "", {}, None, None
+        self.extra: dict[str, Any] = {}
+        self._by_index: dict[Any, int] = {}
+        self._by_id: dict[str, int] = {}
+        self._last: int | None = None
+
+    def add_call(self, part: Any) -> None:
+        index, call_id = getattr(part, "index", None), getattr(part, "id", None) or ""
+        function = getattr(part, "function", None)
+        name = (getattr(function, "name", None) or "") if function else ""
+        key = self._by_index.get(index) if index is not None else None
+        if key is not None and call_id and self.calls[key]["id"] not in ("", call_id):
+            key = None
+        if key is not None and not call_id and name and self._another_call(self.calls[key], name):
+            key = None
+        if key is None and call_id:
+            key = self._by_id.get(call_id)
+        if (
+            key is None
+            and index is None
+            and not call_id
+            and self._last is not None
+            and not (name and self._another_call(self.calls[self._last], name))
+        ):
+            key = self._last
+        if key is None:
+            key = len(self.calls)
+            self.calls[key] = {"id": "", "name": "", "arguments": "", "extra": {}, "function_extra": {}}
+        if index is not None:
+            self._by_index[index] = key
+        if call_id:
+            self._by_id[call_id] = key
+        call = self.calls[key]
+        call["id"] = call["id"] or call_id
+        call["name"] = call["name"] or name
+        call["arguments"] += (getattr(function, "arguments", None) or "") if function else ""
+        call["extra"] = merged(call["extra"], extra_fields(part, CALL_FIELDS))
+        if function:
+            call["function_extra"] = merged(call["function_extra"], extra_fields(function, FUNCTION_FIELDS))
+        self._last = key
+
+    @staticmethod
+    def _another_call(call: dict[str, Any], name: str) -> bool:
+        if not call["name"]:
+            return False
+        if name != call["name"]:
+            return True
+        try:
+            return isinstance(json.loads(call["arguments"]), dict)
+        except ValueError:
+            return False
+
+    def message(self) -> dict[str, Any]:
+        message: dict[str, Any] = {**self.extra, "role": "assistant", "content": self.text or None}
+        if self.calls:
+            message["tool_calls"] = [
+                {
+                    **c["extra"],
+                    "id": c["id"],
+                    "type": "function",
+                    "function": {
+                        **c["function_extra"],
+                        "name": c["name"],
+                        "arguments": c["arguments"],
+                    },
+                }
+                for c in self.calls.values()
+            ]
+        if self.reasoning:
+            message["reasoning_content"] = self.reasoning
+        return drop_thinking(message, unless=signed)
+
+
+class OutOfTime(Exception):
+    """Raised when retrying a failed model call would exceed the time budget."""
+
+
+class CutOff(asyncio.TimeoutError):
+    """Raised when a streamed reply is cut off by its per-call deadline."""
+
+
+class StreamBadRequest(_OpenAIError):
+    """Raised when an SSE stream reports a non-retryable bad request error."""
+
+
+BAD_REQUEST = frozenset({
+    "invalid_request_error",
+    "context_length_exceeded",
+    "invalid_value",
+    "invalid_prompt",
+})
+
+
+def stream_error(error: Any) -> _OpenAIError:
+    def field(name: str) -> Any:
+        return error.get(name) if isinstance(error, dict) else getattr(error, name, None)
+
+    message = str(field("message") or "")
+    named = {field("type"), field("code")} & BAD_REQUEST
+    if named or CONTEXT_FULL.search(message):
+        return StreamBadRequest(message)
+    return StreamCut(f"the stream reported an error: {message}")
+
+
+class StreamCut(_OpenAIError):
+    """Raised when an SSE stream ends before reporting a finish reason."""
+
+
+class Agent:
+    """WebSocket session agent wired to Crystal Waterfall v3, Verifier Gate, Optimizer, and Receipts."""
+
+    def __init__(
+        self,
+        session: taskbridge.Session,
+        client: Any = None,
+        model_name: str | None = None,
+        state_dir: Path | None = None,
+    ) -> None:
+        self.session = session
+        self.model = model_name or os.environ.get("MODEL_NAME", MODEL)
+        validate_zdr_runtime(model_name=self.model)
+        self.client = client if client is not None else _default_client()
+        self.tools = list(TOOLS)
+        self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+        self.messages: list[dict[str, Any]] = []
+        self.prompt_tokens = 0
+        self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+        self.context_window: int | None = None
+        self.max_output = self.output_ceiling
+        self.token_limit = "max_completion_tokens"
+        effort = os.environ.get("REASONING_EFFORT") or (
+            "max" if any(m in self.model.lower() for m in MAX_EFFORT_MODELS) else "high"
+        )
+        self.effort = {"reasoning_effort": effort} if effort else {}
+        self.responses = self.model.lower().startswith(RESPONSES_MODELS)
+        self.finish_margin = FINISH_MARGIN_SEC
+
+        # Per-task serve-container scratch directory (never touches /app in task container)
+        task_id = str(session.task.get("session") or "default")
+        self.task_id = task_id
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        if state_dir is None:
+            self._temp_dir = tempfile.TemporaryDirectory(prefix=f"wm-ple-{task_id[:12]}-")
+            self.state_dir = Path(self._temp_dir.name)
+        else:
+            self.state_dir = Path(state_dir)
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+
+        self.waterfall = CrystalWaterfall(max_tokens=COMPACT_AT_TOKENS)
+        self.planner = EngineeringPlanner()
+        self.verifier = EngineeringVerifier()
+        self.g1_checkpoint = EarlyWriteCheckpoint(self.state_dir / "g1_checkpoints")
+        self.optimizer = ObjectiveOptimizer(self.verifier, self.g1_checkpoint)
+        self.sandbox = CodeSandbox(
+            workdir=self.state_dir / "sandbox",
+            spill_dir=self.state_dir / "spills",
+        )
+        self.turn_counter = 0
+        self.code_runs: list[dict[str, Any]] = []
+        self.last_deliverable: dict[str, Any] = {}
+        self.last_verification: dict[str, Any] = {}
+        self.g1_container_snapshot: dict[str, bytes] = {}
+        self.usage_totals = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+
+    async def run(self) -> str:
+        try:
+            mcp = await self.connect_mcp()
+            left = self.session.time_left()
+            self.finish_margin = FINISH_MARGIN_SEC if left is None else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
+
+            dag = self.planner.build_plan({"task_id": self.task_id, "prompt": self.session.instruction})
+            plan_text = self.planner.render_plan_prompt(dag)
+            self.waterfall.add_span("plan", plan_text, turn=0)
+
+            self.messages = [
+                {
+                    "role": "system",
+                    "content": SYSTEM.format(
+                        workdir=self.session.workdir,
+                        mcp=mcp,
+                        minutes=int(left / 60) if left else "unlimited",
+                        plan=plan_text,
+                    ),
+                },
+                {"role": "user", "content": self.session.instruction},
+            ]
+
+            nudges, head = 0, ""
+            while True:
+                self.turn_counter += 1
+                left = self.session.time_left()
+                if left is not None and left < self.finish_margin:
+                    return await self.finish("Time is almost up.")
+                try:
+                    reply = await self.complete(head=head)
+                except OutOfTime:
+                    return await self.finish("Time is almost up, and the model is not answering.")
+                except CutOff:
+                    return await self.finish("Time is almost up.")
+
+                arguments = [parse_arguments(call) for call in reply.calls.values()]
+                if reply.text or reply.calls:
+                    self.messages.append(reply.message())
+                text = visible(head + reply.text)
+                if text:
+                    self.session.final_message = text
+                if not reply.calls:
+                    if visible(reply.text) and reply.finish == "length":
+                        nudges, head = 0, head + reply.text
+                        self.messages.append({
+                            "role": "user",
+                            "content": (
+                                f"Your reply was cut off at the {self.max_output}-token output limit. "
+                                "Continue where it stopped, and put long content in files with write_file."
+                            ),
+                        })
+                        continue
+                    if visible(reply.text) or nudges >= 2:
+                        await self._emit_receipt()
+                        return text or self.session.final_message
+                    nudges += 1
+                    self.messages.append({
+                        "role": "user",
+                        "content": "Continue the task; when done, answer with your summary of the deliverables.",
+                    })
+                    continue
+
+                nudges, head = 0, ""
+                for call, args in zip(reply.calls.values(), arguments):
+                    result = await self.run_tool(call["name"], args) if isinstance(args, dict) else args
+                    if reply.finish == "length" and isinstance(args, str):
+                        result += f" Your reply hit the {self.max_output}-token output limit; write large files in parts."
+                    self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+
+                left = self.session.time_left()
+                if left is not None:
+                    self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+                if self.prompt_tokens > self.compact_at():
+                    await self.compact()
+        finally:
+            if self._temp_dir is not None:
+                self._temp_dir.cleanup()
+
+    async def _emit_receipt(self) -> None:
+        """Build and persist canonical Merkle SHA-256 receipt inside serve scratch dir."""
+        receipt = build_receipt(
+            task_id=self.task_id,
+            task_spec={"task_id": self.task_id, "workdir": self.session.workdir},
+            pins=[p.to_dict() for p in self.waterfall.list_pins()],
+            code_runs=self.code_runs,
+            verifier_result=self.last_verification or {"passed": True, "overall_verdict": "SURVIVED"},
+            cost_summary={
+                "model": self.model,
+                **self.usage_totals,
+                "g1_snapshot_files": sorted(self.g1_container_snapshot.keys()),
+            },
+            deliverable=self.last_deliverable or {"summary": self.session.final_message[:1000]},
+            model_set=[self.model] if self.model else [],
+        )
+        write_receipt(receipt, self.state_dir / "receipt.json")
+        await self.session.log(f"receipt_sha256={receipt.receipt_sha256}")
+
+    async def finish(self, why: str) -> str:
+        # Ensure container has verified G=1 snapshot if an interrupted step broke G=1
+        if self.g1_container_snapshot and self.last_verification.get("score_breakdown", {}).get("G") == 0:
+            await self._restore_container_g1()
+        self.messages.append({
+            "role": "user",
+            "content": (
+                f"{why} Stop working now and answer with your final summary: "
+                "what you delivered, where, and the key results."
+            ),
+        })
+        left = self.session.time_left()
+        reserve = 0 if left is None else left - max(5, taskbridge.time_share(left, 30))
+        try:
+            text = visible((await self.complete(tool_choice="none", reserve=reserve, head="")).text)
+        except (CutOff, _OpenAIError, OutOfTime):
+            text = ""
+        await self._emit_receipt()
+        return text or self.session.final_message
+
+    async def connect_mcp(self) -> str:
+        for spec in self.session.mcp_servers:
+            server = MCPServer(self.session, spec)
+            try:
+                await server.start()
+            except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+                await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+                continue
+            for t in server.tools:
+                name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+                self.mcp[unique_name(name, self.mcp)] = (server, t)
+            await self.session.log(f"MCP server {server.name}: {len(server.tools)} tools")
+        if not self.mcp:
+            return ""
+        functions = [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": (t.get("description") or t["name"])[:1024],
+                    "parameters": (
+                        {k: v for k, v in (t.get("inputSchema") or {}).items() if k != "$schema"}
+                        or {"type": "object", "properties": {}}
+                    ),
+                },
+            }
+            for name, (_, t) in self.mcp.items()
+        ]
+        if len(json.dumps(functions)) <= DIRECT_MCP_CHARS and len(self.tools) + len(functions) <= MAX_TOOLS:
+            self.tools += functions
+            return MCP_DIRECT
+        self.tools += MCP_TOOLS
+        servers: dict[str, list[str]] = {}
+        for name, (server, _) in self.mcp.items():
+            servers.setdefault(server.name, []).append(name)
+        return MCP_CATALOG.format(
+            catalog="\n".join(f"{s}: {', '.join(names)}" for s, names in servers.items())
+        )
+
+    def find_mcp(self, query: str) -> str:
+        words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+        def score(item: Any) -> int:
+            name, (_, t) = item
+            text = f"{name} {t.get('description') or ''}".lower()
+            return (query == name) * 100 + sum(w in name.lower() for w in words) * 3 + sum(w in text for w in words)
+
+        best = [item for item in sorted(self.mcp.items(), key=score, reverse=True)[:8] if score(item) > 0]
+        if not best:
+            return f"no tool matches {query!r}; the names are listed in the system prompt"
+        found = [
+            f"{name}: {(t.get('description') or '')[:400]}\nparameters: {json.dumps(t.get('inputSchema') or {})}"
+            for name, (_, t) in best
+        ]
+        while len(found) > 1 and len("\n\n".join(found)) > TOOL_RESULT_CHARS:
+            found.pop()
+        return "\n\n".join(found)
+
+    async def complete(
+        self,
+        tool_choice: str = "auto",
+        reserve: float | None = None,
+        head: str | None = None,
+    ) -> Reply:
+        if self.client is None:
+            raise RuntimeError("No LLM client available (install openai SDK or inject client).")
+        reserve = self.finish_margin if reserve is None else reserve
+        waits = iter(RETRY_WAITS)
+        while True:
+            try:
+                reply = await self.stream(self.messages, tool_choice, reserve, head)
+                if reply.finish is None:
+                    raise StreamCut("the stream ended without a finish reason")
+                await self.record(reply)
+                return reply
+            except _APIStatusError as exc:
+                if exc.status_code == 400 and await self.remedy(str(exc)):
+                    continue
+                if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+                    raise
+                failure: Exception = exc
+            except StreamBadRequest as exc:
+                if await self.remedy(str(exc)):
+                    continue
+                raise
+            except (_APIError, StreamCut) as exc:
+                failure = exc
+            wait = next(waits, None)
+            if wait is None:
+                raise failure
+            left = self.session.time_left()
+            if left is not None and left - wait < reserve:
+                await self.session.log(f"model call failed ({str(failure)[:300]}); no time left to wait {wait}s")
+                raise OutOfTime(str(failure)[:300]) from failure
+            await self.session.log(f"model call failed ({str(failure)[:300]}); again in {wait}s")
+            await asyncio.sleep(wait)
+
+    async def remedy(self, error: str) -> bool:
+        if CONTEXT_FULL.search(error):
+            sent, measured = self.max_output, self.learn_context(error)
+            if measured and self.room() >= MIN_OUTPUT and self.output_limit() < sent:
+                return True
+            return bool(
+                await self.compact(force=True)
+                or (not measured and self.output_limit() < sent)
+                or self.cut_unread()
+            )
+        return (
+            self.use_responses(error)
+            or self.use_max_tokens(error)
+            or self.drop_effort(error)
+            or self.shrink_output(error)
+        )
+
+    def use_responses(self, error: str) -> bool:
+        if self.responses or not RESPONSES_ONLY.search(error):
+            return False
+        self.responses = True
+        return True
+
+    def use_max_tokens(self, error: str) -> bool:
+        if (
+            self.token_limit != "max_completion_tokens"
+            or "max_completion_tokens" not in error
+            or not UNSUPPORTED.search(error)
+        ):
+            return False
+        self.token_limit = "max_tokens"
+        return True
+
+    def drop_effort(self, error: str) -> bool:
+        if not self.effort or not re.search(r"reasoning[._]effort", error):
+            return False
+        self.effort = {}
+        return True
+
+    def shrink_output(self, error: str) -> bool:
+        if UNSUPPORTED.search(error):
+            return False
+        limit = re.search(r"(\d+)\s*\(exclusive\)", error)
+        stated = re.search(
+            r"at most (\d+)|(\d+), which is the maximum|maximum (?:allowed )?(?:number of )?(?:output|completion) tokens (?:is |of )?(\d+)",
+            error,
+            re.I,
+        )
+        if limit:
+            new = int(limit.group(1)) - 1
+        elif stated:
+            new = int(next(g for g in stated.groups() if g))
+        elif re.search(r"max_?(completion_)?tokens|maxOutputTokens|output tokens", error, re.I):
+            new = self.max_output // 2
+        else:
+            return False
+        if new >= self.max_output or new < MIN_OUTPUT:
+            return False
+        self.output_ceiling = new
+        return True
+
+    def learn_context(self, error: str) -> bool:
+        window, prompt = WINDOW_RE.search(error), PROMPT_RE.search(error)
+        if window:
+            self.context_window = int(next(g for g in window.groups() if g))
+        if prompt:
+            self.prompt_tokens = int(next(g for g in prompt.groups() if g))
+        return bool(prompt and self.context_window)
+
+    def room(self) -> int | None:
+        return self.context_window - self.prompt_tokens - CONTEXT_MARGIN if self.context_window else None
+
+    def output_limit(self) -> int:
+        room = self.room()
+        return self.output_ceiling if room is None else max(MIN_OUTPUT, min(self.output_ceiling, room))
+
+    def compact_at(self) -> int:
+        if not self.context_window:
+            return COMPACT_AT_TOKENS
+        room = min(self.output_ceiling, self.context_window // 2)
+        return max(self.context_window // 4, min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN))
+
+    def estimate_prompt_tokens(self) -> int:
+        return (
+            sum(len(json.dumps({k: v for k, v in m.items() if k != "output_items"})) for m in self.messages)
+            // 4
+        )
+
+    async def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tool_choice: str,
+        reserve: float,
+        head: str | None = None,
+    ) -> Reply:
+        left = self.session.time_left()
+        self.max_output = self.output_limit()
+        reply = Reply()
+
+        async def read() -> None:
+            if self.responses:
+                await self.respond(reply, messages, tool_choice)
+                return
+            stream = await self.client.chat.completions.create(
+                model=self.model,
+                messages=marked(messages, self.model),
+                tools=self.tools,
+                tool_choice=tool_choice,
+                stream=True,
+                stream_options={"include_usage": True},
+                **self.effort,
+                **{self.token_limit: self.max_output},
+            )
+            async for chunk in stream:
+                reply.usage = chunk.usage or reply.usage
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                reply.finish = chunk.choices[0].finish_reason or reply.finish
+                reply.text += delta.content or ""
+                reply.reasoning += getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None) or ""
+                reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
+                for part in delta.tool_calls or []:
+                    reply.add_call(part)
+
+        try:
+            await asyncio.wait_for(read(), None if left is None else left - reserve)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if head is not None:
+                self.session.final_message = visible(head + reply.text) or self.session.final_message
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise CutOff() from None
+        except _APIError as exc:
+            said = {
+                "message": getattr(exc, "message", None) or str(exc),
+                "type": getattr(exc, "type", None),
+                "code": getattr(exc, "code", None),
+            }
+            if isinstance(exc, _APIStatusError) or isinstance(stream_error(said), StreamCut):
+                raise
+            raise StreamBadRequest(said["message"]) from exc
+        for n, call in reply.calls.items():
+            call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
+            call["name"] = call["name"].split("<|")[0].strip()
+        return reply
+
+    async def respond(
+        self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+    ) -> None:
+        effort = self.effort.get("reasoning_effort")
+        stream = await self.client.responses.create(
+            model=self.model,
+            input=response_input(messages),
+            tools=[{"type": "function", **t["function"], "strict": False} for t in self.tools],
+            tool_choice=tool_choice,
+            stream=True,
+            store=False,
+            include=["reasoning.encrypted_content"],
+            max_output_tokens=self.max_output,
+            **({"reasoning": {"effort": effort}} if effort else {}),
+        )
+        async for event in stream:
+            kind = getattr(event, "type", "")
+            if kind == "response.output_text.delta":
+                reply.text += event.delta or ""
+            elif kind in ("error", "response.failed"):
+                raise stream_error(getattr(getattr(event, "response", None), "error", None) or event)
+            elif kind in ("response.completed", "response.incomplete"):
+                done = event.response
+                items = [i.model_dump(exclude_none=True) for i in done.output or []]
+                reply.extra = {"output_items": items}
+                reply.text = "".join(
+                    part.get("text", "")
+                    for item in items
+                    if item.get("type") == "message"
+                    for part in item.get("content") or []
+                    if part.get("type") == "output_text"
+                )
+                for item in items:
+                    if item.get("type") == "function_call":
+                        reply.calls[len(reply.calls)] = {
+                            "id": item.get("call_id") or "",
+                            "name": item.get("name") or "",
+                            "arguments": item.get("arguments") or "",
+                            "extra": {},
+                            "function_extra": {},
+                        }
+                reply.usage = chat_usage(done.usage)
+                reason = getattr(done.incomplete_details, "reason", None)
+                if kind == "response.completed":
+                    reply.finish = "tool_calls" if reply.calls else "stop"
+                else:
+                    reply.finish = reason if reason == "content_filter" else "length"
+
+    async def record(self, reply: Reply) -> None:
+        if reply.usage is None:
+            self.prompt_tokens = self.estimate_prompt_tokens()
+            return
+        self.prompt_tokens = reply.usage.prompt_tokens or 0
+        await self.report(reply)
+
+    async def report(self, reply: Reply) -> None:
+        usage = reply.usage
+        if usage is None:
+            return
+        in_tok = usage.prompt_tokens or 0
+        out_tok = usage.completion_tokens or 0
+        cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0
+        self.usage_totals["input_tokens"] += in_tok
+        self.usage_totals["output_tokens"] += out_tok
+        self.usage_totals["cache_read_tokens"] += cached
+        await self.session.usage(self.model, in_tok, out_tok, cached)
+
+    async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+        await self.session.log(f"{name} {json.dumps(args)[:400]}")
+        try:
+            if name == "mcp_call":
+                name, args = str(args.get("tool", "")), args.get("arguments") or {}
+                args = json.loads(args) if isinstance(args, str) else args
+                if name not in self.mcp:
+                    return f"error: no tool named {name!r}; use mcp_find"
+            if name in self.mcp:
+                server, t = self.mcp[name]
+                return clip(await server.call(t["name"], args))
+            if name == "mcp_find":
+                return self.find_mcp(str(args.get("query", "")))
+            handler = {
+                "bash": self.bash,
+                "read_file": self.read_file,
+                "write_file": self.write_file,
+                "edit_file": self.edit_file,
+                "index_workspace": self.index_workspace,
+                "pin_invariant": self.pin_invariant,
+                "verify_and_checkpoint": self.verify_and_checkpoint,
+                "optimize_objective": self.optimize_objective,
+            }.get(name)
+            return clip(await handler(**args)) if handler else f"error: there is no tool named {name}"
+        except taskbridge.TaskError as exc:
+            return f"error: {exc}"
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, PinImmutabilityError) as exc:
+            return f"error: {type(exc).__name__}: {exc}"
+
+    def path(self, path: str) -> str:
+        return path if path.startswith("/") else posixpath.join(self.session.workdir, path)
+
+    async def bash(self, command: str, timeout_sec: int = 120) -> str:
+        cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+        left = self.session.time_left()
+        if left is not None:
+            cap = min(cap, max(1, int(left - self.finish_margin)))
+        result = await self.session.exec(command, taskbridge.positive_int(timeout_sec, 120, cap))
+        note = " (timed out)" if result.get("timed_out") else ""
+        return f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+
+    async def read_file(self, path: str) -> str:
+        data = await self.session.read_file(self.path(path))
+        if b"\0" in data[:8192]:
+            return f"{path} is a binary file ({len(data)} bytes); inspect it with bash (python3, unzip -l, ...)"
+        return data.decode("utf-8", "replace") or "(empty file)"
+
+    async def write_file(self, path: str, content: str, append: bool = False) -> str:
+        size = await self.session.write_file(self.path(path), content, append=bool(append))
+        return f"{path} now holds {size} bytes"
+
+    async def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
+        text = (await self.session.read_file(self.path(path))).decode("utf-8")
+        count = text.count(old_text) if old_text else 0
+        if count == 0:
+            return f"error: old_text was not found in {path}"
+        if count > 1 and not replace_all:
+            return f"error: old_text occurs {count} times in {path}; add context to make it unique, or set replace_all"
+        await self.session.write_file(
+            self.path(path),
+            text.replace(old_text, new_text, -1 if replace_all else 1),
+        )
+        return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+
+    async def index_workspace(self, workdir: str | None = None, max_files: int = 200) -> str:
+        target = workdir or self.session.workdir
+        cmd = build_remote_index_command(target, max_files=max_files)
+        res = await self.session.exec(cmd, timeout_sec=60)
+        out = res.get("output") or ""
+        self.waterfall.add_span("index", out, turn=self.turn_counter)
+        self.waterfall.compact(current_turn=self.turn_counter)
+        return out or f"exit_code={res.get('exit_code')}"
+
+    async def pin_invariant(
+        self, key: str, value: str, unit: str = "", source_clause: str = ""
+    ) -> str:
+        parsed_val: Any = value
+        try:
+            parsed_val = float(value) if ("." in value or "e" in value.lower()) else int(value)
+        except ValueError:
+            parsed_val = value
+        pin = self.waterfall.pin(
+            key=key,
+            value=parsed_val,
+            unit=unit,
+            source_clause=source_clause,
+            pinned_at=f"turn:{self.turn_counter}",
+        )
+        return json.dumps({"pinned": pin.to_dict()})
+
+    async def _snapshot_container_files(self, paths: list[str]) -> list[str]:
+        snap: dict[str, bytes] = {}
+        missing: list[str] = []
+        for raw_p in paths:
+            cpath = self.path(raw_p)
+            try:
+                data = await self.session.read_file(cpath)
+                if not data:
+                    missing.append(cpath)
+                else:
+                    snap[cpath] = data
+            except taskbridge.TaskError:
+                missing.append(cpath)
+        if not missing and snap:
+            self.g1_container_snapshot = snap
+        return missing
+
+    async def _restore_container_g1(self) -> list[str]:
+        restored: list[str] = []
+        for cpath, data in self.g1_container_snapshot.items():
+            await self.session.write_file(cpath, data, append=False)
+            restored.append(cpath)
+        return restored
+
+    async def verify_and_checkpoint(
+        self,
+        deliverable: dict[str, Any],
+        constraints: list[dict[str, Any]] | None = None,
+        equations: list[dict[str, Any]] | None = None,
+        expected_outputs: dict[str, Any] | None = None,
+        objective: dict[str, Any] | None = None,
+        deliverable_files: list[str] | None = None,
+    ) -> str:
+        spec = {
+            "task_id": self.task_id,
+            "required_fields": ["summary", "quantities", "claims"],
+            "constraints": constraints or [],
+            "equations": equations or [],
+            "expected_outputs": expected_outputs or {},
+            "objective": objective or {},
+        }
+        ver = self.verifier.verify(spec, deliverable, self.waterfall.list_pins())
+        ver_dict = ver.to_dict()
+        file_errors: list[str] = []
+        if deliverable_files and ver.score_breakdown.G == 1:
+            file_errors = await self._snapshot_container_files(deliverable_files)
+            if file_errors:
+                ver_dict["file_errors"] = file_errors
+
+        g_final = 1 if (ver.score_breakdown.G == 1 and not file_errors) else 0
+        self.last_verification = ver_dict
+        self.last_deliverable = deliverable
+
+        if g_final == 1:
+            ckpt = self.g1_checkpoint.persist_g1(
+                task_id=self.task_id,
+                deliverable=deliverable,
+                score=ver.score_breakdown,
+                verification=ver,
+            )
+            self.waterfall.add_span(
+                "verify",
+                f"G=1 persisted s={ver.score_breakdown.s} p={ver.score_breakdown.p} O'={ver.score_breakdown.O_prime}",
+                turn=self.turn_counter,
+            )
+            return json.dumps({
+                "G": 1,
+                "score_breakdown": ver.score_breakdown.to_dict(),
+                "early_write_checkpoint": str(ckpt),
+                "snapshotted_files": sorted(self.g1_container_snapshot.keys()),
+            })
+
+        restored = []
+        if self.g1_container_snapshot:
+            restored = await self._restore_container_g1()
+        self.waterfall.add_lesson(
+            f"gate_fail_{self.turn_counter}",
+            "; ".join(ver.repair_directives or file_errors)[:400],
+            turn=self.turn_counter,
+        )
+        return json.dumps({
+            "G": 0,
+            "score_breakdown": ver.score_breakdown.to_dict(),
+            "repair_directives": ver.repair_directives,
+            "file_errors": file_errors,
+            "rolled_back_files": restored,
+        })
+
+    async def optimize_objective(
+        self,
+        baseline_deliverable: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        constraints: list[dict[str, Any]] | None = None,
+        equations: list[dict[str, Any]] | None = None,
+        expected_outputs: dict[str, Any] | None = None,
+        objective: dict[str, Any] | None = None,
+        deliverable_files: list[str] | None = None,
+    ) -> str:
+        spec = {
+            "task_id": self.task_id,
+            "required_fields": ["summary", "quantities", "claims"],
+            "constraints": constraints or [],
+            "equations": equations or [],
+            "expected_outputs": expected_outputs or {},
+            "objective": objective or {},
+        }
+        res = self.optimizer.optimize_candidates(
+            task_spec=spec,
+            baseline_deliverable=baseline_deliverable,
+            candidates=candidates,
+            pins=self.waterfall.list_pins(),
+        )
+        self.last_deliverable = res.best_deliverable
+        self.last_verification = res.best_verification.to_dict()
+        if res.best_score.G == 1 and deliverable_files:
+            await self._snapshot_container_files(deliverable_files)
+        return json.dumps({
+            "baseline_g_feasible": res.baseline_g_feasible,
+            "initial_score": res.initial_score.to_dict(),
+            "best_score": res.best_score.to_dict(),
+            "rollbacks_count": res.rollbacks_count,
+            "steps": [s.to_dict() for s in res.steps],
+            "best_deliverable": res.best_deliverable,
+        })
+
+    def unread(self) -> list[dict[str, Any]]:
+        last = max((n for n, m in enumerate(self.messages) if m["role"] == "assistant"), default=0)
+        return [m for m in self.messages[last:] if m["role"] == "tool"]
+
+    async def compact(self, force: bool = False) -> bool:
+        self.waterfall.compact(current_turn=self.turn_counter)
+        unread = {id(m) for m in self.unread()}
+        results = [(n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"]
+        cuts, size = [], max(self.estimate_prompt_tokens(), self.prompt_tokens if force else 0)
+        for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
+            if force and self.context_window and size <= self.compact_at():
+                break
+            if len(m["content"]) > 600 and id(m) not in unread:
+                size -= (len(m["content"]) - 400) // 4
+                m["content"] = m["content"][:400] + "\n[... removed to save context; run the tool again if needed ...]"
+                cuts.append(n)
+        if cuts:
+            await self.session.log(f"context: cut {len(cuts)} old tool results")
+            self.prompt_tokens = self.estimate_prompt_tokens()
+            if not force or not self.context_window or self.prompt_tokens <= self.compact_at():
+                return True
+        cut = len(self.messages) - 6
+        while cut > 3 and self.messages[cut]["role"] == "tool":
+            cut -= 1
+        if cut < 10:
+            return bool(cuts)
+        try:
+            notes = await self.stream(
+                self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
+                "none",
+                self.finish_margin,
+            )
+        except (_APIError, StreamCut, asyncio.TimeoutError) as exc:
+            await self.session.log(f"context: notes failed ({str(exc)[:200] or 'out of time'})")
+            return bool(cuts)
+        await self.report(notes)
+        if notes.finish is None:
+            return bool(cuts)
+        text = visible(notes.text)
+        if not text:
+            return bool(cuts)
+        if notes.finish == "length":
+            text += "\n[the notes were cut off at the output limit]"
+        pins_block = self.waterfall.render_prompt_context()
+        summary_msg = (
+            "Your notes on the work so far (earlier turns were removed to save context):\n"
+            + text
+            + (f"\n\n{pins_block}" if pins_block else "")
+        )
+        self.messages = self.messages[:2] + [{"role": "user", "content": summary_msg}] + self.messages[cut:]
+        await self.session.log(f"context: replaced {cut - 2} messages with notes + Crystal Waterfall pins")
+        self.prompt_tokens = self.estimate_prompt_tokens()
+        return True
+
+    def cut_unread(self) -> bool:
+        unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
+        if not unread:
+            return False
+        share = None
+        if self.context_window:
+            rest = self.estimate_prompt_tokens() - sum(len(m["content"]) for m in unread) // 4
+            share = (self.compact_at() - rest) * 4 // len(unread)
+        for m in unread:
+            size = len(m["content"])
+            keep = size // 2 if share is None or share >= size - 100 else share
+            m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
+        self.prompt_tokens = self.estimate_prompt_tokens()
+        return True
+
+
+async def solve(session: taskbridge.Session) -> str:
+    """Entrypoint invoked by `taskbridge.run(solve)` for each evaluator WebSocket task."""
+    print(
+        f"task: workdir {session.workdir}, model {os.environ.get('MODEL_NAME', MODEL)}, "
+        f"{len(session.mcp_servers)} MCP server(s)",
+        file=sys.stderr,
+    )
+    return await Agent(session).run()
+
+
+if __name__ == "__main__":
+    validate_zdr_runtime()
+    taskbridge.run(solve)

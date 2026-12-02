@@ -13,9 +13,11 @@ from typing import Any
 from harness.code_mode import CodeSandbox
 from harness.config import HarnessConfig, ModelEndpoint
 from harness.context_waterfall import CrystalWaterfall
+from harness.optimizer import ObjectiveOptimizer
+from harness.planner import EngineeringPlanner, WorkspaceIndexer
 from harness.receipts import ExecutionReceipt, build_receipt, write_receipt
 from harness.router import BudgetExceededError, ParetoRouter
-from harness.verifier import EngineeringVerifier
+from harness.verifier import EarlyWriteCheckpoint, EngineeringVerifier
 
 
 @dataclass(frozen=True)
@@ -262,6 +264,10 @@ class HarnessRunner:
         self.ablation_mode = ablation_mode
         self.router = ParetoRouter(config)
         self.verifier = EngineeringVerifier()
+        self.indexer = WorkspaceIndexer()
+        self.planner = EngineeringPlanner()
+        self.g1_checkpoint = EarlyWriteCheckpoint(self.output_dir / "g1_checkpoints")
+        self.optimizer = ObjectiveOptimizer(self.verifier, self.g1_checkpoint)
 
     def _checkpoint_path(self, task_id: str) -> Path:
         return self.output_dir / "checkpoints" / f"{task_id}.json"
@@ -329,7 +335,16 @@ class HarnessRunner:
         try:
             # Phase 1 & 2: Index & Extract (only on fresh run)
             if start_iter == 0:
-                ws_summary = sandbox.inspect_workspace(task_ws)
+                ws_index = self.indexer.index_directory(task_ws)
+                ws_summary = ws_index.to_dict()["entries"]
+                dag = self.planner.build_plan(task_spec, ws_index)
+                if use_waterfall:
+                    ws_index.to_waterfall_spans(waterfall, turn=0)
+                    waterfall.add_span(
+                        kind="plan",
+                        content=self.planner.render_plan_prompt(dag, ws_index),
+                        turn=0,
+                    )
                 for phase in ("index", "extract"):
                     dec = self.router.select_endpoint(
                         task_id=task_id,
@@ -345,6 +360,8 @@ class HarnessRunner:
                         context={
                             "task_spec": task_spec,
                             "workspace_summary": ws_summary,
+                            "workspace_manifest": ws_index.compact_manifest(),
+                            "dag": dag.to_dict(),
                             "iteration": 0,
                             "ablation_mode": self.ablation_mode,
                         },
@@ -357,6 +374,7 @@ class HarnessRunner:
 
             max_iters = self.config.pareto.max_repair_iterations if use_repair_loop else 1
             last_confidence: float | None = None
+            g1_persisted = self.g1_checkpoint.load_g1(task_id) is not None
 
             for it in range(start_iter, max_iters):
                 iterations = it + 1
@@ -431,6 +449,33 @@ class HarnessRunner:
                 ver_dict = verification.to_dict()
                 last_confidence = verification.confidence
 
+                # Early-write checkpointing when G=1 passes
+                if verification.score_breakdown.G == 1:
+                    self.g1_checkpoint.persist_g1(
+                        task_id=task_id,
+                        deliverable=deliverable,
+                        score=verification.score_breakdown,
+                        verification=verification,
+                        workspace_dir=task_ws,
+                        tracked_files=list(task_spec.get("required_files", [])),
+                    )
+                    g1_persisted = True
+
+                    # Optional O' -> 1 candidate optimization guarded by G=1 rollback
+                    opt_cands = task_spec.get("optimization_candidates")
+                    if isinstance(opt_cands, list) and opt_cands:
+                        opt_res = self.optimizer.optimize_candidates(
+                            task_spec=task_spec,
+                            baseline_deliverable=deliverable,
+                            candidates=opt_cands,
+                            pins=waterfall.list_pins(),
+                            workspace_dir=task_ws,
+                            tracked_files=list(task_spec.get("required_files", [])),
+                        )
+                        deliverable = opt_res.best_deliverable
+                        verification = opt_res.best_verification
+                        ver_dict = verification.to_dict()
+
                 if use_waterfall:
                     waterfall.add_span(
                         kind="verify",
@@ -465,6 +510,13 @@ class HarnessRunner:
 
                 if verification.passed:
                     break
+
+            # If later iteration/budget halt left G=0 despite an earlier G=1 checkpoint, restore G=1
+            if g1_persisted and ver_dict.get("score_breakdown", {}).get("G", 1) != 1:
+                restored = self.g1_checkpoint.restore_g1(task_id, workspace_dir=task_ws)
+                if restored is not None:
+                    deliverable = restored["deliverable"]
+                    ver_dict = restored["verification"]
 
         except BudgetExceededError as exc:
             status = "budget_halted"

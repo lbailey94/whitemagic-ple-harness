@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import math
 import operator
 import re
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -13,6 +16,7 @@ from typing import Any, Callable, Literal
 from harness.context_waterfall import Pin
 
 VerdictType = Literal["SURVIVED", "WEAKENED", "FALSIFIED"]
+ConstraintOp = Literal["<=", "<", ">=", ">", "==", "!="]
 
 # Base dimensions: (Mass kg, Length m, Time s, Current A)
 Dimension = tuple[int, int, int, int]
@@ -277,6 +281,93 @@ class AdversarialReport:
 
 
 @dataclass(frozen=True)
+class HardConstraint:
+    """Single engineering constraint evaluated by the Hard-Constraint Gate."""
+
+    constraint_id: str
+    metric_key: str
+    op: ConstraintOp
+    limit: float
+    unit: str = ""
+    hard: bool = True
+    description: str = ""
+    source_clause: str = ""
+    tol: float = 1e-9
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ScoreBreakdown:
+    """Exact PLE scoring dynamics: s = 0.4 * p + 0.6 * G * O'."""
+
+    p: float
+    G: int
+    O: float
+    O_naive: float
+    O_prime: float
+    s: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def compute_ple_score(
+    p: float,
+    G: int | bool,
+    O: float,
+    O_naive: float = 0.0,
+) -> ScoreBreakdown:
+    """Compute s = 0.4 * p + 0.6 * G * O' with O' = clip((O - O_naive)/(1 - O_naive), 0, 1)."""
+    p_clamped = round(min(1.0, max(0.0, float(p))), 6)
+    g_int = 1 if int(bool(G)) == 1 else 0
+    o_val = float(O)
+    o_base = float(O_naive)
+    if o_base >= 1.0:
+        o_prime = 1.0 if o_val >= 1.0 else 0.0
+    else:
+        raw_o_prime = (o_val - o_base) / (1.0 - o_base)
+        o_prime = min(1.0, max(0.0, raw_o_prime))
+    o_prime = round(o_prime, 6)
+    s_val = round(0.4 * p_clamped + 0.6 * g_int * o_prime, 6)
+    return ScoreBreakdown(
+        p=p_clamped,
+        G=g_int,
+        O=round(o_val, 6),
+        O_naive=round(o_base, 6),
+        O_prime=o_prime,
+        s=s_val,
+    )
+
+
+@dataclass(frozen=True)
+class HardConstraintGateResult:
+    """Outcome of evaluating hard & soft constraints (G=1 iff all hard constraints hold)."""
+
+    g_feasible: bool
+    G: int
+    p: float
+    total_constraints: int
+    met_constraints: int
+    failed_hard: list[VerificationFinding] = field(default_factory=list)
+    failed_soft: list[VerificationFinding] = field(default_factory=list)
+    findings: list[VerificationFinding] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "g_feasible": self.g_feasible,
+            "G": self.G,
+            "p": self.p,
+            "total_constraints": self.total_constraints,
+            "met_constraints": self.met_constraints,
+            "failed_hard": [f.to_dict() for f in self.failed_hard],
+            "failed_soft": [f.to_dict() for f in self.failed_soft],
+            "findings": [f.to_dict() for f in self.findings],
+        }
+
+
+@dataclass(frozen=True)
 class VerificationResult:
     """Combined deterministic + adversarial verification verdict."""
 
@@ -287,6 +378,9 @@ class VerificationResult:
     findings: list[VerificationFinding]
     adversarial: AdversarialReport
     repair_directives: list[str]
+    score_breakdown: ScoreBreakdown = field(
+        default_factory=lambda: compute_ple_score(p=0.0, G=0, O=0.0, O_naive=0.0)
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -297,7 +391,97 @@ class VerificationResult:
             "findings": [f.to_dict() for f in self.findings],
             "adversarial": self.adversarial.to_dict(),
             "repair_directives": list(self.repair_directives),
+            "score_breakdown": self.score_breakdown.to_dict(),
         }
+
+
+class EarlyWriteCheckpoint:
+    """Persists and restores verified G=1 compliant deliverables before optimization/timeout."""
+
+    def __init__(self, checkpoint_dir: Path) -> None:
+        self.checkpoint_dir = Path(checkpoint_dir)
+
+    def _task_dir(self, task_id: str) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id)
+        return self.checkpoint_dir / safe_id
+
+    def persist_g1(
+        self,
+        task_id: str,
+        deliverable: dict[str, Any],
+        score: ScoreBreakdown,
+        verification: VerificationResult,
+        workspace_dir: Path | None = None,
+        tracked_files: list[str] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> Path:
+        """Persist a verified G=1 deliverable snapshot and tracked workspace files."""
+        if score.G != 1:
+            raise ValueError(f"Refusing early-write G=1 checkpoint when G={score.G} (hard gate failed).")
+
+        tdir = self._task_dir(task_id)
+        files_dir = tdir / "files"
+        if files_dir.exists():
+            shutil.rmtree(files_dir)
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        copied: list[str] = []
+        if workspace_dir is not None and tracked_files:
+            ws_root = Path(workspace_dir).resolve()
+            for rel in tracked_files:
+                src = (ws_root / rel).resolve()
+                if not str(src).startswith(str(ws_root)) or not src.is_file():
+                    continue
+                dst = files_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                copied.append(rel)
+
+        payload = {
+            "task_id": task_id,
+            "G": score.G,
+            "p": score.p,
+            "O": score.O,
+            "O_naive": score.O_naive,
+            "O_prime": score.O_prime,
+            "s": score.s,
+            "params": params or {},
+            "deliverable": deliverable,
+            "verification": verification.to_dict(),
+            "tracked_files": copied,
+            "deliverable_sha256": hashlib.sha256(
+                json.dumps(deliverable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest(),
+        }
+        ckpt_file = tdir / "g1_checkpoint.json"
+        ckpt_file.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return ckpt_file
+
+    def load_g1(self, task_id: str) -> dict[str, Any] | None:
+        """Load the latest verified G=1 checkpoint for `task_id`, if any."""
+        ckpt_file = self._task_dir(task_id) / "g1_checkpoint.json"
+        if not ckpt_file.is_file():
+            return None
+        data = json.loads(ckpt_file.read_text(encoding="utf-8"))
+        if int(data.get("G", 0)) != 1:
+            return None
+        return data
+
+    def restore_g1(self, task_id: str, workspace_dir: Path | None = None) -> dict[str, Any] | None:
+        """Load the G=1 checkpoint and restore any snapshotted deliverable files into `workspace_dir`."""
+        data = self.load_g1(task_id)
+        if data is None:
+            return None
+        if workspace_dir is not None:
+            ws_root = Path(workspace_dir).resolve()
+            files_dir = self._task_dir(task_id) / "files"
+            for rel in data.get("tracked_files", []):
+                src = (files_dir / rel).resolve()
+                dst = (ws_root / rel).resolve()
+                if src.is_file() and str(dst).startswith(str(ws_root)):
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+        return data
 
 
 SkepticHook = Callable[[dict[str, Any]], AdversarialReport]
@@ -535,6 +719,119 @@ class EngineeringVerifier:
             repair_directives=directives,
         )
 
+    def evaluate_constraints(
+        self,
+        constraints: list[HardConstraint | dict[str, Any]],
+        quantities: dict[str, dict[str, Any]],
+        variables: dict[str, float] | None = None,
+    ) -> HardConstraintGateResult:
+        """Evaluate hard and soft engineering constraints with unit conversion (G=1 gate)."""
+        vars_map = dict(variables or {})
+        findings: list[VerificationFinding] = []
+        failed_hard: list[VerificationFinding] = []
+        failed_soft: list[VerificationFinding] = []
+        met_count = 0
+
+        op_map: dict[str, Callable[[float, float, float], bool]] = {
+            "<=": lambda v, lim, tol: v <= lim + tol,
+            "<": lambda v, lim, tol: v < lim,
+            ">=": lambda v, lim, tol: v >= lim - tol,
+            ">": lambda v, lim, tol: v > lim,
+            "==": lambda v, lim, tol: abs(v - lim) <= tol,
+            "!=": lambda v, lim, tol: abs(v - lim) > tol,
+        }
+
+        for idx, raw_c in enumerate(constraints):
+            c = (
+                raw_c
+                if isinstance(raw_c, HardConstraint)
+                else HardConstraint(
+                    constraint_id=str(raw_c.get("constraint_id") or raw_c.get("id") or f"constraint_{idx + 1}"),
+                    metric_key=str(raw_c["metric_key"]),
+                    op=str(raw_c["op"]),  # type: ignore[arg-type]
+                    limit=float(raw_c["limit"]),
+                    unit=str(raw_c.get("unit", "")),
+                    hard=bool(raw_c.get("hard", True)),
+                    description=str(raw_c.get("description", "")),
+                    source_clause=str(raw_c.get("source_clause", "")),
+                    tol=float(raw_c.get("tol", 1e-9)),
+                )
+            )
+            q_entry = quantities.get(c.metric_key)
+            val: float | None = None
+            actual_unit = ""
+            if isinstance(q_entry, dict) and isinstance(q_entry.get("value"), (int, float)):
+                val = float(q_entry["value"])
+                actual_unit = str(q_entry.get("unit", ""))
+            elif c.metric_key in vars_map:
+                val = float(vars_map[c.metric_key])
+                actual_unit = c.unit
+
+            if val is None or math.isnan(val) or math.isinf(val):
+                f = VerificationFinding(
+                    check_id=f"constraint:{c.constraint_id}",
+                    category="hard_constraint" if c.hard else "soft_constraint",
+                    passed=False,
+                    severity="error" if c.hard else "warning",
+                    message=f"Constraint '{c.constraint_id}' metric '{c.metric_key}' is missing or non-finite.",
+                    repair_directive=f"Compute finite '{c.metric_key}' satisfying {c.metric_key} {c.op} {c.limit} {c.unit}.",
+                )
+                findings.append(f)
+                (failed_hard if c.hard else failed_soft).append(f)
+                continue
+
+            if c.unit and actual_unit and actual_unit != c.unit:
+                try:
+                    val = convert_value(val, actual_unit, c.unit)
+                except UnitDimensionError as exc:
+                    f = VerificationFinding(
+                        check_id=f"constraint:{c.constraint_id}",
+                        category="hard_constraint" if c.hard else "soft_constraint",
+                        passed=False,
+                        severity="error" if c.hard else "warning",
+                        message=f"Constraint '{c.constraint_id}' unit mismatch: {exc}",
+                        repair_directive=f"Express '{c.metric_key}' in '{c.unit}'.",
+                    )
+                    findings.append(f)
+                    (failed_hard if c.hard else failed_soft).append(f)
+                    continue
+
+            fn = op_map.get(c.op)
+            ok = bool(fn(val, c.limit, c.tol)) if fn is not None else False
+            if ok:
+                met_count += 1
+            f = VerificationFinding(
+                check_id=f"constraint:{c.constraint_id}",
+                category="hard_constraint" if c.hard else "soft_constraint",
+                passed=ok,
+                severity="info" if ok else ("error" if c.hard else "warning"),
+                message=(
+                    f"{'HARD' if c.hard else 'SOFT'} {c.constraint_id}: "
+                    f"{c.metric_key}={val:.6g} {c.unit} {c.op} {c.limit:.6g} {c.unit} -> {'PASS' if ok else 'FAIL'}"
+                ),
+                repair_directive="" if ok else (
+                    f"Adjust design so {c.metric_key} {c.op} {c.limit} {c.unit}"
+                    + (f" ({c.source_clause})" if c.source_clause else "")
+                ),
+            )
+            findings.append(f)
+            if not ok:
+                (failed_hard if c.hard else failed_soft).append(f)
+
+        total = len(constraints)
+        p_frac = (met_count / total) if total > 0 else 1.0
+        g_ok = len(failed_hard) == 0
+        return HardConstraintGateResult(
+            g_feasible=g_ok,
+            G=1 if g_ok else 0,
+            p=round(p_frac, 6),
+            total_constraints=total,
+            met_constraints=met_count,
+            failed_hard=failed_hard,
+            failed_soft=failed_soft,
+            findings=findings,
+        )
+
     def verify(
         self,
         task_spec: dict[str, Any],
@@ -543,7 +840,7 @@ class EngineeringVerifier:
         workspace_dir: Path | None = None,
         skeptic_fn: SkepticHook | None = None,
     ) -> VerificationResult:
-        """Run full deterministic checks + blind Skeptic adversarial verification."""
+        """Run full deterministic checks, hard-constraint gate (G=1), and blind Skeptic verification."""
         findings: list[VerificationFinding] = []
 
         # 1. Deliverable schema & required files
@@ -605,7 +902,14 @@ class EngineeringVerifier:
         if equations:
             findings.extend(self.check_equations(equations, variables))
 
-        # 4. Blind Skeptic adversarial verification (receives zero solver scratchpad)
+        # 4. Hard-Constraint Gate evaluation (G=1 first)
+        constraints = list(task_spec.get("constraints", []))
+        gate_res: HardConstraintGateResult | None = None
+        if constraints:
+            gate_res = self.evaluate_constraints(constraints, quantities, variables)
+            findings.extend(gate_res.findings)
+
+        # 5. Blind Skeptic adversarial verification (receives zero solver scratchpad)
         blind_payload = {
             "task_id": task_spec.get("task_id", ""),
             "discipline": task_spec.get("discipline", ""),
@@ -623,8 +927,8 @@ class EngineeringVerifier:
         }
         adv = skeptic_fn(blind_payload) if skeptic_fn else self._default_blind_skeptic(blind_payload)
 
-        det_errors = [f for f in findings if not f.passed]
-        repair_directives = [f.repair_directive for f in det_errors if f.repair_directive]
+        det_errors = [f for f in findings if not f.passed and f.severity == "error"]
+        repair_directives = [f.repair_directive for f in findings if not f.passed and f.repair_directive]
         for d in adv.repair_directives:
             if d and d not in repair_directives:
                 repair_directives.append(d)
@@ -640,14 +944,42 @@ class EngineeringVerifier:
         )
         raw_ratio = passed_checks / total_checks
         if overall == "SURVIVED" and not det_errors:
-            reward = round(min(1.0, 0.75 + 0.25 * raw_ratio), 4)
             passed = True
+        else:
+            passed = False
+
+        # Compute exact s = 0.4 * p + 0.6 * G * O' breakdown
+        g_val = 1 if (passed and (gate_res is None or gate_res.G == 1)) else 0
+        if gate_res is not None and gate_res.total_constraints > 0:
+            p_val = gate_res.p
+        else:
+            p_val = raw_ratio
+
+        obj_spec = task_spec.get("objective") or {}
+        o_naive = float(obj_spec.get("o_naive", 0.0))
+        if isinstance(deliverable.get("objective_value"), (int, float)):
+            o_val = float(deliverable["objective_value"])
+        elif "objective_key" in obj_spec and obj_spec["objective_key"] in variables:
+            raw_obj = float(variables[obj_spec["objective_key"]])
+            bound = float(obj_spec.get("bound", 1.0))
+            direction = str(obj_spec.get("direction", "minimize"))
+            if direction == "minimize":
+                o_val = (bound / raw_obj) if raw_obj > 0 else 0.0
+            else:
+                o_val = (raw_obj / bound) if bound > 0 else 0.0
+        else:
+            o_val = 1.0 if g_val == 1 else 0.0
+
+        score_bd = compute_ple_score(p=p_val, G=g_val, O=o_val, O_naive=o_naive)
+
+        if constraints or obj_spec:
+            reward = round(score_bd.s, 4)
+        elif overall == "SURVIVED" and not det_errors:
+            reward = round(min(1.0, 0.75 + 0.25 * raw_ratio), 4)
         elif overall == "WEAKENED" and not det_errors:
             reward = round(0.45 * raw_ratio, 4)
-            passed = False
         else:
             reward = round(0.25 * raw_ratio, 4)
-            passed = False
 
         confidence = adv.confidence if not det_errors else min(adv.confidence, 0.35)
         return VerificationResult(
@@ -658,4 +990,5 @@ class EngineeringVerifier:
             findings=findings,
             adversarial=adv,
             repair_directives=repair_directives,
+            score_breakdown=score_bd,
         )

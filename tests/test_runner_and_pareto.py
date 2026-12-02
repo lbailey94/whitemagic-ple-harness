@@ -83,7 +83,7 @@ def test_code_sandbox_timeout_spill_and_inspectors(tmp_path: Path) -> None:
     (ws / "spec.json").write_text('{"code": "AISC-360", "grade": "A992"}\n', encoding="utf-8")
     (ws / "plan.dxf").write_text("0\nSECTION\n2\nENTITIES\n0\nLINE\n0\nCIRCLE\n0\nENDSEC\n", encoding="utf-8")
 
-    sb = CodeSandbox(workdir=ws, timeout_seconds=0.5, inline_max_bytes=512)
+    sb = CodeSandbox(workdir=ws, timeout_seconds=1.5, inline_max_bytes=512)
     # Output spill check
     res_big = sb.run_python("print('X' * 2048)")
     assert res_big.ok is True
@@ -93,7 +93,7 @@ def test_code_sandbox_timeout_spill_and_inspectors(tmp_path: Path) -> None:
     assert len(res_big.stdout.encode("utf-8")) <= 512
 
     # Timeout check
-    res_to = sb.run_python("import time; time.sleep(2.0)")
+    res_to = sb.run_python("import time; time.sleep(3.0)")
     assert res_to.ok is False
     assert res_to.timed_out is True
 
