@@ -1,0 +1,661 @@
+"""Deterministic SI/Imperial dimensional verifier, equation checker, and blind Skeptic clause audit."""
+
+from __future__ import annotations
+
+import ast
+import math
+import operator
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from harness.context_waterfall import Pin
+
+VerdictType = Literal["SURVIVED", "WEAKENED", "FALSIFIED"]
+
+# Base dimensions: (Mass kg, Length m, Time s, Current A)
+Dimension = tuple[int, int, int, int]
+
+
+class UnitDimensionError(ValueError):
+    """Raised when units are unknown or dimensionally incompatible."""
+
+
+_ATOM_UNITS: dict[str, tuple[float, Dimension]] = {
+    # Dimensionless
+    "": (1.0, (0, 0, 0, 0)),
+    "-": (1.0, (0, 0, 0, 0)),
+    "1": (1.0, (0, 0, 0, 0)),
+    "ratio": (1.0, (0, 0, 0, 0)),
+    "%": (0.01, (0, 0, 0, 0)),
+    # Length
+    "mm": (1e-3, (0, 1, 0, 0)),
+    "cm": (1e-2, (0, 1, 0, 0)),
+    "m": (1.0, (0, 1, 0, 0)),
+    "km": (1e3, (0, 1, 0, 0)),
+    "in": (0.0254, (0, 1, 0, 0)),
+    "ft": (0.3048, (0, 1, 0, 0)),
+    # Area aliases
+    "mm2": (1e-6, (0, 2, 0, 0)),
+    "cm2": (1e-4, (0, 2, 0, 0)),
+    "m2": (1.0, (0, 2, 0, 0)),
+    "in2": (0.0254**2, (0, 2, 0, 0)),
+    "ft2": (0.3048**2, (0, 2, 0, 0)),
+    # Volume aliases
+    "mm3": (1e-9, (0, 3, 0, 0)),
+    "cm3": (1e-6, (0, 3, 0, 0)),
+    "m3": (1.0, (0, 3, 0, 0)),
+    "in3": (0.0254**3, (0, 3, 0, 0)),
+    "ft3": (0.3048**3, (0, 3, 0, 0)),
+    # Second moment of area
+    "mm4": (1e-12, (0, 4, 0, 0)),
+    "m4": (1.0, (0, 4, 0, 0)),
+    "in4": (0.0254**4, (0, 4, 0, 0)),
+    # Mass
+    "g": (1e-3, (1, 0, 0, 0)),
+    "kg": (1.0, (1, 0, 0, 0)),
+    "lb": (0.45359237, (1, 0, 0, 0)),
+    "lbm": (0.45359237, (1, 0, 0, 0)),
+    # Time
+    "s": (1.0, (0, 0, 1, 0)),
+    "min": (60.0, (0, 0, 1, 0)),
+    "hr": (3600.0, (0, 0, 1, 0)),
+    # Force
+    "N": (1.0, (1, 1, -2, 0)),
+    "kN": (1e3, (1, 1, -2, 0)),
+    "MN": (1e6, (1, 1, -2, 0)),
+    "lbf": (4.4482216152605, (1, 1, -2, 0)),
+    "kip": (4448.2216152605, (1, 1, -2, 0)),
+    # Stress / Pressure
+    "Pa": (1.0, (1, -1, -2, 0)),
+    "kPa": (1e3, (1, -1, -2, 0)),
+    "MPa": (1e6, (1, -1, -2, 0)),
+    "GPa": (1e9, (1, -1, -2, 0)),
+    "psi": (6894.757293168, (1, -1, -2, 0)),
+    "ksi": (6894757.293168, (1, -1, -2, 0)),
+    "psf": (47.8802589803, (1, -1, -2, 0)),
+    "ksf": (47880.2589803, (1, -1, -2, 0)),
+    # Energy / Moment
+    "J": (1.0, (1, 2, -2, 0)),
+    "kJ": (1e3, (1, 2, -2, 0)),
+    "MJ": (1e6, (1, 2, -2, 0)),
+    # Power
+    "W": (1.0, (1, 2, -3, 0)),
+    "kW": (1e3, (1, 2, -3, 0)),
+    "MW": (1e6, (1, 2, -3, 0)),
+    # Electrical
+    "A": (1.0, (0, 0, 0, 1)),
+    "mA": (1e-3, (0, 0, 0, 1)),
+    "kA": (1e3, (0, 0, 0, 1)),
+    "V": (1.0, (1, 2, -3, -1)),
+    "mV": (1e-3, (1, 2, -3, -1)),
+    "kV": (1e3, (1, 2, -3, -1)),
+    "Ohm": (1.0, (1, 2, -3, -2)),
+    "ohm": (1.0, (1, 2, -3, -2)),
+    "kOhm": (1e3, (1, 2, -3, -2)),
+    "MOhm": (1e6, (1, 2, -3, -2)),
+    # Unit weight / density shorthands
+    "pcf": (157.087463846, (1, -2, -2, 0)),
+    "kcf": (157087.463846, (1, -2, -2, 0)),
+}
+
+_UNIT_ALIASES: dict[str, str] = {
+    "N-m": "N*m",
+    "kN-m": "kN*m",
+    "MN-m": "MN*m",
+    "kip-ft": "kip*ft",
+    "kip-in": "kip*in",
+    "lbf-ft": "lbf*ft",
+    "lbf-in": "lbf*in",
+    "ft-kip": "kip*ft",
+    "kips": "kip",
+    "ohms": "Ohm",
+    "Ω": "Ohm",
+}
+
+
+def _dim_add(a: Dimension, b: Dimension, sign: int = 1) -> Dimension:
+    return (a[0] + sign * b[0], a[1] + sign * b[1], a[2] + sign * b[2], a[3] + sign * b[3])
+
+
+def _dim_scale(a: Dimension, exp: int) -> Dimension:
+    return (a[0] * exp, a[1] * exp, a[2] * exp, a[3] * exp)
+
+
+def parse_unit(unit_str: str) -> tuple[float, Dimension]:
+    """Parse a simple or compound engineering unit into (si_scale, (M, L, T, I))."""
+    raw = (unit_str or "").strip()
+    if raw in _UNIT_ALIASES:
+        raw = _UNIT_ALIASES[raw]
+    if raw in _ATOM_UNITS:
+        return _ATOM_UNITS[raw]
+
+    norm = raw.replace("·", "*").replace(" ", "")
+    if norm in _UNIT_ALIASES:
+        norm = _UNIT_ALIASES[norm]
+    if norm in _ATOM_UNITS:
+        return _ATOM_UNITS[norm]
+
+    parts = norm.split("/")
+    if len(parts) > 2:
+        raise UnitDimensionError(f"Unsupported multi-slash unit expression: '{unit_str}'")
+
+    def eval_product(expr: str) -> tuple[float, Dimension]:
+        if not expr or expr == "1":
+            return 1.0, (0, 0, 0, 0)
+        scale = 1.0
+        dim: Dimension = (0, 0, 0, 0)
+        for token in expr.split("*"):
+            if not token:
+                raise UnitDimensionError(f"Empty token in unit expression '{unit_str}'")
+            m = re.fullmatch(r"([A-Za-z%]+)(?:\^(-?\d+))?", token)
+            if not m:
+                raise UnitDimensionError(f"Unrecognized unit token '{token}' in '{unit_str}'")
+            atom, exp_str = m.group(1), m.group(2)
+            if atom not in _ATOM_UNITS:
+                raise UnitDimensionError(f"Unknown unit atom '{atom}' in '{unit_str}'")
+            atom_scale, atom_dim = _ATOM_UNITS[atom]
+            exp = int(exp_str) if exp_str is not None else 1
+            scale *= atom_scale**exp
+            dim = _dim_add(dim, _dim_scale(atom_dim, exp), sign=1)
+        return scale, dim
+
+    num_scale, num_dim = eval_product(parts[0])
+    if len(parts) == 1:
+        return num_scale, num_dim
+    den_scale, den_dim = eval_product(parts[1])
+    return num_scale / den_scale, _dim_add(num_dim, den_dim, sign=-1)
+
+
+def convert_value(value: float, from_unit: str, to_unit: str) -> float:
+    """Convert a scalar quantity between dimensionally compatible SI/Imperial units."""
+    s1, d1 = parse_unit(from_unit)
+    s2, d2 = parse_unit(to_unit)
+    if d1 != d2:
+        raise UnitDimensionError(
+            f"Incompatible dimensions: '{from_unit}' {d1} cannot convert to '{to_unit}' {d2}."
+        )
+    return float(value) * (s1 / s2)
+
+
+_SAFE_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARY = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_SAFE_FUNCS: dict[str, Any] = {
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+}
+_SAFE_CONSTS = {"pi": math.pi, "e": math.e}
+
+
+def safe_eval_expr(expr: str, variables: dict[str, float]) -> float:
+    """Evaluate a pure arithmetic engineering expression using an AST whitelist."""
+    tree = ast.parse(expr, mode="eval")
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.Name):
+            if node.id in variables:
+                return float(variables[node.id])
+            if node.id in _SAFE_CONSTS:
+                return _SAFE_CONSTS[node.id]
+            raise ValueError(f"Unknown variable '{node.id}' in expression '{expr}'")
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
+            return float(_SAFE_BINOPS[type(node.op)](_eval(node.left), _eval(node.right)))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARY:
+            return float(_SAFE_UNARY[type(node.op)](_eval(node.operand)))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            fname = node.func.id
+            if fname in _SAFE_FUNCS and not node.keywords:
+                args = [_eval(a) for a in node.args]
+                return float(_SAFE_FUNCS[fname](*args))
+        raise ValueError(f"Unsupported AST node {type(node).__name__} in expression '{expr}'")
+
+    return _eval(tree)
+
+
+@dataclass(frozen=True)
+class VerificationFinding:
+    """Single deterministic check result."""
+
+    check_id: str
+    category: str
+    passed: bool
+    severity: Literal["info", "warning", "error"]
+    message: str
+    repair_directive: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AdversarialClaimVerdict:
+    """Blind Skeptic verdict on a single engineering claim/clause."""
+
+    claim_id: str
+    clause: str
+    verdict: VerdictType
+    confidence: float
+    skeptic_critique: str
+    repair_directive: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AdversarialReport:
+    """Aggregate Skeptic vs Solver adversarial verification result."""
+
+    overall_verdict: VerdictType
+    confidence: float
+    claim_verdicts: list[AdversarialClaimVerdict] = field(default_factory=list)
+    repair_directives: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "overall_verdict": self.overall_verdict,
+            "confidence": self.confidence,
+            "claim_verdicts": [c.to_dict() for c in self.claim_verdicts],
+            "repair_directives": list(self.repair_directives),
+        }
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """Combined deterministic + adversarial verification verdict."""
+
+    passed: bool
+    overall_verdict: VerdictType
+    confidence: float
+    reward_score: float
+    findings: list[VerificationFinding]
+    adversarial: AdversarialReport
+    repair_directives: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "overall_verdict": self.overall_verdict,
+            "confidence": self.confidence,
+            "reward_score": self.reward_score,
+            "findings": [f.to_dict() for f in self.findings],
+            "adversarial": self.adversarial.to_dict(),
+            "repair_directives": list(self.repair_directives),
+        }
+
+
+SkepticHook = Callable[[dict[str, Any]], AdversarialReport]
+
+
+class EngineeringVerifier:
+    """Deterministic unit/equation/schema verifier + blind Skeptic adversarial auditor."""
+
+    def check_unit_consistency(
+        self,
+        check_id: str,
+        value: float,
+        actual_unit: str,
+        expected_unit: str,
+        expected_value: float | None = None,
+        rel_tol: float = 1e-2,
+    ) -> VerificationFinding:
+        """Verify dimensional compatibility and optional value match after conversion."""
+        try:
+            converted = convert_value(value, actual_unit, expected_unit)
+        except UnitDimensionError as exc:
+            return VerificationFinding(
+                check_id=check_id,
+                category="unit_dimension",
+                passed=False,
+                severity="error",
+                message=str(exc),
+                repair_directive=f"Convert '{check_id}' from '{actual_unit}' to dimensionally compatible '{expected_unit}'.",
+            )
+
+        if expected_value is not None:
+            denom = max(abs(expected_value), 1e-12)
+            rel_err = abs(converted - expected_value) / denom
+            if rel_err > rel_tol:
+                return VerificationFinding(
+                    check_id=check_id,
+                    category="unit_value",
+                    passed=False,
+                    severity="error",
+                    message=(
+                        f"{check_id}: {value} {actual_unit} (= {converted:.6g} {expected_unit}) "
+                        f"deviates from expected {expected_value:.6g} {expected_unit} (rel_err={rel_err:.4%})."
+                    ),
+                    repair_directive=f"Recompute '{check_id}' in '{expected_unit}' to satisfy expected value {expected_value} +/- {rel_tol:.2%}.",
+                )
+
+        return VerificationFinding(
+            check_id=check_id,
+            category="unit_dimension",
+            passed=True,
+            severity="info",
+            message=f"{check_id}: {value} {actual_unit} -> {converted:.6g} {expected_unit} OK.",
+        )
+
+    def check_equations(
+        self, equations: list[dict[str, Any]], variables: dict[str, float]
+    ) -> list[VerificationFinding]:
+        """Verify numerical equation balance (`lhs == rhs` within tolerance)."""
+        findings: list[VerificationFinding] = []
+        for idx, eq in enumerate(equations):
+            eq_id = str(eq.get("id", f"eq_{idx + 1}"))
+            lhs_expr = str(eq["lhs"])
+            rhs_expr = str(eq["rhs"])
+            rel_tol = float(eq.get("rel_tol", 1e-3))
+            abs_tol = float(eq.get("abs_tol", 1e-6))
+            try:
+                lhs_val = safe_eval_expr(lhs_expr, variables)
+                rhs_val = safe_eval_expr(rhs_expr, variables)
+                diff = abs(lhs_val - rhs_val)
+                scale = max(abs(lhs_val), abs(rhs_val), 1.0)
+                ok = diff <= max(abs_tol, rel_tol * scale)
+                findings.append(
+                    VerificationFinding(
+                        check_id=eq_id,
+                        category="equation_balance",
+                        passed=ok,
+                        severity="info" if ok else "error",
+                        message=(
+                            f"Equation '{eq_id}': lhs({lhs_expr})={lhs_val:.6g}, "
+                            f"rhs({rhs_expr})={rhs_val:.6g}, diff={diff:.6g}"
+                        ),
+                        repair_directive="" if ok else f"Balance equation '{eq_id}' ({lhs_expr} = {rhs_expr}).",
+                    )
+                )
+            except Exception as exc:
+                findings.append(
+                    VerificationFinding(
+                        check_id=eq_id,
+                        category="equation_balance",
+                        passed=False,
+                        severity="error",
+                        message=f"Equation '{eq_id}' evaluation failed: {exc}",
+                        repair_directive=f"Provide missing variables or fix syntax for equation '{eq_id}'.",
+                    )
+                )
+        return findings
+
+    def check_deliverables(
+        self,
+        deliverable: dict[str, Any],
+        required_fields: list[str],
+        workspace_dir: Path | None = None,
+        required_files: list[str] | None = None,
+    ) -> list[VerificationFinding]:
+        """Verify required deliverable keys and non-empty generated files."""
+        findings: list[VerificationFinding] = []
+        for req_key in required_fields:
+            present = req_key in deliverable and deliverable[req_key] is not None and deliverable[req_key] != ""
+            findings.append(
+                VerificationFinding(
+                    check_id=f"field:{req_key}",
+                    category="deliverable_schema",
+                    passed=present,
+                    severity="info" if present else "error",
+                    message=f"Required field '{req_key}' {'present' if present else 'missing or empty'}.",
+                    repair_directive="" if present else f"Populate deliverable field '{req_key}'.",
+                )
+            )
+
+        if required_files:
+            for rel in required_files:
+                exists = workspace_dir is not None and (workspace_dir / rel).is_file() and (workspace_dir / rel).stat().st_size > 0
+                findings.append(
+                    VerificationFinding(
+                        check_id=f"file:{rel}",
+                        category="deliverable_file",
+                        passed=exists,
+                        severity="info" if exists else "error",
+                        message=f"Required file '{rel}' {'exists and non-empty' if exists else 'missing or empty'}.",
+                        repair_directive="" if exists else f"Write non-empty required output file '{rel}'.",
+                    )
+                )
+        return findings
+
+    def _default_blind_skeptic(self, blind_payload: dict[str, Any]) -> AdversarialReport:
+        """Deterministic blind Skeptic cross-checking solver claims against pinned clauses & limits."""
+        pins: dict[str, dict[str, Any]] = blind_payload.get("pins", {})
+        claims: list[dict[str, Any]] = blind_payload.get("claims", [])
+        quantities: dict[str, dict[str, Any]] = blind_payload.get("quantities", {})
+
+        claim_verdicts: list[AdversarialClaimVerdict] = []
+        directives: list[str] = []
+
+        if not claims:
+            directive = "Provide explicit engineering claims referencing pinned code clauses."
+            claim_verdicts.append(
+                AdversarialClaimVerdict(
+                    claim_id="C0",
+                    clause="general",
+                    verdict="WEAKENED",
+                    confidence=0.45,
+                    skeptic_critique="No structured engineering claims were submitted for clause audit.",
+                    repair_directive=directive,
+                )
+            )
+            directives.append(directive)
+        else:
+            for idx, claim in enumerate(claims):
+                cid = str(claim.get("id", f"C{idx + 1}"))
+                clause = str(claim.get("clause", ""))
+                metric_key = str(claim.get("metric_key", ""))
+                claimed_val = claim.get("value")
+                claimed_unit = str(claim.get("unit", ""))
+
+                verdict: VerdictType = "SURVIVED"
+                conf = 0.92
+                critique = "Claim consistent with pinned invariants."
+                directive = ""
+
+                # Cross-check clause citation against pinned clauses if any pin mentions it
+                pinned_clauses = {
+                    p.get("source_clause", "") for p in pins.values() if p.get("source_clause")
+                }
+                if pinned_clauses and not clause:
+                    verdict = "WEAKENED"
+                    conf = 0.62
+                    critique = "Claim omits governing code clause citation."
+                    directive = f"Cite governing clause for {cid} (expected one of {sorted(pinned_clauses)})."
+                elif metric_key and metric_key in pins:
+                    pin_info = pins[metric_key]
+                    pin_unit = str(pin_info.get("unit", ""))
+                    if pin_unit and claimed_unit:
+                        try:
+                            conv = convert_value(float(claimed_val), claimed_unit, pin_unit)
+                            if isinstance(pin_info.get("value"), (int, float)) and abs(pin_info["value"]) > 0:
+                                min_req = pin_info.get("min_value")
+                                if min_req is not None and conv < float(min_req):
+                                    verdict = "FALSIFIED"
+                                    conf = 0.95
+                                    critique = f"{cid} value {conv:.4g} {pin_unit} violates minimum pin {min_req} {pin_unit}."
+                                    directive = f"Increase {metric_key} in {cid} to >= {min_req} {pin_unit}."
+                        except (UnitDimensionError, TypeError, ValueError) as exc:
+                            verdict = "FALSIFIED"
+                            conf = 0.96
+                            critique = f"{cid} unit/value mismatch against pin '{metric_key}': {exc}"
+                            directive = f"Fix unit/value of '{metric_key}' in {cid} to match '{pin_unit}'."
+
+                # Check safety factor / utilization ratio if present in quantities
+                if verdict == "SURVIVED" and "utilization_ratio" in quantities:
+                    util = quantities["utilization_ratio"].get("value")
+                    if isinstance(util, (int, float)) and util > 1.0:
+                        verdict = "FALSIFIED"
+                        conf = 0.97
+                        critique = f"Utilization ratio {util:.3f} exceeds unity (1.0)."
+                        directive = "Redesign section/component so utilization_ratio <= 1.0."
+
+                if directive:
+                    directives.append(directive)
+                claim_verdicts.append(
+                    AdversarialClaimVerdict(
+                        claim_id=cid,
+                        clause=clause or "unspecified",
+                        verdict=verdict,
+                        confidence=conf,
+                        skeptic_critique=critique,
+                        repair_directive=directive,
+                    )
+                )
+
+        if any(c.verdict == "FALSIFIED" for c in claim_verdicts):
+            overall: VerdictType = "FALSIFIED"
+        elif any(c.verdict == "WEAKENED" for c in claim_verdicts):
+            overall = "WEAKENED"
+        else:
+            overall = "SURVIVED"
+
+        avg_conf = round(
+            sum(c.confidence for c in claim_verdicts) / max(1, len(claim_verdicts)),
+            4,
+        )
+        return AdversarialReport(
+            overall_verdict=overall,
+            confidence=avg_conf,
+            claim_verdicts=claim_verdicts,
+            repair_directives=directives,
+        )
+
+    def verify(
+        self,
+        task_spec: dict[str, Any],
+        deliverable: dict[str, Any],
+        pins: list[Pin],
+        workspace_dir: Path | None = None,
+        skeptic_fn: SkepticHook | None = None,
+    ) -> VerificationResult:
+        """Run full deterministic checks + blind Skeptic adversarial verification."""
+        findings: list[VerificationFinding] = []
+
+        # 1. Deliverable schema & required files
+        findings.extend(
+            self.check_deliverables(
+                deliverable=deliverable,
+                required_fields=list(task_spec.get("required_fields", ["summary", "quantities", "claims"])),
+                workspace_dir=workspace_dir,
+                required_files=list(task_spec.get("required_files", [])),
+            )
+        )
+
+        # 2. Unit & tolerance checks on declared quantities vs expected_outputs
+        quantities: dict[str, dict[str, Any]] = dict(deliverable.get("quantities", {}) or {})
+        expected_outputs: dict[str, dict[str, Any]] = dict(task_spec.get("expected_outputs", {}) or {})
+        variables: dict[str, float] = {}
+
+        for qname, qinfo in quantities.items():
+            if isinstance(qinfo, dict) and isinstance(qinfo.get("value"), (int, float)):
+                variables[qname] = float(qinfo["value"])
+
+        for out_name, spec in expected_outputs.items():
+            if out_name not in quantities:
+                findings.append(
+                    VerificationFinding(
+                        check_id=f"qty:{out_name}",
+                        category="unit_dimension",
+                        passed=False,
+                        severity="error",
+                        message=f"Missing expected output quantity '{out_name}'.",
+                        repair_directive=f"Compute and report quantity '{out_name}' in '{spec.get('unit', '')}'.",
+                    )
+                )
+                continue
+            q = quantities[out_name]
+            findings.append(
+                self.check_unit_consistency(
+                    check_id=f"qty:{out_name}",
+                    value=float(q["value"]),
+                    actual_unit=str(q.get("unit", "")),
+                    expected_unit=str(spec.get("unit", "")),
+                    expected_value=spec.get("expected_value"),
+                    rel_tol=float(spec.get("rel_tol", 1e-2)),
+                )
+            )
+            # Store SI-converted or expected-unit value for equation checking
+            try:
+                variables[out_name] = convert_value(
+                    float(q["value"]), str(q.get("unit", "")), str(spec.get("unit", ""))
+                )
+            except UnitDimensionError:
+                pass
+
+        # 3. Deterministic equation checks
+        for pin in pins:
+            if isinstance(pin.value, (int, float)) and pin.key not in variables:
+                variables[pin.key] = float(pin.value)
+        equations = list(task_spec.get("equations", []))
+        if equations:
+            findings.extend(self.check_equations(equations, variables))
+
+        # 4. Blind Skeptic adversarial verification (receives zero solver scratchpad)
+        blind_payload = {
+            "task_id": task_spec.get("task_id", ""),
+            "discipline": task_spec.get("discipline", ""),
+            "pins": {
+                p.key: {
+                    "value": p.value,
+                    "unit": p.unit,
+                    "source_clause": p.source_clause,
+                }
+                for p in pins
+            },
+            "quantities": quantities,
+            "claims": deliverable.get("claims", []),
+            "summary": deliverable.get("summary", ""),
+        }
+        adv = skeptic_fn(blind_payload) if skeptic_fn else self._default_blind_skeptic(blind_payload)
+
+        det_errors = [f for f in findings if not f.passed]
+        repair_directives = [f.repair_directive for f in det_errors if f.repair_directive]
+        for d in adv.repair_directives:
+            if d and d not in repair_directives:
+                repair_directives.append(d)
+
+        if det_errors:
+            overall: VerdictType = "FALSIFIED"
+        else:
+            overall = adv.overall_verdict
+
+        total_checks = max(1, len(findings) + len(adv.claim_verdicts))
+        passed_checks = sum(1 for f in findings if f.passed) + sum(
+            1 for c in adv.claim_verdicts if c.verdict == "SURVIVED"
+        )
+        raw_ratio = passed_checks / total_checks
+        if overall == "SURVIVED" and not det_errors:
+            reward = round(min(1.0, 0.75 + 0.25 * raw_ratio), 4)
+            passed = True
+        elif overall == "WEAKENED" and not det_errors:
+            reward = round(0.45 * raw_ratio, 4)
+            passed = False
+        else:
+            reward = round(0.25 * raw_ratio, 4)
+            passed = False
+
+        confidence = adv.confidence if not det_errors else min(adv.confidence, 0.35)
+        return VerificationResult(
+            passed=passed,
+            overall_verdict=overall,
+            confidence=round(confidence, 4),
+            reward_score=reward,
+            findings=findings,
+            adversarial=adv,
+            repair_directives=repair_directives,
+        )
