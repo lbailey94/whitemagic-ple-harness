@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import io
 import json
@@ -70,10 +71,13 @@ from harness.deliverables import (
     CHECK_END,
     MANIFEST_BEGIN,
     MANIFEST_END,
+    PY_SMOKE_BEGIN,
+    PY_SMOKE_END,
     SELF_CHECK_BEGIN,
     SELF_CHECK_END,
     ExpectedDeliverable,
     build_disk_check_command,
+    build_py_smoke_run_command,
     build_self_check_command,
     build_turn0_manifest_command,
     detect_binary_read_rejection,
@@ -836,6 +840,7 @@ class Agent:
         max_consecutive_image_turns: int | None = None,
         max_api_retries: int | None = None,
         sleep_fn: Any = None,
+        compact_at_tokens: int | None = None,
     ) -> None:
         self.session = session
         self.model = model_name or os.environ.get("MODEL_NAME", MODEL)
@@ -900,7 +905,15 @@ class Agent:
             self.state_dir = Path(state_dir)
             self.state_dir.mkdir(parents=True, exist_ok=True)
 
-        self.waterfall = CrystalWaterfall(max_tokens=COMPACT_AT_TOKENS)
+        self.compact_at_tokens = max(
+            1024,
+            int(
+                compact_at_tokens
+                if compact_at_tokens is not None
+                else os.environ.get("COMPACT_AT_TOKENS", str(COMPACT_AT_TOKENS))
+            ),
+        )
+        self.waterfall = CrystalWaterfall(max_tokens=self.compact_at_tokens)
         self.planner = EngineeringPlanner()
         self.verifier = EngineeringVerifier()
         self.g1_checkpoint = EarlyWriteCheckpoint(self.state_dir / "g1_checkpoints")
@@ -940,6 +953,13 @@ class Agent:
         self._missing_deliverable_retries = 0
         self._self_check_nudges = 0
         self._last_self_checked_hashes: dict[str, str] = {}
+        self._midrun_self_check_nudges = 0
+        self._midrun_self_check_runs = 0
+        self._last_midrun_self_checked_hashes: dict[str, str] = {}
+        self._midrun_deliverable_paths_touched: list[str] = []
+        self._deliverable_write_hashes: dict[str, str] = {}
+        self._last_runnable_py: dict[str, bytes] = {}
+        self._dirty_py_deliverables: set[str] = set()
 
     def _append_user_steering(self, text: str) -> None:
         """Append steering text without creating consecutive user messages."""
@@ -1059,6 +1079,141 @@ class Agent:
             return {"files": {}, "critical_issues": [], "probe_error": str(exc)}
         parsed = extract_marker_json(res.get("output") or "", SELF_CHECK_BEGIN, SELF_CHECK_END)
         return parsed or {"files": {}, "critical_issues": []}
+
+    async def _maybe_compact_proactively(self, reply: Reply | None = None) -> bool:
+        """Compact context whenever prompt tokens (or estimate) exceed compact_at or length-starved >70%."""
+        self.prompt_tokens = max(self.prompt_tokens, self.estimate_prompt_tokens())
+        threshold = self.compact_at()
+        if self.prompt_tokens > threshold:
+            return await self.compact()
+        if (
+            reply is not None
+            and reply.finish == "length"
+            and self.prompt_tokens > int(threshold * 0.70)
+        ):
+            return await self.compact(force=True, target_tokens=int(threshold * 0.70))
+        return False
+
+    async def _snapshot_runnable_py_from_bash(self, command: str) -> None:
+        """Snapshot deliverable `.py` files after a successful python/python3 bash execution."""
+        if not re.search(r"\bpython(?:3(?:\.\d+)?)?\b", command) or "-m py_compile" in command:
+            return
+        candidates: set[str] = set(self._dirty_py_deliverables) | set(self._last_runnable_py.keys())
+        for exp in self.expected_deliverables:
+            if not exp.is_glob:
+                for cand in exp.candidates:
+                    if cand.lower().endswith(".py"):
+                        candidates.add(cand)
+        for match in re.finditer(r"(?:^|[\s'\"=])((?:/[^\s'\"]+/)?output/[^\s'\"]+\.py)\b", command):
+            raw_tok = match.group(1)
+            cpath = self.path(raw_tok)
+            if self._is_deliverable_path(raw_tok, cpath):
+                candidates.add(cpath)
+
+        for cpath in sorted(candidates):
+            base = posixpath.basename(cpath)
+            if cpath in command or base in command:
+                try:
+                    raw = await self.session.read_file(cpath)
+                except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
+                    continue
+                if not raw:
+                    continue
+                try:
+                    compile(raw.decode("utf-8", "strict"), cpath, "exec")
+                except (SyntaxError, UnicodeDecodeError):
+                    continue
+                self._last_runnable_py[cpath] = raw
+                self._dirty_py_deliverables.discard(cpath)
+
+    async def _smoke_check_dirty_py(self, rollback_on_fail: bool = False) -> list[str]:
+        """Compile + smoke-run dirty `.py` deliverables; snapshot on pass or optionally rollback on fail."""
+        failures: list[str] = []
+        for cpath in sorted(list(self._dirty_py_deliverables)):
+            cmd = build_py_smoke_run_command(cpath, timeout_sec=30)
+            try:
+                res = await self.session.exec(cmd, timeout_sec=40)
+            except (taskbridge.Cancelled, asyncio.CancelledError):
+                raise
+            except (taskbridge.TaskError, RuntimeError, ValueError, OSError) as exc:
+                await self.session.log(f"py_smoke error ({cpath}): {exc}")
+                continue
+            parsed = extract_marker_json(res.get("output") or "", PY_SMOKE_BEGIN, PY_SMOKE_END)
+            if parsed and parsed.get("ok"):
+                try:
+                    raw = await self.session.read_file(cpath)
+                    if raw:
+                        self._last_runnable_py[cpath] = raw
+                except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
+                    pass
+                self._dirty_py_deliverables.discard(cpath)
+                continue
+
+            exit_code = (parsed or {}).get("exit_code", 1)
+            err_tail = (
+                (parsed or {}).get("stderr_tail")
+                or (res.get("output") or "")[-1000:]
+                or "smoke run failed"
+            )
+            if rollback_on_fail and cpath in self._last_runnable_py:
+                snap = self._last_runnable_py[cpath]
+                await self.session.write_file(cpath, snap, append=False)
+                self._dirty_py_deliverables.discard(cpath)
+                msg = (
+                    f"[wm-ple] ROLLBACK {cpath}: final smoke-run failed (exit_code={exit_code}); "
+                    f"restored last runnable snapshot ({len(snap)} bytes). "
+                    f"Error: {err_tail.splitlines()[-1][:240] if err_tail.splitlines() else ''}"
+                )
+                print(msg, file=sys.stderr, flush=True)
+                await self.session.log(msg)
+            else:
+                failures.append(f"{cpath} (exit_code={exit_code}):\n{err_tail}")
+        return failures
+
+    async def _maybe_run_midrun_self_check(self, tool_names: list[str]) -> None:
+        """Run automatic mid-run deliverable self-check on write_file/edit_file or >=Turn 15 bash changes."""
+        touched_paths = list(self._midrun_deliverable_paths_touched)
+        self._midrun_deliverable_paths_touched.clear()
+        ran_bash = "bash" in tool_names
+        if (
+            self._midrun_self_check_nudges >= 4
+            or self._midrun_self_check_runs >= 12
+            or self.turn_counter >= self.max_turns
+        ):
+            return
+        if not touched_paths and not (ran_bash and self.turn_counter >= 15):
+            return
+
+        target_paths: list[str] = []
+        current_hashes: dict[str, str] = {}
+        if self.expects_output or self.expected_deliverables or ran_bash:
+            disk_status = await self._check_deliverables_on_disk()
+            valid_files = disk_status.get("valid_files") or []
+            for vf in valid_files:
+                if isinstance(vf, dict) and vf.get("path"):
+                    p = vf["path"]
+                    target_paths.append(p)
+                    current_hashes[p] = str(vf.get("sha256") or "")
+
+        for tp in touched_paths:
+            if tp not in target_paths:
+                target_paths.append(tp)
+            if tp not in current_hashes and tp in self._deliverable_write_hashes:
+                current_hashes[tp] = self._deliverable_write_hashes[tp]
+
+        if not target_paths or current_hashes == self._last_midrun_self_checked_hashes:
+            return
+        self._last_midrun_self_checked_hashes = dict(current_hashes)
+        self._midrun_self_check_runs += 1
+        sc = await self._run_deliverable_self_check(target_paths)
+        issues = sc.get("critical_issues") or []
+        if issues:
+            self._midrun_self_check_nudges += 1
+            self._append_user_steering(
+                "[OUTPUT-SELF-CHECK (mid-run)] Critical issue(s) found in deliverable(s) on disk:\n"
+                + "\n".join(f"- {iss}" for iss in issues[:10])
+                + "\nFix these issues before continuing or finalizing."
+            )
 
     async def _maybe_inject_pacing(self, left: float | None, initial_budget: float | None) -> None:
         """Inject hard phase-gate pacing nudges and disk-verified wrap-up / missing-deliverable alerts."""
@@ -1311,6 +1466,7 @@ class Agent:
 
                 await self._maybe_inject_pacing(left=left, initial_budget=initial_budget)
                 self._maybe_inject_image_guard()
+                await self._maybe_compact_proactively()
 
                 try:
                     reply = await self.complete(head=head)
@@ -1327,6 +1483,7 @@ class Agent:
                     self.session.final_message = text
                 if not reply.calls:
                     self._emit_turn_telemetry(reply, [])
+                    await self._maybe_compact_proactively(reply=reply)
                     if visible(reply.text) and reply.finish == "length":
                         nudges, head = 0, head + reply.text
                         self._append_user_steering(
@@ -1339,49 +1496,65 @@ class Agent:
                             self.turn_counter < self.max_turns
                             and (left is None or left > self.finish_margin + 30)
                         )
-                        if can_retry and (self.expects_output or self.expected_deliverables):
-                            disk_status = await self._check_deliverables_on_disk()
-                            if (
-                                not disk_status.get("all_satisfied", False)
-                                and self._missing_deliverable_retries < 4
-                            ):
-                                self._missing_deliverable_retries += 1
-                                missing_desc = self._format_missing_deliverables(disk_status)
-                                nudges = 0
-                                self._append_user_steering(
-                                    f"[DELIVERABLE-MISSING] Finish rejected (attempt {self._missing_deliverable_retries}/4): "
-                                    f"expected deliverable(s) are missing, empty, or unmodified starter stubs on disk ({missing_desc}). "
-                                    "Do NOT claim completion without actually creating the deliverable file(s) on disk via write_file or bash!"
-                                )
-                                continue
-
-                            valid_files = disk_status.get("valid_files") or []
-                            target_paths = [
-                                vf["path"] for vf in valid_files if isinstance(vf, dict) and vf.get("path")
-                            ]
-                            current_hashes = {
-                                vf["path"]: str(vf.get("sha256") or "")
-                                for vf in valid_files
-                                if isinstance(vf, dict) and vf.get("path")
-                            }
-                            if (
-                                target_paths
-                                and current_hashes != self._last_self_checked_hashes
-                                and self._self_check_nudges < 2
-                            ):
-                                self._last_self_checked_hashes = current_hashes
-                                sc = await self._run_deliverable_self_check(target_paths)
-                                issues = sc.get("critical_issues") or []
-                                if issues:
-                                    self._self_check_nudges += 1
+                        if can_retry:
+                            if self.expects_output or self.expected_deliverables:
+                                disk_status = await self._check_deliverables_on_disk()
+                                if (
+                                    not disk_status.get("all_satisfied", False)
+                                    and self._missing_deliverable_retries < 4
+                                ):
+                                    self._missing_deliverable_retries += 1
+                                    missing_desc = self._format_missing_deliverables(disk_status)
                                     nudges = 0
                                     self._append_user_steering(
-                                        "[OUTPUT-SELF-CHECK] Critical issue(s) found in deliverable(s) on disk:\n"
-                                        + "\n".join(f"- {iss}" for iss in issues[:10])
-                                        + "\nFix these issues and re-verify before finalizing."
+                                        f"[DELIVERABLE-MISSING] Finish rejected (attempt {self._missing_deliverable_retries}/4): "
+                                        f"expected deliverable(s) are missing, empty, or unmodified starter stubs on disk ({missing_desc}). "
+                                        "Do NOT claim completion without actually creating the deliverable file(s) on disk via write_file or bash!"
                                     )
                                     continue
 
+                            if self._dirty_py_deliverables and self._self_check_nudges < 3:
+                                py_failures = await self._smoke_check_dirty_py(rollback_on_fail=False)
+                                if py_failures:
+                                    self._self_check_nudges += 1
+                                    nudges = 0
+                                    self._append_user_steering(
+                                        "[OUTPUT-SELF-CHECK] Python deliverable smoke-run failed:\n"
+                                        + "\n".join(f"- {pf}" for pf in py_failures[:4])
+                                        + "\nFix the error(s) and re-run via bash before finalizing."
+                                    )
+                                    continue
+
+                            if self.expects_output or self.expected_deliverables:
+                                valid_files = disk_status.get("valid_files") or []
+                                target_paths = [
+                                    vf["path"] for vf in valid_files if isinstance(vf, dict) and vf.get("path")
+                                ]
+                                current_hashes = {
+                                    vf["path"]: str(vf.get("sha256") or "")
+                                    for vf in valid_files
+                                    if isinstance(vf, dict) and vf.get("path")
+                                }
+                                if (
+                                    target_paths
+                                    and current_hashes != self._last_self_checked_hashes
+                                    and self._self_check_nudges < 3
+                                ):
+                                    self._last_self_checked_hashes = current_hashes
+                                    sc = await self._run_deliverable_self_check(target_paths)
+                                    issues = sc.get("critical_issues") or []
+                                    if issues:
+                                        self._self_check_nudges += 1
+                                        nudges = 0
+                                        self._append_user_steering(
+                                            "[OUTPUT-SELF-CHECK] Critical issue(s) found in deliverable(s) on disk:\n"
+                                            + "\n".join(f"- {iss}" for iss in issues[:10])
+                                            + "\nFix these issues and re-verify before finalizing."
+                                        )
+                                        continue
+
+                        if self._dirty_py_deliverables:
+                            await self._smoke_check_dirty_py(rollback_on_fail=True)
                         await self._emit_receipt()
                         return text or self.session.final_message
                     nudges += 1
@@ -1391,6 +1564,7 @@ class Agent:
                     continue
 
                 nudges, head = 0, ""
+                self._midrun_deliverable_paths_touched.clear()
                 tool_names: list[str] = []
                 for call, args in zip(reply.calls.values(), arguments):
                     tool_names.append(call["name"])
@@ -1403,13 +1577,13 @@ class Agent:
                 if left is not None:
                     self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
                 self._flush_pending_images()
+                await self._maybe_run_midrun_self_check(tool_names)
                 if tool_names and all(tname == "view_image" for tname in tool_names):
                     self.consecutive_image_turns += 1
                 elif tool_names:
                     self.consecutive_image_turns = 0
                 self._emit_turn_telemetry(reply, tool_names)
-                if self.prompt_tokens > self.compact_at():
-                    await self.compact()
+                await self._maybe_compact_proactively()
         finally:
             if self._temp_dir is not None:
                 self._temp_dir.cleanup()
@@ -1437,6 +1611,10 @@ class Agent:
         # Ensure container has verified G=1 snapshot if an interrupted step broke G=1
         if self.g1_container_snapshot and self.last_verification.get("score_breakdown", {}).get("G") == 0:
             await self._restore_container_g1()
+        # Roll back any dirty `.py` deliverable whose final edit fails smoke-run when a runnable snapshot exists
+        if self._dirty_py_deliverables:
+            await self._smoke_check_dirty_py(rollback_on_fail=True)
+        await self._maybe_compact_proactively()
         self._append_user_steering(
             f"{why} Stop working now and answer with your final summary: "
             "what you delivered, where, and the key results."
@@ -1504,7 +1682,8 @@ class Agent:
             f"{name}: {(t.get('description') or '')[:400]}\nparameters: {json.dumps(t.get('inputSchema') or {})}"
             for name, (_, t) in best
         ]
-        while len(found) > 1 and len("\n\n".join(found)) > TOOL_RESULT_CHARS:
+        limit = self._tool_result_limit()
+        while len(found) > 1 and len("\n\n".join(found)) > limit:
             found.pop()
         return "\n\n".join(found)
 
@@ -1654,9 +1833,16 @@ class Agent:
 
     def compact_at(self) -> int:
         if not self.context_window:
-            return COMPACT_AT_TOKENS
+            return self.compact_at_tokens
         room = min(self.output_ceiling, self.context_window // 2)
-        return max(self.context_window // 4, min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN))
+        return max(
+            self.context_window // 4,
+            min(self.compact_at_tokens, self.context_window - room - CONTEXT_MARGIN),
+        )
+
+    def _tool_result_limit(self) -> int:
+        """Scale single tool-output cap with `compact_at()` to prevent single-turn context jumps."""
+        return min(TOOL_RESULT_CHARS, max(8_000, int(self.compact_at() * 0.45)))
 
     def estimate_prompt_tokens(self) -> int:
         return (
@@ -1801,7 +1987,7 @@ class Agent:
                     return f"error: no tool named {name!r}; use mcp_find"
             if name in self.mcp:
                 server, t = self.mcp[name]
-                return clip(await server.call(t["name"], args))
+                return clip(await server.call(t["name"], args), limit=self._tool_result_limit())
             if name == "mcp_find":
                 return self.find_mcp(str(args.get("query", "")))
             handler = {
@@ -1815,7 +2001,10 @@ class Agent:
                 "verify_and_checkpoint": self.verify_and_checkpoint,
                 "optimize_objective": self.optimize_objective,
             }.get(name)
-            return clip(await handler(**args)) if handler else f"error: there is no tool named {name}"
+            if not handler:
+                return f"error: there is no tool named {name}"
+            res = await handler(**args)
+            return res if name == "bash" else clip(res, limit=self._tool_result_limit())
         except taskbridge.TaskError as exc:
             return f"error: {exc}"
         except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, PinImmutabilityError) as exc:
@@ -1831,8 +2020,11 @@ class Agent:
         if left is not None:
             cap = min(cap, max(1, int(left - self.finish_margin)))
         result = await self.session.exec(command, taskbridge.positive_int(timeout_sec, 120, cap))
+        if result.get("exit_code") == 0:
+            await self._snapshot_runnable_py_from_bash(command)
         note = " (timed out)" if result.get("timed_out") else ""
-        return f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+        out = f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+        return clip(out, limit=self._tool_result_limit())
 
     def _queue_image_attachment(
         self,
@@ -1951,12 +2143,34 @@ class Agent:
             expects_output=self.expects_output,
         )
 
+    def _record_deliverable_write(
+        self, path: str, cpath: str, content: str, size: int, append: bool = False
+    ) -> str:
+        """Track deliverable write hashes, mid-run self-check targets, and dirty `.py` deliverables."""
+        if not self._is_deliverable_path(path, cpath):
+            return ""
+        self.has_deliverable_write = True
+        if cpath not in self._midrun_deliverable_paths_touched:
+            self._midrun_deliverable_paths_touched.append(cpath)
+        digest = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()
+        self._deliverable_write_hashes[cpath] = f"append:{size}:{digest}" if append else digest
+        if cpath.lower().endswith(".py"):
+            self._dirty_py_deliverables.add(cpath)
+            turns_left = self.max_turns - self.turn_counter
+            if turns_left <= 3:
+                return (
+                    f" [NOTE: {max(0, turns_left)} turn(s) left before MAX_TURNS — "
+                    f"test-run {path} in `bash` immediately before finishing!]"
+                )
+        return ""
+
     async def write_file(self, path: str, content: str, append: bool = False) -> str:
         cpath = self.path(path)
         size = await self.session.write_file(cpath, content, append=bool(append))
-        if size > 0 and self._is_deliverable_path(path, cpath):
-            self.has_deliverable_write = True
-        return f"{path} now holds {size} bytes"
+        note = ""
+        if size > 0:
+            note = self._record_deliverable_write(path, cpath, content, size, append=bool(append))
+        return f"{path} now holds {size} bytes{note}"
 
     async def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
         cpath = self.path(path)
@@ -1968,9 +2182,10 @@ class Agent:
             return f"error: old_text occurs {count} times in {path}; add context to make it unique, or set replace_all"
         updated = text.replace(old_text, new_text, -1 if replace_all else 1)
         await self.session.write_file(cpath, updated)
-        if updated and self._is_deliverable_path(path, cpath):
-            self.has_deliverable_write = True
-        return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+        note = ""
+        if updated:
+            note = self._record_deliverable_write(path, cpath, updated, len(updated.encode("utf-8")))
+        return f"replaced {count if replace_all else 1} occurrence(s) in {path}{note}"
 
     async def index_workspace(self, workdir: str | None = None, max_files: int = 200) -> str:
         target = workdir or self.session.workdir
@@ -2154,28 +2369,42 @@ class Agent:
         last = max((n for n, m in enumerate(self.messages) if m["role"] == "assistant"), default=0)
         return [m for m in self.messages[last:] if m["role"] == "tool"]
 
-    async def compact(self, force: bool = False) -> bool:
+    async def compact(self, force: bool = False, target_tokens: int | None = None) -> bool:
+        target = target_tokens if target_tokens is not None else self.compact_at()
         self.waterfall.compact(current_turn=self.turn_counter)
         evicted_imgs = evict_old_images(self.messages, max_active_images=self.max_active_images)
         if evicted_imgs:
             await self.session.log(f"context: evicted {evicted_imgs} old visual attachment(s)")
             self.prompt_tokens = self.estimate_prompt_tokens()
-            if not force and self.prompt_tokens <= self.compact_at():
+            if not force and self.prompt_tokens <= target:
                 return True
         unread = {id(m) for m in self.unread()}
         results = [(n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"]
-        cuts, size = [], max(self.estimate_prompt_tokens(), self.prompt_tokens if force else 0)
-        for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-            if force and self.context_window and size <= self.compact_at():
+        cuts, size = [], max(self.estimate_prompt_tokens(), self.prompt_tokens)
+        primary = results if force else results[:-KEEP_RECENT_RESULTS]
+        for n, m in primary:
+            if force and size <= target:
                 break
             if len(m["content"]) > 600 and id(m) not in unread:
                 size -= (len(m["content"]) - 400) // 4
                 m["content"] = m["content"][:400] + "\n[... removed to save context; run the tool again if needed ...]"
                 cuts.append(n)
+        if size > target and not force and len(results) > 2:
+            cut_set = set(cuts)
+            for n, m in results[:-2]:
+                if size <= target:
+                    break
+                if n in cut_set:
+                    continue
+                if len(m["content"]) > 600 and id(m) not in unread:
+                    size -= (len(m["content"]) - 400) // 4
+                    m["content"] = m["content"][:400] + "\n[... removed to save context; run the tool again if needed ...]"
+                    cuts.append(n)
+                    cut_set.add(n)
         if cuts:
             await self.session.log(f"context: cut {len(cuts)} old tool results")
             self.prompt_tokens = self.estimate_prompt_tokens()
-            if not force or not self.context_window or self.prompt_tokens <= self.compact_at():
+            if not force or not self.context_window or self.prompt_tokens <= target:
                 return True
         cut = len(self.messages) - 6
         while cut > 3 and self.messages[cut]["role"] == "tool":

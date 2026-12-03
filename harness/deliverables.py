@@ -35,6 +35,8 @@ CHECK_BEGIN = "__WM_CHECK_BEGIN__"
 CHECK_END = "__WM_CHECK_END__"
 SELF_CHECK_BEGIN = "__WM_SELF_CHECK_BEGIN__"
 SELF_CHECK_END = "__WM_SELF_CHECK_END__"
+PY_SMOKE_BEGIN = "__WM_PY_SMOKE_BEGIN__"
+PY_SMOKE_END = "__WM_PY_SMOKE_END__"
 
 BINARY_DOCUMENT_EXTENSIONS = frozenset({
     ".pdf",
@@ -774,6 +776,8 @@ SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', '
 def check_xlsx_bytes(raw_bytes, label):
     issues = []
     sheet_info = {{}}
+    empty_sheets = []
+    register_kws = ('register', 'constraint', 'requirement', 'schedule')
     try:
         import openpyxl
         wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
@@ -781,6 +785,7 @@ def check_xlsx_bytes(raw_bytes, label):
         if not wb_f.sheetnames:
             issues.append(f'{{label}}: workbook has 0 sheets')
         total_data_rows = 0
+        skeleton_sheets = 0
         for sname in wb_f.sheetnames:
             ws_f = wb_f[sname]
             ws_v = wb_v[sname]
@@ -802,13 +807,36 @@ def check_xlsx_bytes(raw_bytes, label):
             data_rows = max(0, non_empty_rows - 1) if non_empty_rows > 0 else 0
             total_data_rows += data_rows
             sheet_info[sname] = {{'non_empty_rows': non_empty_rows, 'data_rows': data_rows}}
+            if data_rows == 0:
+                empty_sheets.append(sname)
+            if data_rows <= 1:
+                skeleton_sheets += 1
+            if any(kw in sname.lower() for kw in register_kws) and data_rows < 3:
+                issues.append(
+                    f'{{label}} sheet {{sname}}: only {{data_rows}} data row(s) populated; '
+                    f'extract and populate all applicable requirements/items'
+                )
             if err_hits:
                 issues.append(f'{{label}} sheet {{sname}}: cached formula error(s): {{err_hits}}')
+        n_sheets = len(wb_f.sheetnames)
         if wb_f.sheetnames and total_data_rows == 0:
             issues.append(f'{{label}}: all sheets are empty or header-only (0 data rows)')
+        if n_sheets >= 2 and empty_sheets:
+            listed = empty_sheets[:8]
+            more = f' (+{{len(empty_sheets) - 8}} more)' if len(empty_sheets) > 8 else ''
+            issues.append(
+                f'{{label}}: {{len(empty_sheets)}}/{{n_sheets}} empty/header-only sheet(s) '
+                f'(data_rows=0): {{listed}}{{more}}'
+            )
+        if n_sheets >= 3 and (skeleton_sheets / n_sheets) >= 0.75:
+            issues.append(
+                f'{{label}}: {{skeleton_sheets}}/{{n_sheets}} sheets have <= 1 data row; '
+                f'workbook appears to contain minimal 1-row placeholder stubs and must be populated '
+                f'with complete computed engineering results across all sheets/scenarios before finalizing'
+            )
         wb_f.close()
         wb_v.close()
-        return {{'kind': 'xlsx', 'sheets': sheet_info}}, issues
+        return {{'kind': 'xlsx', 'sheets': sheet_info, 'empty_sheets': empty_sheets}}, issues
     except ImportError:
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
@@ -932,6 +960,8 @@ def check_ifc(p, label):
         issues.append(f'{{label}}: failed to inspect IFC ({{e}})')
         return {{'kind': 'ifc', 'error': str(e)}}, issues
 
+META_TEXT_NAMES = {{'manifest.txt', 'version.txt', 'checksums.txt', 'sha256.txt', 'metadata.txt'}}
+
 def check_zip(p, label):
     issues = []
     members_meta = {{}}
@@ -950,7 +980,13 @@ def check_zip(p, label):
                 members_meta[info.filename] = info.file_size
                 low = info.filename.lower()
                 if info.file_size > 0 and info.file_size <= 20_000_000:
-                    if low.endswith(('.xlsx', '.xlsm')):
+                    base_low = low.rsplit('/', 1)[-1]
+                    if low.endswith(('.md', '.txt')) and base_low not in META_TEXT_NAMES and info.file_size < 400:
+                        issues.append(
+                            f'{{label}}!{{info.filename}}: report/memo member is a stub ({{info.file_size}} bytes); '
+                            f'populate with full engineering documentation and calculations'
+                        )
+                    elif low.endswith(('.xlsx', '.xlsm')):
                         _, sub_iss = check_xlsx_bytes(zf.read(info.filename), f'{{label}}!{{info.filename}}')
                         issues.extend(sub_iss)
                     elif low.endswith('.json'):
@@ -1016,6 +1052,61 @@ for raw in expanded:
 
 print(cfg['begin'])
 print(json.dumps({{'files': results, 'critical_issues': all_issues}}))
+print(cfg['end'])
+"""
+    return _wrap_python3_script(script)
+
+
+def build_py_smoke_run_command(py_path: str, timeout_sec: int = 30) -> str:
+    """Build container command to py_compile and smoke-run a `.py` deliverable into `/tmp/wm_py_smoke_out`."""
+    payload = {
+        "py_path": py_path,
+        "out_dir": "/tmp/wm_py_smoke_out",
+        "timeout_sec": max(1, int(timeout_sec)),
+        "begin": PY_SMOKE_BEGIN,
+        "end": PY_SMOKE_END,
+    }
+    script = f"""
+import json, pathlib, py_compile, shutil, subprocess, sys
+cfg = json.loads({json.dumps(json.dumps(payload))})
+p = pathlib.Path(cfg['py_path'])
+res = {{'path': cfg['py_path'], 'ok': False, 'exit_code': 1, 'stage': 'init', 'stderr_tail': ''}}
+if not p.is_file():
+    res['stderr_tail'] = 'file does not exist'
+else:
+    try:
+        py_compile.compile(str(p), doraise=True)
+    except Exception as e:
+        res['stage'] = 'py_compile'
+        res['stderr_tail'] = str(e)[-2000:]
+    else:
+        out_dir = pathlib.Path(cfg['out_dir'])
+        shutil.rmtree(out_dir, ignore_errors=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(p), str(out_dir)],
+                capture_output=True,
+                text=True,
+                timeout=cfg['timeout_sec'],
+            )
+            res['stage'] = 'run'
+            res['exit_code'] = int(proc.returncode)
+            res['ok'] = proc.returncode == 0
+            res['stderr_tail'] = (proc.stderr or '')[-2000:]
+            res['stdout_tail'] = (proc.stdout or '')[-1000:]
+        except subprocess.TimeoutExpired as exc:
+            res['stage'] = 'run'
+            res['exit_code'] = 124
+            raw_err = exc.stderr.decode('utf-8', 'replace') if isinstance(exc.stderr, bytes) else (exc.stderr or '')
+            res['stderr_tail'] = f'timeout after {{cfg["timeout_sec"]}}s: ' + raw_err[-1500:]
+        except Exception as exc:
+            res['stage'] = 'run'
+            res['stderr_tail'] = str(exc)[-2000:]
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+print(cfg['begin'])
+print(json.dumps(res))
 print(cfg['end'])
 """
     return _wrap_python3_script(script)
