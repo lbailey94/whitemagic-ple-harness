@@ -65,6 +65,23 @@ from harness.context_waterfall import (
     count_active_images,
     evict_old_images,
 )
+from harness.deliverables import (
+    CHECK_BEGIN,
+    CHECK_END,
+    MANIFEST_BEGIN,
+    MANIFEST_END,
+    SELF_CHECK_BEGIN,
+    SELF_CHECK_END,
+    ExpectedDeliverable,
+    build_disk_check_command,
+    build_self_check_command,
+    build_turn0_manifest_command,
+    detect_binary_read_rejection,
+    extract_expected_deliverables,
+    extract_marker_json,
+    extract_project_roots,
+    is_deliverable_path,
+)
 from harness.optimizer import ObjectiveOptimizer
 from harness.planner import EngineeringPlanner, build_remote_index_command
 from harness.receipts import build_receipt, write_receipt
@@ -181,21 +198,21 @@ bash (starts in {workdir}), read_file, view_image, write_file, edit_file, plus h
 (index_workspace, pin_invariant, verify_and_checkpoint, optimize_objective). The container has no internet access.{mcp}
 
 Scoring & Execution Protocol (s = 0.4 * p + 0.6 * G * O'):
-- Structured-Data-First Inspection: Read the entire task and inspect structured/machine-readable workspace files FIRST via `bash` \
-or `index_workspace` (JSON, CSV, YAML, Python scripts, DXF, IFC, extracted PDF text, and existing stubs/checkers/validators) \
-BEFORE calling `view_image`.
+- Structured-Data-First Inspection: A Turn-0 Auto-Workspace Manifest is attached to the task prompt. Read structured/machine-readable \
+files FIRST via ONE batch Python script in `bash` (`pymupdf`/`fitz`/`pypdf`/`pdftotext` for PDF, `openpyxl` for XLSX, `ezdxf` for DXF, \
+`zipfile` for ZIP) instead of 1-by-1 discovery loops, BEFORE calling `view_image`. Never call `read_file` on binary/document containers \
+(.pdf, .xlsx, .zip, .docx, etc.).
 - Multimodal Drawings & Images: Reserve `view_image` (with optional `crop=[x0, y0, x1, y1]` to zoom into schedule tables, \
-dimensions, notes, or legends) for visual drawings/diagrams not available in text/structured files — NEVER write ASCII-art \
+dimensions, notes, or legends) ONLY for scanned/graphical pages without embedded text or raster drawings — NEVER write ASCII-art \
 pixel readers or `pgrid` scripts! Avoid spending consecutive turns on `view_image` without running `bash` or writing code.
-- Immediately call `pin_invariant` on key extracted numbers, dimensions, equipment ratings, safety factors, load factors, and code \
-clauses after reading specs or viewing an image so they survive visual eviction and context compaction.
-- Do NOT write unrequested scratch files into {workdir} if the task asks you not to create extra files.
-- Phase 1 (G=1 Hard-Constraint Gate FIRST): Compute with python3 code (not by hand), verify units/equations/constraints, \
-write each required deliverable in the requested format early (aim for a verified G=1 candidate within the first ~10-12% of budget), \
-and call verify_and_checkpoint to persist a verified G=1 snapshot.
-- Phase 2 (O' -> 1 Optimization): Once G=1 is persisted, refine design objective O' toward 1.0 using code/SciPy or optimize_objective, \
+- Use `pin_invariant` sparingly for final critical constants, code clauses, and design limits (keep raw multi-row tables in scratch JSON/Python files rather than calling `pin_invariant` 1-by-1).
+- Do NOT write unrequested scratch files into `output/` or pollute {workdir} when the task asks for clean outputs.
+- Phase 1 (G=1 Hard-Constraint Gate FIRST): Compute with python3 code (not by hand), write a working v0 deliverable to the required `output/` \
+path early (hard phase-gate by Turn 40, ideally ~10-20% budget), and call `verify_and_checkpoint` to persist a verified G=1 snapshot.
+- Phase 2 (O' -> 1 Optimization): Once G=1 is persisted, refine design objective O' toward 1.0 using code/SciPy or `optimize_objective`, \
 re-verifying G=1 at every step (any regression automatically rolls back to the last G=1 checkpoint).
-- Before finishing, open every deliverable to confirm it is complete and readable.
+- Before finishing: Confirm every required deliverable exists on disk, is non-empty, and passes integrity checks (non-empty ZIP/XLSX without \
+`#REF!`/`#DIV/0!`, valid `.py`, and for `.ifc` models: typed IFC entities with real 3D `IfcShapeRepresentation` geometry, never placement-only proxies).
 - You have about {minutes} minutes in total (and at most {max_turns} turns); remaining time is shown after tool outputs.
 
 {plan}
@@ -903,9 +920,26 @@ class Agent:
         self.has_bash_exec = False
         self.consecutive_image_turns = 0
         self._early_pacing_sent = False
+        self._pacing_20_sent = False
         self._pacing_25_sent = False
+        self._phase_gate_40_sent = False
         self._pacing_50_sent = False
+        self._pacing_65_sent = False
+        self._pacing_80_sent = False
         self._wrapup_pacing_sent = False
+        self.project_roots: list[str] = extract_project_roots(
+            self.session.instruction, self.session.workdir
+        )
+        self.expected_deliverables, self.expects_output = extract_expected_deliverables(
+            self.session.instruction,
+            self.session.workdir,
+            project_roots=self.project_roots,
+        )
+        self.turn0_manifest: str = ""
+        self.turn0_output_baselines: dict[str, dict[str, Any]] = {}
+        self._missing_deliverable_retries = 0
+        self._self_check_nudges = 0
+        self._last_self_checked_hashes: dict[str, str] = {}
 
     def _append_user_steering(self, text: str) -> None:
         """Append steering text without creating consecutive user messages."""
@@ -924,12 +958,118 @@ class Agent:
         base = min(10, max(5, int(self.max_turns * 0.12)))
         return min(max(2, self.max_turns - 1), base) if self.max_turns >= 3 else 1
 
-    def _maybe_inject_pacing(self, left: float | None, initial_budget: float | None) -> None:
-        """Inject early-write G=1 nudges (Turn ~10/12%, 25%, 50%) and near-end wrap-up nudge."""
+    async def _collect_turn0_manifest(self) -> str:
+        """Run ONE fast container probe before Turn 1 to inventory workspace and output baselines."""
+        cmd = build_turn0_manifest_command(
+            self.project_roots,
+            expected_deliverables=self.expected_deliverables,
+        )
+        try:
+            res = await self.session.exec(cmd, timeout_sec=25)
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except (taskbridge.TaskError, RuntimeError, ValueError, OSError) as exc:
+            await self.session.log(f"turn0_manifest skipped: {exc}")
+            return ""
+        parsed = extract_marker_json(res.get("output") or "", MANIFEST_BEGIN, MANIFEST_END)
+        if not parsed:
+            return ""
+        manifest_text = str(parsed.get("manifest_text") or "").strip()
+        baselines = parsed.get("output_baselines")
+        if isinstance(baselines, dict):
+            self.turn0_output_baselines = baselines
+        if manifest_text:
+            self.turn0_manifest = manifest_text
+            self.waterfall.add_span("manifest", manifest_text, turn=0)
+        return manifest_text
+
+    async def _check_deliverables_on_disk(self) -> dict[str, Any]:
+        """Probe container disk for expected deliverables and non-starter output/ files."""
+        cmd = build_disk_check_command(
+            self.project_roots,
+            self.expected_deliverables,
+            self.turn0_output_baselines,
+            expects_output=self.expects_output,
+        )
+        try:
+            res = await self.session.exec(cmd, timeout_sec=15)
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except (taskbridge.TaskError, RuntimeError, ValueError, OSError) as exc:
+            await self.session.log(f"disk_check error: {exc}")
+            return {
+                "all_satisfied": self.has_deliverable_write,
+                "expected_results": [],
+                "output_files": [],
+                "valid_files": [],
+                "probe_error": str(exc),
+            }
+        parsed = extract_marker_json(res.get("output") or "", CHECK_BEGIN, CHECK_END)
+        if not parsed:
+            return {
+                "all_satisfied": self.has_deliverable_write,
+                "expected_results": [],
+                "output_files": [],
+                "valid_files": [],
+            }
+        if parsed.get("all_satisfied"):
+            self.has_deliverable_write = True
+        elif not self.expected_deliverables and not self.expects_output and parsed.get("valid_files"):
+            self.has_deliverable_write = True
+        return parsed
+
+    @staticmethod
+    def _format_missing_deliverables(disk_status: dict[str, Any]) -> str:
+        """Format unsatisfied deliverable paths and reasons concisely."""
+        parts: list[str] = []
+        for er in disk_status.get("expected_results") or []:
+            if er.get("satisfied") or er.get("optional"):
+                continue
+            spec = str(er.get("raw_spec") or "")
+            hits = er.get("hits") or []
+            if not hits:
+                parts.append(f"{spec} (missing)")
+            elif any(h.get("unmodified_starter") for h in hits):
+                parts.append(f"{spec} (unmodified Turn-0 starter stub)")
+            elif any(h.get("size", 0) == 0 for h in hits):
+                parts.append(f"{spec} (0 bytes)")
+            else:
+                parts.append(f"{spec} (invalid)")
+        if not parts:
+            out_files = disk_status.get("output_files") or []
+            if not out_files:
+                return "no files found in output/"
+            if all(f.get("unmodified_starter") for f in out_files):
+                return "only untouched Turn-0 starter file(s) in output/"
+            return "output/ contains only empty/unmodified file(s)"
+        return ", ".join(parts)
+
+    async def _run_deliverable_self_check(self, paths: list[str]) -> dict[str, Any]:
+        """Run general-purpose container self-check on deliverable files by extension."""
+        clean_paths = [self.path(p) if not p.startswith("/") else p for p in paths if p]
+        if not clean_paths:
+            return {"files": {}, "critical_issues": []}
+        cmd = build_self_check_command(clean_paths, instruction=self.session.instruction)
+        try:
+            res = await self.session.exec(cmd, timeout_sec=20)
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except (taskbridge.TaskError, RuntimeError, ValueError, OSError) as exc:
+            await self.session.log(f"self_check error: {exc}")
+            return {"files": {}, "critical_issues": [], "probe_error": str(exc)}
+        parsed = extract_marker_json(res.get("output") or "", SELF_CHECK_BEGIN, SELF_CHECK_END)
+        return parsed or {"files": {}, "critical_issues": []}
+
+    async def _maybe_inject_pacing(self, left: float | None, initial_budget: float | None) -> None:
+        """Inject hard phase-gate pacing nudges and disk-verified wrap-up / missing-deliverable alerts."""
         early_turn = self._early_write_turn()
         wrap_turn = max(2, self.max_turns - 5) if self.max_turns >= 7 else max(2, self.max_turns - 1)
+        turn_20 = min(20, max(early_turn + 1, int(self.max_turns * 0.20)))
         followup_25_turn = max(early_turn + 1, int(self.max_turns * 0.25))
+        turn_40_gate = min(40, max(2, int(self.max_turns * 0.40)))
         followup_50_turn = max(followup_25_turn + 1, int(self.max_turns * 0.50))
+        turn_65 = min(65, int(self.max_turns * 0.65))
+        turn_80 = min(80, int(self.max_turns * 0.80))
 
         elapsed_ratio = (
             (initial_budget - left) / initial_budget
@@ -942,6 +1082,23 @@ class Agent:
             and (initial_budget is None or initial_budget > self.finish_margin + 120)
         )
         wrapping_now = self.turn_counter >= wrap_turn or time_wrap
+
+        need_disk_probe = (
+            (not self._wrapup_pacing_sent and wrapping_now and (self.expects_output or bool(self.expected_deliverables)))
+            or (
+                not self.has_deliverable_write
+                and not wrapping_now
+                and (
+                    (self.max_turns >= 25 and not self._pacing_20_sent and (self.turn_counter >= turn_20 or elapsed_ratio >= 0.20))
+                    or (self.max_turns >= 15 and not self._phase_gate_40_sent and (self.turn_counter >= turn_40_gate or elapsed_ratio >= 0.40))
+                    or (self.max_turns >= 25 and not self._pacing_65_sent and (self.turn_counter >= turn_65 or elapsed_ratio >= 0.65))
+                    or (self.max_turns >= 25 and not self._pacing_80_sent and (self.turn_counter >= turn_80 or elapsed_ratio >= 0.80))
+                )
+            )
+        )
+        disk_status: dict[str, Any] | None = None
+        if need_disk_probe:
+            disk_status = await self._check_deliverables_on_disk()
 
         if not self.has_deliverable_write:
             action_note = (
@@ -957,6 +1114,21 @@ class Agent:
                     "G=1 candidate deliverable NOW (early-write checkpoint) before optimizing O'!"
                 )
             elif (
+                self.max_turns >= 25
+                and self._early_pacing_sent
+                and not self._pacing_20_sent
+                and not self._wrapup_pacing_sent
+                and not wrapping_now
+                and (self.turn_counter >= turn_20 or elapsed_ratio >= 0.20)
+            ):
+                self._pacing_20_sent = True
+                if disk_status is None or not disk_status.get("all_satisfied"):
+                    missing = self._format_missing_deliverables(disk_status) if disk_status else "output/ deliverables"
+                    self._append_user_steering(
+                        f"[EARLY-CHECK] Turn {self.turn_counter}/{self.max_turns} (20% budget): "
+                        f"deliverable(s) not yet on disk ({missing}). Start synthesizing a v0 candidate deliverable now."
+                    )
+            elif (
                 self._early_pacing_sent
                 and not self._pacing_25_sent
                 and not self._wrapup_pacing_sent
@@ -969,6 +1141,21 @@ class Agent:
                     "Write and verify a working G=1 candidate deliverable immediately so your score floor is protected."
                 )
             elif (
+                self.max_turns >= 15
+                and not self._phase_gate_40_sent
+                and not self._wrapup_pacing_sent
+                and not wrapping_now
+                and (self.turn_counter >= turn_40_gate or elapsed_ratio >= 0.40)
+            ):
+                self._phase_gate_40_sent = True
+                if disk_status is None or not disk_status.get("all_satisfied"):
+                    missing = self._format_missing_deliverables(disk_status) if disk_status else "expected deliverables"
+                    self._append_user_steering(
+                        f"[PHASE-GATE] HARD GATE at turn {self.turn_counter}/{self.max_turns}: "
+                        f"expected deliverable(s) still missing/unmodified on disk ({missing}). "
+                        "STOP further file exploration NOW and write a working v0 deliverable to disk IMMEDIATELY!"
+                    )
+            elif (
                 self._pacing_25_sent
                 and not self._pacing_50_sent
                 and not self._wrapup_pacing_sent
@@ -980,12 +1167,48 @@ class Agent:
                     f"[PACING] 50% budget check (turn {self.turn_counter}/{self.max_turns}): {action_note}. "
                     "Stop exploring and write/verify a feasible G=1 deliverable immediately!"
                 )
+            elif (
+                self.max_turns >= 25
+                and not self._pacing_65_sent
+                and not self._wrapup_pacing_sent
+                and not wrapping_now
+                and (self.turn_counter >= turn_65 or elapsed_ratio >= 0.65)
+            ):
+                self._pacing_65_sent = True
+                if disk_status is None or not disk_status.get("all_satisfied"):
+                    missing = self._format_missing_deliverables(disk_status) if disk_status else "expected deliverables"
+                    self._append_user_steering(
+                        f"[PHASE-GATE] 65% budget escalation (turn {self.turn_counter}/{self.max_turns}): "
+                        f"deliverable(s) STILL missing on disk ({missing}). Write a working deliverable immediately!"
+                    )
+            elif (
+                self.max_turns >= 25
+                and not self._pacing_80_sent
+                and not self._wrapup_pacing_sent
+                and not wrapping_now
+                and (self.turn_counter >= turn_80 or elapsed_ratio >= 0.80)
+            ):
+                self._pacing_80_sent = True
+                if disk_status is None or not disk_status.get("all_satisfied"):
+                    missing = self._format_missing_deliverables(disk_status) if disk_status else "expected deliverables"
+                    self._append_user_steering(
+                        f"[PHASE-GATE] 80% budget CRITICAL escalation (turn {self.turn_counter}/{self.max_turns}): "
+                        f"deliverable(s) STILL missing on disk ({missing}). Abandon secondary checks and produce the file(s) NOW!"
+                    )
 
         if not self._wrapup_pacing_sent and wrapping_now:
             self._wrapup_pacing_sent = True
-            self._append_user_steering(
-                "[WRAP-UP] Finalize and verify your deliverable on disk and finish cleanly."
-            )
+            if (self.expects_output or self.expected_deliverables) and disk_status is not None and not disk_status.get("all_satisfied", False):
+                missing = self._format_missing_deliverables(disk_status)
+                self._append_user_steering(
+                    f"[CRITICAL-DELIVERABLE-MISSING] Turn {self.turn_counter}/{self.max_turns}: "
+                    f"expected deliverable(s) are STILL missing, empty, or unmodified starter stubs on disk ({missing}). "
+                    "Do NOT stop with empty tools! Immediately create and verify the required deliverable(s) in the remaining turns."
+                )
+            else:
+                self._append_user_steering(
+                    "[WRAP-UP] Finalize and verify your deliverable on disk and finish cleanly."
+                )
 
     def _maybe_inject_image_guard(self) -> None:
         """Pause consecutive view_image loops and steer toward bash inspection + G=1 write."""
@@ -1055,6 +1278,14 @@ class Agent:
             plan_text = self.planner.render_plan_prompt(dag)
             self.waterfall.add_span("plan", plan_text, turn=0)
 
+            manifest_text = await self._collect_turn0_manifest()
+            user_prompt = self.session.instruction
+            if manifest_text:
+                user_prompt = (
+                    f"{self.session.instruction}\n\n"
+                    f"## AUTO-WORKSPACE MANIFEST (Turn 0)\n{manifest_text}"
+                )
+
             self.messages = [
                 {
                     "role": "system",
@@ -1066,7 +1297,7 @@ class Agent:
                         plan=plan_text,
                     ),
                 },
-                {"role": "user", "content": self.session.instruction},
+                {"role": "user", "content": user_prompt},
             ]
 
             nudges, head = 0, ""
@@ -1078,7 +1309,7 @@ class Agent:
                 if self.turn_counter > self.max_turns:
                     return await self.finish(f"Reached MAX_TURNS ({self.max_turns}).")
 
-                self._maybe_inject_pacing(left=left, initial_budget=initial_budget)
+                await self._maybe_inject_pacing(left=left, initial_budget=initial_budget)
                 self._maybe_inject_image_guard()
 
                 try:
@@ -1104,6 +1335,53 @@ class Agent:
                         )
                         continue
                     if visible(reply.text) or nudges >= 2:
+                        can_retry = (
+                            self.turn_counter < self.max_turns
+                            and (left is None or left > self.finish_margin + 30)
+                        )
+                        if can_retry and (self.expects_output or self.expected_deliverables):
+                            disk_status = await self._check_deliverables_on_disk()
+                            if (
+                                not disk_status.get("all_satisfied", False)
+                                and self._missing_deliverable_retries < 4
+                            ):
+                                self._missing_deliverable_retries += 1
+                                missing_desc = self._format_missing_deliverables(disk_status)
+                                nudges = 0
+                                self._append_user_steering(
+                                    f"[DELIVERABLE-MISSING] Finish rejected (attempt {self._missing_deliverable_retries}/4): "
+                                    f"expected deliverable(s) are missing, empty, or unmodified starter stubs on disk ({missing_desc}). "
+                                    "Do NOT claim completion without actually creating the deliverable file(s) on disk via write_file or bash!"
+                                )
+                                continue
+
+                            valid_files = disk_status.get("valid_files") or []
+                            target_paths = [
+                                vf["path"] for vf in valid_files if isinstance(vf, dict) and vf.get("path")
+                            ]
+                            current_hashes = {
+                                vf["path"]: str(vf.get("sha256") or "")
+                                for vf in valid_files
+                                if isinstance(vf, dict) and vf.get("path")
+                            }
+                            if (
+                                target_paths
+                                and current_hashes != self._last_self_checked_hashes
+                                and self._self_check_nudges < 2
+                            ):
+                                self._last_self_checked_hashes = current_hashes
+                                sc = await self._run_deliverable_self_check(target_paths)
+                                issues = sc.get("critical_issues") or []
+                                if issues:
+                                    self._self_check_nudges += 1
+                                    nudges = 0
+                                    self._append_user_steering(
+                                        "[OUTPUT-SELF-CHECK] Critical issue(s) found in deliverable(s) on disk:\n"
+                                        + "\n".join(f"- {iss}" for iss in issues[:10])
+                                        + "\nFix these issues and re-verify before finalizing."
+                                    )
+                                    continue
+
                         await self._emit_receipt()
                         return text or self.session.final_message
                     nudges += 1
@@ -1659,20 +1937,24 @@ class Agent:
                     "schedule tables/fine print, and pin_invariant key extracted values."
                 ),
             })
-        if b"\0" in data[:8192]:
-            return f"{path} is a binary file ({len(data)} bytes); inspect it with bash (python3, unzip -l, ...)"
+        rejection = detect_binary_read_rejection(cpath, data)
+        if rejection is not None:
+            return rejection
         return data.decode("utf-8", "replace") or "(empty file)"
 
     def _is_deliverable_path(self, raw_path: str, cpath: str) -> bool:
-        workdir_prefix = self.session.workdir.rstrip("/") + "/"
-        if cpath.startswith(workdir_prefix):
-            return True
-        return not raw_path.startswith("/tmp/") and not cpath.startswith("/tmp/")
+        return is_deliverable_path(
+            raw_path=raw_path,
+            cpath=cpath,
+            workdir=self.session.workdir,
+            expected_deliverables=self.expected_deliverables,
+            expects_output=self.expects_output,
+        )
 
     async def write_file(self, path: str, content: str, append: bool = False) -> str:
         cpath = self.path(path)
         size = await self.session.write_file(cpath, content, append=bool(append))
-        if self._is_deliverable_path(path, cpath):
+        if size > 0 and self._is_deliverable_path(path, cpath):
             self.has_deliverable_write = True
         return f"{path} now holds {size} bytes"
 
@@ -1684,11 +1966,9 @@ class Agent:
             return f"error: old_text was not found in {path}"
         if count > 1 and not replace_all:
             return f"error: old_text occurs {count} times in {path}; add context to make it unique, or set replace_all"
-        await self.session.write_file(
-            cpath,
-            text.replace(old_text, new_text, -1 if replace_all else 1),
-        )
-        if self._is_deliverable_path(path, cpath):
+        updated = text.replace(old_text, new_text, -1 if replace_all else 1)
+        await self.session.write_file(cpath, updated)
+        if updated and self._is_deliverable_path(path, cpath):
             self.has_deliverable_write = True
         return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
@@ -1767,12 +2047,35 @@ class Agent:
             if file_errors:
                 ver_dict["file_errors"] = file_errors
 
+        check_targets = list(deliverable_files or [])
+        disk_status: dict[str, Any] | None = None
+        if self.expects_output or self.expected_deliverables:
+            disk_status = await self._check_deliverables_on_disk()
+            if not check_targets:
+                check_targets = [
+                    vf["path"]
+                    for vf in (disk_status.get("valid_files") or [])
+                    if isinstance(vf, dict) and vf.get("path")
+                ]
+
+        self_check: dict[str, Any] = {}
+        if check_targets:
+            self_check = await self._run_deliverable_self_check(check_targets)
+            ver_dict["self_check"] = self_check
+            for iss in self_check.get("critical_issues") or []:
+                file_errors.append(f"[OUTPUT-SELF-CHECK] {iss}")
+            if file_errors:
+                ver_dict["file_errors"] = file_errors
+
         g_final = 1 if (ver.score_breakdown.G == 1 and not file_errors) else 0
         self.last_verification = ver_dict
         self.last_deliverable = deliverable
 
         if g_final == 1:
-            self.has_deliverable_write = True
+            if not (self.expects_output or self.expected_deliverables) or (
+                disk_status is not None and disk_status.get("all_satisfied")
+            ):
+                self.has_deliverable_write = True
             ckpt = self.g1_checkpoint.persist_g1(
                 task_id=self.task_id,
                 deliverable=deliverable,
@@ -1784,12 +2087,15 @@ class Agent:
                 f"G=1 persisted s={ver.score_breakdown.s} p={ver.score_breakdown.p} O'={ver.score_breakdown.O_prime}",
                 turn=self.turn_counter,
             )
-            return json.dumps({
+            resp_payload: dict[str, Any] = {
                 "G": 1,
                 "score_breakdown": ver.score_breakdown.to_dict(),
                 "early_write_checkpoint": str(ckpt),
                 "snapshotted_files": sorted(self.g1_container_snapshot.keys()),
-            })
+            }
+            if self_check:
+                resp_payload["self_check"] = self_check
+            return json.dumps(resp_payload)
 
         restored = []
         if self.g1_container_snapshot:

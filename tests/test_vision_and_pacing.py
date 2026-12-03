@@ -54,6 +54,7 @@ async def _run_ws_agent(
     sleep_fn: Any = None,
     agent_timeout_sec: int = 600,
     client: Any = None,
+    instruction: str = "Inspect drawings.",
 ) -> tuple[Any, list[dict[str, Any]], serve.Agent]:
     fake_client = client if client is not None else _SnapshotClient(turns)
     captured_agent: list[serve.Agent] = []
@@ -89,7 +90,7 @@ async def _run_ws_agent(
                 "type": "task",
                 "protocol": 1,
                 "session": "vision-pacing-test",
-                "instruction": "Inspect drawings and produce output/solution.py.",
+                "instruction": instruction,
                 "workdir": str(workdir),
                 "limits": {
                     "agent_timeout_sec": agent_timeout_sec,
@@ -301,7 +302,12 @@ async def test_max_turns_cap_pacing_nudges_and_telemetry(
     turns = [_tool_turn(f"b{i}", "bash", {"command": "echo working"}) for i in range(1, 13)] + [
         _text_turn("Final summary at MAX_TURNS.")
     ]
-    fake_client, frames, agent = await _run_ws_agent(workdir, tmp_path / "state", turns)
+    fake_client, frames, agent = await _run_ws_agent(
+        workdir,
+        tmp_path / "state",
+        turns,
+        instruction="Inspect drawings and produce output/solution.py.",
+    )
 
     assert agent.max_turns == 10
     # 10 working turns + 1 finish(tool_choice="none") call = 11 completion calls
@@ -316,7 +322,8 @@ async def test_max_turns_cap_pacing_nudges_and_telemetry(
     assert not any("[PACING]" in str(m.get("content", "")) for m in turn3_msgs)
     turn5_msgs = fake_client.chat.completions.calls[4]["messages"]
     assert any("[PACING]" in str(m.get("content", "")) for m in turn5_msgs)
-    assert any("[WRAP-UP]" in str(m.get("content", "")) for m in turn5_msgs)
+    assert any("[CRITICAL-DELIVERABLE-MISSING]" in str(m.get("content", "")) for m in turn5_msgs)
+    assert not any("[WRAP-UP]" in str(m.get("content", "")) for m in turn5_msgs)
 
     # Verify per-turn telemetry output on stderr
     captured_err = capsys.readouterr().err
@@ -342,10 +349,16 @@ async def test_early_write_suppresses_pacing_nudge(
         _tool_turn("b5", "bash", {"command": "echo step5"}),
         _text_turn("Completed early deliverable."),
     ]
-    fake_client, _, agent = await _run_ws_agent(workdir, tmp_path / "state", turns)
+    fake_client, _, agent = await _run_ws_agent(
+        workdir,
+        tmp_path / "state",
+        turns,
+        instruction="Inspect drawings and produce output/solution.py.",
+    )
     assert agent.has_deliverable_write is True
     turn5_msgs = fake_client.chat.completions.calls[4]["messages"]
     assert not any("[PACING]" in str(m.get("content", "")) for m in turn5_msgs)
+    assert any("[WRAP-UP]" in str(m.get("content", "")) for m in turn5_msgs)
 
 
 @pytest.mark.asyncio
@@ -357,12 +370,18 @@ async def test_early_turn10_pacing_and_followups_at_100_turns(
     workdir = tmp_path / "app"
     workdir.mkdir()
 
-    # 51 read_file/non-write turns so neither bash nor deliverable write occurs initially
+    # 50 read_file/non-write turns so neither bash nor deliverable write occurs initially, then write output/solution.py
     (workdir / "notes.txt").write_text("spec\n", encoding="utf-8")
-    turns = [_tool_turn(f"r{i}", "read_file", {"path": "notes.txt"}) for i in range(1, 52)] + [
-        _text_turn("Done after 51 turns.")
+    turns = [_tool_turn(f"r{i}", "read_file", {"path": "notes.txt"}) for i in range(1, 51)] + [
+        _tool_turn("w51", "write_file", {"path": "output/solution.py", "content": "print('ok')\n"}),
+        _text_turn("Done after 51 turns."),
     ]
-    fake_client, _, agent = await _run_ws_agent(workdir, tmp_path / "state", turns)
+    fake_client, _, agent = await _run_ws_agent(
+        workdir,
+        tmp_path / "state",
+        turns,
+        instruction="Inspect drawings and produce output/solution.py.",
+    )
     assert agent.max_turns == 100
 
     # Turn 9 has no pacing; Turn 10 has initial pacing
