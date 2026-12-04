@@ -15,6 +15,13 @@ from harness.planner import (
 from harness.receipts import ExecutionReceipt, build_receipt, write_receipt
 from harness.router import BudgetExceededError, ParetoRouter, RoutingDecision
 from harness.runner import HarnessRunner, HttpZdrModelAdapter, MockModelAdapter, ModelAdapter, ModelResponse, TaskResult
+from harness.domain_verifiers import (
+    DomainVerifierEntry,
+    format_domain_guard_brief,
+    get_domain_verifier,
+    list_domain_verifiers,
+    match_domain_verifiers,
+)
 from harness.verifier import (
     AdversarialClaimVerdict,
     AdversarialReport,
@@ -39,6 +46,7 @@ __all__ = [
     "CodeSandbox",
     "CrystalWaterfall",
     "DAGNode",
+    "DomainVerifierEntry",
     "EarlyWriteCheckpoint",
     "EngineeringPlanner",
     "EngineeringVerifier",
@@ -77,6 +85,10 @@ __all__ = [
     "canonical_json",
     "compute_ple_score",
     "convert_value",
+    "format_domain_guard_brief",
+    "get_domain_verifier",
+    "list_domain_verifiers",
+    "match_domain_verifiers",
     "parse_unit",
     "sha256_canonical",
 ]

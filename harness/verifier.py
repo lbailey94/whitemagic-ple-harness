@@ -11,9 +11,14 @@ import re
 import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from harness.context_waterfall import Pin
+from harness.domain_verifiers import (
+    get_domain_verifier,
+    match_domain_verifiers,
+    normalize_domain_result,
+)
 
 VerdictType = Literal["SURVIVED", "WEAKENED", "FALSIFIED"]
 ConstraintOp = Literal["<=", "<", ">=", ">", "==", "!="]
@@ -992,3 +997,36 @@ class EngineeringVerifier:
             repair_directives=repair_directives,
             score_breakdown=score_bd,
         )
+
+    def verify_domain(
+        self,
+        root_dir: Path | str,
+        final_message: str = "",
+        task_id: str | None = None,
+        instruction: str = "",
+        deliverable_paths: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Run the matched domain verifier, or return a clean unmatched payload."""
+        entry = get_domain_verifier(task_id) if task_id else None
+        if entry is None:
+            matched = match_domain_verifiers(
+                instruction=instruction,
+                deliverable_paths=deliverable_paths or (),
+                task_id=task_id,
+                max_matches=1,
+            )
+            entry = matched[0] if matched else None
+        if entry is None:
+            return {
+                "matched": False,
+                "task_id": str(task_id or ""),
+                "domain": "",
+                "passed": False,
+                "score_estimate": 0.0,
+                "checks": [],
+                "blocking_errors": [],
+                "governing_standards": [],
+            }
+        raw = entry.module.verify_deliverables(Path(root_dir), final_message=final_message)
+        payload: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+        return normalize_domain_result(payload, task_id=entry.task_id, entry=entry)

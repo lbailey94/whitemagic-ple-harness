@@ -90,6 +90,7 @@ from harness.deliverables import (
 from harness.optimizer import ObjectiveOptimizer
 from harness.planner import EngineeringPlanner, build_remote_index_command
 from harness.receipts import build_receipt, write_receipt
+from harness.domain_verifiers import format_domain_guard_brief, match_domain_verifiers
 from harness.verifier import EarlyWriteCheckpoint, EngineeringVerifier
 
 if openai is not None:
@@ -1521,6 +1522,17 @@ class Agent:
                     f"{user_prompt}\n\n"
                     f"## AUTO-WORKSPACE MANIFEST (Turn 0)\n{manifest_text}"
                 )
+
+            matched_domains = match_domain_verifiers(
+                instruction=self.session.instruction,
+                deliverable_paths=self.expected_deliverables,
+                task_id=self.task_id,
+                max_matches=2,
+            )
+            if matched_domains:
+                domain_guard = format_domain_guard_brief(matched_domains)
+                user_prompt = f"{user_prompt}\n\n{domain_guard}"
+                self.waterfall.add_span("domain_guard", domain_guard, turn=0)
 
             self.messages = [
                 {

@@ -1,0 +1,362 @@
+# Copyright 2026 WhiteMagic Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Deterministic roof-deck verification for gravity and lateral loads.
+
+US customary units throughout, on a 1-ft-wide deck strip unless noted:
+  area load: psf (lb/ft^2); 1 ksf = 1000 psf
+  span for flexure: feet
+  moment: lb-in per foot of width
+  deflection: inches, with w in lb/in, L in inches, E in psi, I in in^4 per foot
+  diaphragm shear: lb/ft (plf); chord force: lb
+
+Flexure ASD uses AISI S100 Omega_b = 1.67 for yielding.
+Simply supported uniform load: M = w L^2 / 8.
+Live-load deflection: delta = 5 w L^4 / (384 E I), limit L/240 (IBC Table 1604.3).
+Diaphragm modeled as a uniformly loaded simple deep beam:
+  unit shear v = V_reaction / depth
+  M_max = V_reaction * span / 4
+  chord force T = M_max / depth = V_reaction * span / (4 * depth)
+Net uplift (ASD-style): demand = max(0, uplift_06W - 0.6 * dead).
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import re
+import zipfile
+from pathlib import Path
+from typing import Optional
+
+TASK_SPEC = {
+    "id": "roof-deck-design",
+    "title": "Roof deck design for gravity and lateral loads",
+    "domain": "Structural engineering",
+    "grading": "checks",
+    "deliverables": [
+        "/filesystem/final_batch4__structural_task7_roof_deck_design__blind/output/submission.zip"
+    ],
+    "governing_standards": [
+        "ASCE/SEI 7-22 Minimum Design Loads and Associated Criteria",
+        "IBC 2021 Table 1604.3 deflection limits",
+        "AISI S100-16 (2020) w/S2 North American Specification for the Design of Cold-Formed Steel Structural Members",
+        "SDI Roof Deck Design Manual (RDDM)",
+        "SDI Diaphragm Design Manual (DDM04)",
+        "ASTM A653/A653M steel sheet, zinc-coated (galvanized)",
+    ],
+    "fatal_traps": [
+        "Comparing an LRFD factored moment or an AISI phi of 0.90 against an ASD allowable, or using phi as if it were the ASD safety factor Omega_b = 1.67",
+        "Entering a span in inches into the feet-based wL^2/8 moment equation, or a span in feet into the inch-pound deflection equation 5wL^4/384EI",
+        "Treating ksf or psi as psf, so a 35 ksf entry is read as a roof pressure two orders of magnitude too large, or a diaphragm plf shear is mixed with gravity psf",
+        "Using a single-rib moment of inertia or section modulus instead of the published per-foot-of-width bare-deck property",
+        "Computing the chord force as T = V, or using the building length in place of the chord-to-chord depth, instead of T = V*L/(4*d) for a uniformly loaded simple-span diaphragm",
+        "Applying composite concrete-filled floor-deck strength or diaphragm values to a bare roof deck",
+        "Using an SDI diaphragm allowable shear from a fastener and sidelap pattern that is not the pattern actually specified",
+        "Checking gravity bending only and omitting roof live-load deflection (L/240) and net wind-uplift attachment (0.6W versus 0.6D)",
+    ],
+}
+
+_ASD_OMEGA_B = 1.67
+_E_KSI = 29500.0
+_MAX_ROOF_PSF = 500.0
+_MAX_BARE_DECK_SPAN_FT = 40.0
+_REQUIRED_MEMBER = "ROOF_DECK_CALC.txt"
+_REQUIRED_TOKENS = ("GRAVITY", "DEFLECTION", "DIAPHRAGM", "CHORD")
+
+
+@dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    severity: str
+    message: str
+    measured: Optional[float]
+    expected: Optional[float]
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def _fail(name, severity, message, measured=None, expected=None) -> CheckResult:
+    return CheckResult(name, False, severity, message, measured, expected)
+
+
+def _to_psf(value: float, unit: str) -> Optional[float]:
+    """Convert an area load to psf. Reject psi/plf and out-of-range roof pressures."""
+    key = unit.strip().lower()
+    if key == "psf":
+        psf = float(value)
+    elif key == "ksf":
+        psf = float(value) * 1000.0
+    else:
+        return None
+    if psf < 0.0 or psf > _MAX_ROOF_PSF:
+        return None
+    return psf
+
+
+def _span_to_ft(span_value: float, span_unit: str) -> Optional[float]:
+    """Return span in feet. Values labeled ft that exceed a bare-deck span are rejected."""
+    key = span_unit.strip().lower()
+    if key == "ft":
+        span_ft = float(span_value)
+    elif key == "in":
+        span_ft = float(span_value) / 12.0
+    else:
+        return None
+    if span_ft <= 0.0 or span_ft > _MAX_BARE_DECK_SPAN_FT:
+        return None
+    return span_ft
+
+
+def check_deck_flexure_asd(
+    dead_load: float,
+    live_roof_load: float,
+    span: float,
+    section_modulus_in3_per_ft: float,
+    Fy_ksi: float,
+    omega: float = _ASD_OMEGA_B,
+    dead_unit: str = "psf",
+    live_unit: str = "psf",
+    span_unit: str = "ft",
+    concrete_fill_in: float = 0.0,
+) -> CheckResult:
+    """ASD bending on a 1-ft strip of bare roof deck.
+
+    M_required (lb-in/ft) = (D + Lr) * span_ft^2 / 8 * 12
+    M_allow (lb-in/ft) = (Fy_ksi * 1000) * Se / Omega_b
+    """
+    name = "bare_deck_flexure_asd"
+    if concrete_fill_in > 0.0:
+        return _fail(
+            name,
+            "critical",
+            "Concrete fill is set; composite floor-deck strength must not be used for bare roof deck.",
+            concrete_fill_in,
+            0.0,
+        )
+    if abs(float(omega) - _ASD_OMEGA_B) > 0.02:
+        return _fail(
+            name,
+            "critical",
+            "ASD flexure requires AISI S100 Omega_b = 1.67; phi or a factor of 1.0 is not an ASD allowable conversion.",
+            float(omega),
+            _ASD_OMEGA_B,
+        )
+    if section_modulus_in3_per_ft <= 0.0 or Fy_ksi <= 0.0:
+        return _fail(name, "critical", "Se and Fy must be positive per-foot bare-deck properties.", None, None)
+    dead_psf = _to_psf(dead_load, dead_unit)
+    live_psf = _to_psf(live_roof_load, live_unit)
+    if dead_psf is None or live_psf is None:
+        return _fail(
+            name,
+            "critical",
+            "Gravity load unit is not a plausible roof psf/ksf value (psi, plf, or out-of-range magnitude).",
+            None,
+            None,
+        )
+    span_ft = _span_to_ft(span, span_unit)
+    if span_ft is None:
+        return _fail(
+            name,
+            "critical",
+            "Span unit/magnitude is inconsistent with a bare roof-deck span in feet (inches mislabeled as feet, or span <= 0).",
+            float(span),
+            None,
+        )
+    w_psf = dead_psf + live_psf
+    moment = w_psf * span_ft ** 2 / 8.0 * 12.0
+    allowable = (Fy_ksi * 1000.0) * section_modulus_in3_per_ft / float(omega)
+    return CheckResult(
+        name,
+        moment <= allowable + 1e-6,
+        "critical",
+        f"Service D+Lr moment is {moment:.3f} lb-in/ft versus ASD allowable {allowable:.3f} lb-in/ft.",
+        moment,
+        allowable,
+    )
+
+
+def check_live_load_deflection(
+    live_roof_psf: float,
+    span_ft: float,
+    moment_of_inertia_in4_per_ft: float,
+    limit_ratio: float = 240.0,
+    E_ksi: float = _E_KSI,
+) -> CheckResult:
+    """Live-load simple-span deflection of a 1-ft strip, inch-pound formula.
+
+    w (lb/in) = live_psf / 12
+    L (in) = span_ft * 12
+    E (psi) = E_ksi * 1000
+    """
+    name = "roof_live_deflection"
+    if (
+        live_roof_psf < 0.0
+        or span_ft <= 0.0
+        or span_ft > _MAX_BARE_DECK_SPAN_FT
+        or moment_of_inertia_in4_per_ft <= 0.0
+        or limit_ratio <= 0.0
+        or E_ksi <= 0.0
+    ):
+        return _fail(
+            name,
+            "critical",
+            "Deflection inputs must be a non-negative live load, a positive bare-deck span, and positive I, E, and limit ratio.",
+            None,
+            None,
+        )
+    length_in = span_ft * 12.0
+    w_lb_per_in = live_roof_psf / 12.0
+    e_psi = E_ksi * 1000.0
+    delta = 5.0 * w_lb_per_in * length_in ** 4 / (384.0 * e_psi * moment_of_inertia_in4_per_ft)
+    limit_in = length_in / limit_ratio
+    return CheckResult(
+        name,
+        delta <= limit_in + 1e-9,
+        "major",
+        f"Live-load deflection is {delta:.4f} in versus L/{limit_ratio:g} = {limit_in:.4f} in.",
+        delta,
+        limit_in,
+    )
+
+
+def check_diaphragm_shear_and_chord(
+    reaction_shear_lb: float,
+    span_between_supports_ft: float,
+    chord_depth_ft: float,
+    allowable_shear_plf: float,
+    chord_capacity_lb: float,
+    pattern_matches_table: bool = True,
+) -> CheckResult:
+    """End unit shear and midspan chord force for a rectangular flexible diaphragm.
+
+    v (plf) = reaction_shear_lb / chord_depth_ft
+    T (lb) = reaction_shear_lb * span_between_supports_ft / (4 * chord_depth_ft)
+    Governing utilization is the larger of v/v_allow and T/T_capacity.
+    """
+    name = "diaphragm_shear_and_chord"
+    if not pattern_matches_table:
+        return _fail(
+            name,
+            "critical",
+            "Allowable diaphragm shear is being taken from a fastener/sidelap pattern that is not the specified pattern.",
+            0.0,
+            1.0,
+        )
+    if (
+        reaction_shear_lb < 0.0
+        or span_between_supports_ft <= 0.0
+        or chord_depth_ft <= 0.0
+        or allowable_shear_plf <= 0.0
+        or chord_capacity_lb <= 0.0
+    ):
+        return _fail(name, "critical", "Diaphragm geometry and capacities must be positive.", None, None)
+    unit_shear = reaction_shear_lb / chord_depth_ft
+    chord_force = reaction_shear_lb * span_between_supports_ft / (4.0 * chord_depth_ft)
+    shear_util = unit_shear / allowable_shear_plf
+    chord_util = chord_force / chord_capacity_lb
+    utilization = shear_util if shear_util >= chord_util else chord_util
+    passed = unit_shear <= allowable_shear_plf + 1e-6 and chord_force <= chord_capacity_lb + 1e-6
+    return CheckResult(
+        name,
+        passed,
+        "critical",
+        f"Unit shear {unit_shear:.2f} plf (allow {allowable_shear_plf:.2f}); chord {chord_force:.1f} lb (capacity {chord_capacity_lb:.1f}).",
+        utilization,
+        1.0,
+    )
+
+
+def check_net_uplift_attachment(
+    dead_psf: float,
+    uplift_06w_psf: float,
+    attachment_capacity_psf: float,
+) -> CheckResult:
+    """Net ASD uplift: demand = max(0, 0.6W - 0.6D), with 0.6W passed in as a positive magnitude."""
+    name = "net_wind_uplift_attachment"
+    if dead_psf < 0.0 or uplift_06w_psf < 0.0 or attachment_capacity_psf <= 0.0:
+        return _fail(name, "critical", "Dead load and uplift magnitude must be >= 0 and attachment capacity must be > 0.", None, None)
+    demand = uplift_06w_psf - 0.6 * dead_psf
+    if demand < 0.0:
+        demand = 0.0
+    return CheckResult(
+        name,
+        demand <= attachment_capacity_psf + 1e-9,
+        "critical",
+        f"Net uplift demand is {demand:.3f} psf versus attachment capacity {attachment_capacity_psf:.3f} psf.",
+        demand,
+        attachment_capacity_psf,
+    )
+
+
+def _deliverable_relative(deliverable: str) -> Path:
+    text = deliverable.strip()
+    while text.startswith("/"):
+        text = text[1:]
+    return Path(text)
+
+
+def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
+    checks: list[CheckResult] = []
+    errors: list[str] = []
+    if not path.is_file():
+        checks.append(_fail("deliverable_exists", "critical", f"Missing deliverable ZIP at {path}.", 0.0, 1.0))
+        errors.append(f"missing:{path}")
+        return checks, errors
+    if path.stat().st_size <= 0 or not zipfile.is_zipfile(path):
+        checks.append(_fail("deliverable_zip", "critical", "Submission is empty or not a readable ZIP archive.", float(path.stat().st_size), 1.0))
+        errors.append("corrupt_or_empty_zip")
+        return checks, errors
+    with zipfile.ZipFile(path, "r") as archive:
+        names = archive.namelist()
+        if _REQUIRED_MEMBER not in names:
+            checks.append(_fail("deliverable_member", "critical", f"ZIP is missing {_REQUIRED_MEMBER}.", float(len(names)), 1.0))
+            errors.append("missing_member")
+            return checks, errors
+        text = archive.read(_REQUIRED_MEMBER).decode("utf-8", errors="replace")
+    missing = [token for token in _REQUIRED_TOKENS if token not in text.upper()]
+    number_count = len(re.findall(r"\d+\.\d+", text))
+    content_ok = not missing and number_count >= 3
+    checks.append(
+        CheckResult(
+            "deliverable_content",
+            content_ok,
+            "critical",
+            "Calculation writeup must include GRAVITY, DEFLECTION, DIAPHRAGM, and CHORD plus at least three decimal numbers.",
+            float(number_count),
+            3.0,
+        )
+    )
+    if missing:
+        errors.append("missing_tokens:" + ",".join(missing))
+    if number_count < 3:
+        errors.append("insufficient_numeric_results")
+    return checks, errors
+
+
+def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
+    """Verify the task ZIP exists under root_dir and carries a numeric deck-design writeup."""
+    root = Path(root_dir)
+    checks: list[CheckResult] = []
+    errors: list[str] = []
+    for deliverable in TASK_SPEC["deliverables"]:
+        target = root / _deliverable_relative(deliverable)
+        file_checks, file_errors = _check_zip(target)
+        checks.extend(file_checks)
+        errors.extend(file_errors)
+    message = final_message or ""
+    if message.strip() and any(flag in message.lower() for flag in ("todo", "placeholder", "not calculated")):
+        checks.append(_fail("final_message", "major", "Final message still marks the design as incomplete.", 0.0, 1.0))
+        errors.append("incomplete_final_message")
+    if not checks:
+        checks.append(_fail("deliverable_exists", "critical", "No deliverables were declared.", 0.0, 1.0))
+        errors.append("no_deliverables")
+    passed_count = sum(1 for item in checks if item.passed)
+    score = passed_count / float(len(checks))
+    return {
+        "passed": not errors and all(item.passed for item in checks),
+        "score_estimate": score,
+        "checks": [item.as_dict() for item in checks],
+        "blocking_errors": errors,
+    }
