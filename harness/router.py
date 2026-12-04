@@ -3,11 +3,116 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import re
 from typing import Any
 
 from harness.config import HarnessConfig, ModelEndpoint
 
 VALID_PHASES = ("index", "extract", "unit_check", "core_calc", "adversarial_verify")
+
+_PLAIN_CODE_RE = re.compile(
+    r"\b(?:parse|parser|parsing|py_compile|pytest|unittest|smoke[- ]?check|checksum|"
+    r"sha256|hash|regex|ast|csv|xlsx|dxf|pdf|zip|json|yaml|manifest|index_workspace|"
+    r"schema[- ]?check|integrity[- ]?check|unit[- ]?conversion|evaluate[- ]?equation|"
+    r"run[- ]?script|deterministic|verify[- ]?file|count[- ]?rows|ifc[- ]?check)\b",
+    re.I,
+)
+_FRONTIER_RE = re.compile(
+    r"\b(?:architect(?:ure)?|synthesi[sz]e|synthesis|physics|novel|adversarial|"
+    r"trade[- ]?off|reconcile|conflict|root[- ]?cause|diagnos(?:e|is)|"
+    r"first[- ]?principles|multi[- ]?constraint|design[- ]?strategy|routing[- ]?plan|"
+    r"creative|theorem|proof|optimize[- ]?objective)\b",
+    re.I,
+)
+_DELEGENT_SMALL_RE = re.compile(
+    r"\b(?:summari[sz]e|summary|format(?:ting)?|markdown|template|boilerplate|"
+    r"unit[- ]?check|extract[- ]?(?:fields|table|values|metadata)|classif(?:y|ication)|"
+    r"label|docstring|rewrite|clean[- ]?up|normali[sz]e|scoped|scaffold)\b",
+    re.I,
+)
+
+
+def classify_step_mode(
+    step_desc: str,
+    has_deterministic_script: bool = False,
+    estimated_tokens: int = 0,
+) -> dict[str, Any]:
+    """Classify a workflow step into ComputeWise / Delegent / Frontier Pareto routing mode.
+
+    Modes:
+    - ``plain_code_exec`` (ComputeWise ``arXiv:2611.31027``): deterministic local Python,
+      parsing, or verification offload -> ``$0`` model tokens and ``>80%`` waste cut.
+    - ``delegent_small`` (Delegent ``arXiv:2611.33098``): scoped extraction, formatting,
+      or unit-check offload to a fast/small model -> ``1/3–1/2`` frontier cost.
+    - ``frontier_judgment``: architecture, physics synthesis, novel reasoning, or
+      adversarial verification requiring frontier capacity.
+    """
+    desc = (step_desc or "").strip()
+    est_tok = max(0, int(estimated_tokens))
+    has_frontier_cue = bool(_FRONTIER_RE.search(desc))
+    has_code_cue = bool(_PLAIN_CODE_RE.search(desc))
+    has_delegent_cue = bool(_DELEGENT_SMALL_RE.search(desc))
+
+    if has_deterministic_script or (has_code_cue and not has_frontier_cue):
+        return {
+            "mode": "plain_code_exec",
+            "paper_basis": "ComputeWise (arXiv:2611.31027)",
+            "recommended_tier": "local_exec",
+            "phase": "index",
+            "estimated_model_tokens": 0,
+            "relative_cost_multiplier": 0.0,
+            "estimated_waste_reduction_pct": 85.0,
+            "offload_to_local_code": True,
+            "confidence": 0.95 if has_deterministic_script else 0.88,
+            "rationale": (
+                "Deterministic script available: offload execution/verification locally at $0 model tokens."
+                if has_deterministic_script
+                else "Deterministic parsing/verification task: offload to local Python instead of LLM tokens."
+            ),
+        }
+
+    if has_frontier_cue:
+        phase = "adversarial_verify" if "adversarial" in desc.lower() or "verify" in desc.lower() else "core_calc"
+        return {
+            "mode": "frontier_judgment",
+            "paper_basis": "Frontier Judgment",
+            "recommended_tier": "frontier",
+            "phase": phase,
+            "estimated_model_tokens": est_tok,
+            "relative_cost_multiplier": 1.0,
+            "estimated_waste_reduction_pct": 0.0,
+            "offload_to_local_code": False,
+            "confidence": 0.90,
+            "rationale": "Requires architecture, physics synthesis, conflict reconciliation, or novel reasoning.",
+        }
+
+    if has_delegent_cue or (0 < est_tok <= 8_000):
+        phase = "unit_check" if "unit" in desc.lower() or "check" in desc.lower() else "extract"
+        return {
+            "mode": "delegent_small",
+            "paper_basis": "Delegent (arXiv:2611.33098)",
+            "recommended_tier": "fast",
+            "phase": phase,
+            "estimated_model_tokens": est_tok,
+            "relative_cost_multiplier": 0.38,
+            "estimated_waste_reduction_pct": 62.0,
+            "offload_to_local_code": False,
+            "confidence": 0.84 if has_delegent_cue else 0.75,
+            "rationale": "Scoped extraction/formatting/unit-check offloaded to fast model (1/3-1/2 frontier cost).",
+        }
+
+    return {
+        "mode": "frontier_judgment",
+        "paper_basis": "Frontier Judgment",
+        "recommended_tier": "frontier",
+        "phase": "core_calc",
+        "estimated_model_tokens": est_tok,
+        "relative_cost_multiplier": 1.0,
+        "estimated_waste_reduction_pct": 0.0,
+        "offload_to_local_code": False,
+        "confidence": 0.70,
+        "rationale": "Unclassified or large-context reasoning step conservatively routed to frontier tier.",
+    }
 
 
 class BudgetExceededError(RuntimeError):
@@ -173,6 +278,43 @@ class ParetoRouter:
                 f"Run exceeded max_usd_total ({self.total_spend_usd:.6f})."
             )
         return cost
+
+    def route_step(
+        self,
+        task_id: str,
+        step_desc: str,
+        has_deterministic_script: bool = False,
+        estimated_tokens: int = 0,
+        verifier_confidence: float | None = None,
+    ) -> dict[str, Any]:
+        """Classify step via ComputeWise/Delegent and return endpoint or $0 local_exec decision."""
+        classification = classify_step_mode(
+            step_desc=step_desc,
+            has_deterministic_script=has_deterministic_script,
+            estimated_tokens=estimated_tokens,
+        )
+        if classification["mode"] == "plain_code_exec":
+            return {
+                **classification,
+                "task_id": task_id,
+                "endpoint_name": "local-python-exec",
+                "tier": "local_exec",
+                "estimated_cost_usd": 0.0,
+            }
+        in_tok = max(500, estimated_tokens or 2000)
+        out_tok = max(200, min(1200, in_tok // 3))
+        decision = self.select_endpoint(
+            task_id=task_id,
+            phase=classification["phase"],
+            verifier_confidence=verifier_confidence,
+            est_input_tokens=in_tok,
+            est_output_tokens=out_tok,
+        )
+        return {
+            **classification,
+            "task_id": task_id,
+            **decision.to_dict(),
+        }
 
     def summary(self) -> dict[str, Any]:
         return {

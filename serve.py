@@ -66,6 +66,7 @@ from harness.context_waterfall import (
     count_active_images,
     evict_old_images,
 )
+from harness.nooa_folding import SpanFoldingManager
 from harness.deliverables import (
     CHECK_BEGIN,
     CHECK_END,
@@ -199,7 +200,7 @@ _SAFE_PROXY_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 
 SYSTEM = """You are an expert engineering agent working on a task in a Linux container. Your tools act inside it: \
 bash (starts in {workdir}), read_file, view_image, write_file, edit_file, plus harness verification/indexing tools \
-(index_workspace, pin_invariant, verify_and_checkpoint, optimize_objective). The container has no internet access.{mcp}
+(index_workspace, pin_invariant, fold_span, verify_and_checkpoint, optimize_objective). The container has no internet access.{mcp}
 
 Scoring & Execution Protocol (s = 0.4 * p + 0.6 * G * O'):
 - Structured-Data-First Inspection: A Turn-0 Auto-Workspace Manifest is attached to the task prompt. Read structured/machine-readable \
@@ -372,6 +373,15 @@ TOOLS = [
         expected_outputs={"type": "object"},
         objective={"type": "object"},
         deliverable_files={"type": "array"},
+    ),
+    tool(
+        "fold_span",
+        "NOOA model-curated span folding: replace turns [start_turn, end_turn] with a compact summary_pin while preserving Turn-0 prefix and untouched suffix KV cache, pruning unreferenced scratch turns.",
+        ["start_turn", "end_turn", "summary_pin"],
+        start_turn={"type": "integer", "description": "First working turn (>=1) to fold."},
+        end_turn={"type": "integer", "description": "Last working turn to fold."},
+        summary_pin={"type": "string", "description": "Compact summary preserving verified values, file paths, and next steps."},
+        drop_unused={"type": "boolean", "description": "Delete unreferenced scratch/discovery turns instead of summarizing them (default true)."},
     ),
 ]
 
@@ -914,6 +924,7 @@ class Agent:
             ),
         )
         self.waterfall = CrystalWaterfall(max_tokens=self.compact_at_tokens)
+        self.span_folder = SpanFoldingManager()
         self.planner = EngineeringPlanner()
         self.verifier = EngineeringVerifier()
         self.g1_checkpoint = EarlyWriteCheckpoint(self.state_dir / "g1_checkpoints")
@@ -940,6 +951,7 @@ class Agent:
         self._pacing_65_sent = False
         self._pacing_80_sent = False
         self._wrapup_pacing_sent = False
+        self._runnable_gate_turns_sent: set[int] = set()
         self.project_roots: list[str] = extract_project_roots(
             self.session.instruction, self.session.workdir
         )
@@ -1010,6 +1022,7 @@ class Agent:
             self.expected_deliverables,
             self.turn0_output_baselines,
             expects_output=self.expects_output,
+            workdir=self.session.workdir,
         )
         try:
             res = await self.session.exec(cmd, timeout_sec=15)
@@ -1040,7 +1053,7 @@ class Agent:
 
     @staticmethod
     def _format_missing_deliverables(disk_status: dict[str, Any]) -> str:
-        """Format unsatisfied deliverable paths and reasons concisely."""
+        """Format unsatisfied deliverable paths, reasons, and stray parent-cwd hints concisely."""
         parts: list[str] = []
         for er in disk_status.get("expected_results") or []:
             if er.get("satisfied") or er.get("optional"):
@@ -1058,11 +1071,26 @@ class Agent:
         if not parts:
             out_files = disk_status.get("output_files") or []
             if not out_files:
-                return "no files found in output/"
-            if all(f.get("unmodified_starter") for f in out_files):
-                return "only untouched Turn-0 starter file(s) in output/"
-            return "output/ contains only empty/unmodified file(s)"
-        return ", ".join(parts)
+                base_msg = "no files found in output/"
+            elif all(f.get("unmodified_starter") for f in out_files):
+                base_msg = "only untouched Turn-0 starter file(s) in output/"
+            else:
+                base_msg = "output/ contains only empty/unmodified file(s)"
+        else:
+            base_msg = ", ".join(parts)
+
+        stray_files = disk_status.get("stray_files") or []
+        if stray_files:
+            hints: list[str] = []
+            for sf in stray_files[:3]:
+                spath = sf.get("path") or ""
+                cands = sf.get("expected_candidates") or []
+                target = cands[0] if cands else (sf.get("expected_spec") or "the anchored output/ directory")
+                hints.append(
+                    f"STRAY FILE DETECTED at {spath} ({sf.get('size', 0)}B) — move/write it to {target}"
+                )
+            base_msg = f"{base_msg}; {'; '.join(hints)}"
+        return base_msg
 
     async def _run_deliverable_self_check(self, paths: list[str]) -> dict[str, Any]:
         """Run general-purpose container self-check on deliverable files by extension."""
@@ -1094,16 +1122,37 @@ class Agent:
             return await self.compact(force=True, target_tokens=int(threshold * 0.70))
         return False
 
+    def _expected_py_deliverables(self) -> list[str]:
+        """Return deduplicated expected `.py` deliverable paths from specs and Turn-0 baselines."""
+        paths: list[str] = []
+        for exp in self.expected_deliverables:
+            if exp.is_glob:
+                continue
+            for cand in exp.candidates:
+                if cand.lower().endswith(".py") and cand not in paths:
+                    paths.append(cand)
+        for base_path in sorted(self.turn0_output_baselines):
+            if base_path.lower().endswith(".py") and base_path not in paths:
+                paths.append(base_path)
+        return paths
+
+    def _is_unmodified_turn0_starter(self, cpath: str, raw: bytes) -> bool:
+        """Return True when `raw` matches the captured Turn-0 starter baseline for `cpath`."""
+        base_info = self.turn0_output_baselines.get(cpath)
+        if not base_info:
+            return False
+        digest = hashlib.sha256(raw).hexdigest()
+        return base_info.get("size") == len(raw) and base_info.get("sha256") == digest
+
     async def _snapshot_runnable_py_from_bash(self, command: str) -> None:
         """Snapshot deliverable `.py` files after a successful python/python3 bash execution."""
         if not re.search(r"\bpython(?:3(?:\.\d+)?)?\b", command) or "-m py_compile" in command:
             return
-        candidates: set[str] = set(self._dirty_py_deliverables) | set(self._last_runnable_py.keys())
-        for exp in self.expected_deliverables:
-            if not exp.is_glob:
-                for cand in exp.candidates:
-                    if cand.lower().endswith(".py"):
-                        candidates.add(cand)
+        candidates: set[str] = (
+            set(self._dirty_py_deliverables)
+            | set(self._last_runnable_py.keys())
+            | set(self._expected_py_deliverables())
+        )
         for match in re.finditer(r"(?:^|[\s'\"=])((?:/[^\s'\"]+/)?output/[^\s'\"]+\.py)\b", command):
             raw_tok = match.group(1)
             cpath = self.path(raw_tok)
@@ -1117,7 +1166,7 @@ class Agent:
                     raw = await self.session.read_file(cpath)
                 except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
                     continue
-                if not raw:
+                if not raw or self._is_unmodified_turn0_starter(cpath, raw):
                     continue
                 try:
                     compile(raw.decode("utf-8", "strict"), cpath, "exec")
@@ -1142,7 +1191,7 @@ class Agent:
             if parsed and parsed.get("ok"):
                 try:
                     raw = await self.session.read_file(cpath)
-                    if raw:
+                    if raw and not self._is_unmodified_turn0_starter(cpath, raw):
                         self._last_runnable_py[cpath] = raw
                 except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
                     pass
@@ -1365,6 +1414,23 @@ class Agent:
                     "[WRAP-UP] Finalize and verify your deliverable on disk and finish cleanly."
                 )
 
+        py_targets = self._expected_py_deliverables()
+        if py_targets and not self._last_runnable_py and self.max_turns >= 20:
+            for gate_turn in (75, 55, 30, 15):
+                if self.turn_counter >= gate_turn and gate_turn not in self._runnable_gate_turns_sent:
+                    for t_mark in (15, 30, 55, 75):
+                        if t_mark <= gate_turn:
+                            self._runnable_gate_turns_sent.add(t_mark)
+                    targets_str = ", ".join(py_targets[:3])
+                    self._append_user_steering(
+                        f"[RUNNABLE-BASELINE-GATE] Turn {self.turn_counter}/{self.max_turns}: "
+                        f"NO modified `{targets_str}` has passed an exit-0 execution via `bash` yet "
+                        "(rollback snapshot is still empty). STOP experimental edits and IMMEDIATELY "
+                        f"write + run via `bash` a minimal valid exit-0 baseline script for `{targets_str}` "
+                        "so a rollback-safe runnable snapshot is locked in."
+                    )
+                    break
+
     def _maybe_inject_image_guard(self) -> None:
         """Pause consecutive view_image loops and steer toward bash inspection + G=1 write."""
         if (
@@ -1435,9 +1501,24 @@ class Agent:
 
             manifest_text = await self._collect_turn0_manifest()
             user_prompt = self.session.instruction
+            norm_wd = posixpath.normpath(self.session.workdir or "/")
+            nested_roots = [
+                r
+                for r in self.project_roots
+                if r != norm_wd and r.startswith(norm_wd.rstrip("/") + "/")
+            ]
+            if nested_roots:
+                anchor_root = self.project_roots[0]
+                user_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"[PATH-ANCHOR] `bash` starts in `{self.session.workdir}`, while task deliverables "
+                    f"are anchored to `{anchor_root}` (e.g., `{anchor_root}/output/...`). "
+                    f"Always `cd {anchor_root}` or use absolute paths under `{anchor_root}` when reading "
+                    f"inputs or writing deliverables; do NOT write deliverables under `{norm_wd}/output/...`."
+                )
             if manifest_text:
                 user_prompt = (
-                    f"{self.session.instruction}\n\n"
+                    f"{user_prompt}\n\n"
                     f"## AUTO-WORKSPACE MANIFEST (Turn 0)\n{manifest_text}"
                 )
 
@@ -1998,6 +2079,7 @@ class Agent:
                 "edit_file": self.edit_file,
                 "index_workspace": self.index_workspace,
                 "pin_invariant": self.pin_invariant,
+                "fold_span": self.fold_span,
                 "verify_and_checkpoint": self.verify_and_checkpoint,
                 "optimize_objective": self.optimize_objective,
             }.get(name)
@@ -2024,7 +2106,19 @@ class Agent:
             await self._snapshot_runnable_py_from_bash(command)
         note = " (timed out)" if result.get("timed_out") else ""
         out = f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
-        return clip(out, limit=self._tool_result_limit())
+        clipped = clip(out, limit=self._tool_result_limit())
+        if (
+            result.get("exit_code") != 0
+            and not self._last_runnable_py
+            and re.search(r"\bpython(?:3(?:\.\d+)?)?\b", command)
+        ):
+            py_targets = self._expected_py_deliverables()
+            if any(p in command or posixpath.basename(p) in command for p in py_targets):
+                clipped += (
+                    "\n[RUNNABLE-BASELINE-GATE] No exit-0 baseline is locked yet; "
+                    "make this script exit 0 on a minimal valid baseline first before adding complexity."
+                )
+        return clipped
 
     def _queue_image_attachment(
         self,
@@ -2213,6 +2307,78 @@ class Agent:
         )
         return json.dumps({"pinned": pin.to_dict()})
 
+    async def fold_span(
+        self,
+        start_turn: int,
+        end_turn: int,
+        summary_pin: str,
+        drop_unused: bool = True,
+    ) -> str:
+        s_turn = max(1, int(start_turn))
+        max_completed_turn = self.turn_counter - 1
+
+        # Also guard against an active in-flight assistant turn whose tool_call(s) lack responses
+        last_asst_idx = max(
+            (i for i, m in enumerate(self.messages) if m.get("role") == "assistant"),
+            default=-1,
+        )
+        if last_asst_idx >= 0:
+            tcalls = self.messages[last_asst_idx].get("tool_calls") or []
+            if tcalls:
+                expected_ids = {tc.get("id") for tc in tcalls if isinstance(tc, dict) and tc.get("id")}
+                responded_ids = {
+                    m.get("tool_call_id")
+                    for m in self.messages[last_asst_idx + 1 :]
+                    if m.get("role") == "tool" and m.get("tool_call_id")
+                }
+                if expected_ids - responded_ids:
+                    records = self.span_folder.analyze_turns(self.messages)
+                    for rec in records:
+                        if last_asst_idx in rec.message_indices:
+                            max_completed_turn = min(max_completed_turn, rec.turn_id - 1)
+                            break
+
+        e_turn = min(int(end_turn), max_completed_turn)
+        if max_completed_turn < 1 or s_turn >= self.turn_counter or e_turn < s_turn:
+            self.prompt_tokens = self.estimate_prompt_tokens()
+            return json.dumps({
+                "ok": False,
+                "reason": "cannot_fold_active_or_empty_turn",
+                "start_turn": s_turn,
+                "end_turn": e_turn,
+                "max_completed_turn": max(0, max_completed_turn),
+                "folded_turns": [],
+                "dropped_unused_turns": [],
+                "tokens_before": self.prompt_tokens,
+                "tokens_after": self.prompt_tokens,
+                "tokens_saved": 0,
+                "suffix_preserved_ratio": 1.0,
+                "kv_reuse_ratio": 1.0,
+            })
+
+        res = self.span_folder.fold_span(
+            self.messages,
+            start_turn=s_turn,
+            end_turn=e_turn,
+            summary_pin=str(summary_pin),
+            drop_unused=bool(drop_unused),
+            inplace=True,
+        )
+        self.waterfall.fold_spans(keep_recent=2)
+        self.prompt_tokens = self.estimate_prompt_tokens()
+        return json.dumps({
+            "ok": res["ok"],
+            "start_turn": res["start_turn"],
+            "end_turn": res["end_turn"],
+            "folded_turns": res["folded_turns"],
+            "dropped_unused_turns": res["dropped_unused_turns"],
+            "tokens_before": res["tokens_before"],
+            "tokens_after": res["tokens_after"],
+            "tokens_saved": res["tokens_saved"],
+            "suffix_preserved_ratio": res["suffix_preserved_ratio"],
+            "kv_reuse_ratio": res["kv_reuse_ratio"],
+        })
+
     async def _snapshot_container_files(self, paths: list[str]) -> list[str]:
         snap: dict[str, bytes] = {}
         missing: list[str] = []
@@ -2378,6 +2544,20 @@ class Agent:
             self.prompt_tokens = self.estimate_prompt_tokens()
             if not force and self.prompt_tokens <= target:
                 return True
+        if self.turn_counter >= 15:
+            prune_res = self.span_folder.prune_unused_spans(
+                self.messages,
+                current_turn=self.turn_counter,
+                inplace=True,
+            )
+            if prune_res.get("pruned_turns"):
+                await self.session.log(
+                    f"context: HKUST pruned {len(prune_res['pruned_turns'])} unused turn(s) "
+                    f"(-{prune_res['tokens_saved']} tok, kv_reuse={prune_res['kv_reuse_ratio']:.2f})"
+                )
+                self.prompt_tokens = self.estimate_prompt_tokens()
+                if not force and self.prompt_tokens <= target:
+                    return True
         unread = {id(m) for m in self.unread()}
         results = [(n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"]
         cuts, size = [], max(self.estimate_prompt_tokens(), self.prompt_tokens)

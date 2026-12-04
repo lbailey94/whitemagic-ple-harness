@@ -116,10 +116,9 @@ def _is_system_path(path: str) -> bool:
 
 def extract_project_roots(instruction: str, workdir: str) -> list[str]:
     """Return deduplicated container roots to inspect (`workdir` + roots in instruction)."""
-    candidates: list[str] = []
     norm_wd = posixpath.normpath(workdir or "/")
-    if norm_wd and not _is_system_path(norm_wd):
-        candidates.append(norm_wd)
+    wd_prefix = norm_wd.rstrip("/") + "/"
+    explicit_candidates: list[str] = []
 
     for match in _ABS_PATH_RE.finditer(instruction or ""):
         raw = _clean_token(match.group(1))
@@ -142,19 +141,29 @@ def extract_project_roots(instruction: str, workdir: str) -> list[str]:
                 root_cand = posixpath.dirname(norm)
 
         if root_cand and not _is_system_path(root_cand):
-            candidates.append(posixpath.normpath(root_cand))
+            norm_rc = posixpath.normpath(root_cand)
+            if norm_rc not in explicit_candidates:
+                explicit_candidates.append(norm_rc)
 
-    # Deduplicate and drop paths nested strictly inside another root
-    unique: list[str] = []
-    for cand in candidates:
-        if cand not in unique:
-            unique.append(cand)
+    has_nested_under_wd = bool(norm_wd) and any(
+        rc != norm_wd and rc.startswith(wd_prefix) for rc in explicit_candidates
+    )
 
+    candidates: list[str] = []
+    if norm_wd and not _is_system_path(norm_wd) and not has_nested_under_wd:
+        candidates.append(norm_wd)
+    for rc in explicit_candidates:
+        if has_nested_under_wd and rc == norm_wd:
+            continue
+        if rc not in candidates:
+            candidates.append(rc)
+
+    # Drop paths nested strictly inside another surviving root
     pruned: list[str] = []
-    for cand in unique:
+    for cand in candidates:
         if any(
-            other != cand and (cand.startswith(other.rstrip("/") + "/"))
-            for other in unique
+            other != cand and cand.startswith(other.rstrip("/") + "/")
+            for other in candidates
         ):
             continue
         pruned.append(cand)
@@ -171,9 +180,11 @@ def extract_expected_deliverables(
 ) -> tuple[list[ExpectedDeliverable], bool]:
     """Extract expected `output/` deliverable specs and whether `output/` deliverables are expected."""
     text = instruction or ""
+    norm_wd = posixpath.normpath(workdir or "/")
+    wd_prefix = norm_wd.rstrip("/") + "/"
     roots = project_roots if project_roots is not None else extract_project_roots(text, workdir)
     if not roots:
-        roots = [posixpath.normpath(workdir or "/")]
+        roots = [norm_wd]
 
     # Collect deeper explicit project roots mentioned in the instruction for candidate resolution
     cand_roots: list[str] = []
@@ -199,6 +210,16 @@ def extract_expected_deliverables(
     for r in roots:
         if r not in cand_roots:
             cand_roots.append(r)
+
+    if bool(norm_wd) and any(r != norm_wd and r.startswith(wd_prefix) for r in cand_roots):
+        cand_roots = [r for r in cand_roots if r != norm_wd]
+
+    def _is_shallower_ancestor_cand(cand_path: str, ref_cands: list[str]) -> bool:
+        if "/output/" not in cand_path:
+            return False
+        cand_root = cand_path.split("/output/", 1)[0] or "/"
+        prefix = cand_root.rstrip("/") + "/"
+        return any(rc != cand_path and rc.startswith(prefix) for rc in ref_cands)
 
     # Group mentions by canonical `output/<tail>` so `/proj/output/foo` & `output/foo` merge into one spec
     grouped: dict[str, dict[str, Any]] = {}
@@ -239,7 +260,12 @@ def extract_expected_deliverables(
             if is_abs and not entry["is_absolute"]:
                 entry["raw_spec"] = spec
                 entry["is_absolute"] = True
+                entry["candidates"] = [
+                    ec for ec in entry["candidates"] if not _is_shallower_ancestor_cand(ec, cands)
+                ]
             for c in cands:
+                if entry["is_absolute"] and not is_abs and _is_shallower_ancestor_cand(c, entry["candidates"]):
+                    continue
                 if c not in entry["candidates"]:
                     entry["candidates"].append(c)
             entry["is_glob"] = entry["is_glob"] or is_glob
@@ -282,15 +308,29 @@ def is_deliverable_path(
             norm_raw.startswith("/tmp/") or norm_cpath.startswith("/tmp/")
         ):
             return False
+        if expected_deliverables:
+            for exp in expected_deliverables:
+                for cand in exp.candidates:
+                    if exp.is_glob:
+                        if fnmatch.fnmatch(norm_cpath, cand):
+                            return True
+                    elif norm_cpath == cand:
+                        return True
+            anchored_roots: list[str] = []
+            for exp in expected_deliverables:
+                for cand in exp.candidates:
+                    if "/output/" in cand:
+                        root = cand.split("/output/", 1)[0] or "/"
+                        if root not in anchored_roots:
+                            anchored_roots.append(root)
+            if anchored_roots:
+                return any(
+                    norm_cpath.startswith((r.rstrip("/") or "") + "/output/")
+                    for r in anchored_roots
+                )
+            return False
         if norm_raw.lstrip("./").startswith("output/") or "/output/" in norm_cpath:
             return True
-        for exp in expected_deliverables:
-            for cand in exp.candidates:
-                if exp.is_glob:
-                    if fnmatch.fnmatch(norm_cpath, cand):
-                        return True
-                elif norm_cpath == cand:
-                    return True
         return False
 
     workdir_prefix = norm_wd.rstrip("/") + "/"
@@ -627,20 +667,30 @@ def build_disk_check_command(
     expected_deliverables: list[ExpectedDeliverable],
     baselines: dict[str, dict[str, Any]],
     expects_output: bool = True,
+    workdir: str | None = None,
 ) -> str:
     """Build container python3 probe checking expected deliverables & output/ non-starter files."""
+    expected_payload: list[dict[str, Any]] = []
+    for e in expected_deliverables:
+        allowed_roots: list[str] = []
+        for cand in e.candidates:
+            if "/output/" in cand:
+                ar = cand.split("/output/", 1)[0] or "/"
+                if ar not in allowed_roots:
+                    allowed_roots.append(ar)
+        expected_payload.append({
+            "raw_spec": e.raw_spec,
+            "candidates": list(e.candidates),
+            "allowed_roots": allowed_roots,
+            "is_glob": e.is_glob,
+            "optional": e.optional,
+            "output_tail": e.raw_spec.split("output/", 1)[1] if "output/" in e.raw_spec else "",
+        })
+
     payload = {
         "roots": roots,
-        "expected": [
-            {
-                "raw_spec": e.raw_spec,
-                "candidates": list(e.candidates),
-                "is_glob": e.is_glob,
-                "optional": e.optional,
-                "output_tail": e.raw_spec.split("output/", 1)[1] if "output/" in e.raw_spec else "",
-            }
-            for e in expected_deliverables
-        ],
+        "workdir": posixpath.normpath(workdir) if workdir else "",
+        "expected": expected_payload,
         "baselines": baselines,
         "expects_output": bool(expects_output),
         "begin": CHECK_BEGIN,
@@ -705,11 +755,14 @@ for exp in cfg['expected']:
                 seen_m.add(cand)
                 matched.append(st)
     tail = exp.get('output_tail') or ''
+    allowed_roots = exp.get('allowed_roots') or cfg['roots']
     if tail:
         suffix = '/output/' + tail
         for of in output_files:
             op = of['path']
             if op in seen_m:
+                continue
+            if not any((op.startswith(ar.rstrip('/') + '/') if ar != '/' else op.startswith('/')) for ar in allowed_roots):
                 continue
             if (exp['is_glob'] and fnmatch.fnmatch(op, '*' + suffix)) or (not exp['is_glob'] and op.endswith(suffix)):
                 seen_m.add(op)
@@ -734,6 +787,52 @@ if required_count == 0 and cfg['expects_output']:
     if not valid_out:
         all_satisfied = False
 
+stray_files = []
+seen_stray = set()
+wd = cfg.get('workdir') or ''
+if not all_satisfied and wd and wd != '/':
+    wd_prefix = wd.rstrip('/') + '/'
+    anchored = list(cfg['roots'])
+    for exp in cfg['expected']:
+        for ar in (exp.get('allowed_roots') or []):
+            if ar not in anchored:
+                anchored.append(ar)
+    if any(r != wd and r.startswith(wd_prefix) for r in anchored):
+        for er, exp in zip(expected_results, cfg['expected']):
+            if er['satisfied'] or er['optional']:
+                continue
+            tail = exp.get('output_tail') or ''
+            if not tail:
+                continue
+            stray_pat = wd.rstrip('/') + '/output/' + tail
+            stray_hits = sorted(glob.glob(stray_pat)) if exp['is_glob'] else [stray_pat]
+            for sp in stray_hits:
+                st = file_state(sp)
+                if st['valid'] and sp not in seen_stray:
+                    seen_stray.add(sp)
+                    stray_files.append({{
+                        'path': sp,
+                        'size': st['size'],
+                        'expected_spec': er['raw_spec'],
+                        'expected_candidates': er['candidates'],
+                    }})
+        if not cfg['expected']:
+            stray_out = pathlib.Path(wd.rstrip('/') + '/output')
+            if stray_out.is_dir():
+                for dp, dnames, fnames in os.walk(stray_out):
+                    dnames[:] = sorted(d for d in dnames if d not in SKIP_DIRS)
+                    for fn in sorted(fnames):
+                        sp = str(pathlib.Path(dp) / fn)
+                        st = file_state(sp)
+                        if st['valid'] and sp not in seen_stray:
+                            seen_stray.add(sp)
+                            stray_files.append({{
+                                'path': sp,
+                                'size': st['size'],
+                                'expected_spec': 'output/',
+                                'expected_candidates': [r.rstrip('/') + '/output/' for r in anchored],
+                            }})
+
 valid_files = []
 seen_vf = set()
 for item in output_files + [h for er in expected_results for h in er['hits']]:
@@ -747,6 +846,7 @@ print(json.dumps({{
     'expected_results': expected_results,
     'output_files': output_files,
     'valid_files': valid_files,
+    'stray_files': stray_files,
 }}))
 print(cfg['end'])
 """
