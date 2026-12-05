@@ -26,8 +26,11 @@ End-aligned shear wall:
 
 from __future__ import annotations
 
+import io
 import json
 import math
+import posixpath
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -58,6 +61,24 @@ _REQUIRED_RESULT_KEYS = (
     'shear_wall_reaction_lb',
     'governing_standard',
 )
+
+_REQUIRED_LATERAL_SHEETS = (
+    'DeckZones',
+    'ChordSchedule',
+    'Piers',
+    'ShearWalls',
+    'Diaphragm',
+    'Chords',
+    'Drift',
+    'Convergence',
+    'Cost',
+)
+_XLSX_ERROR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#NULL!')
+_NONFINITE_TOKENS = frozenset({'inf', '+inf', '-inf', 'infinity', '+infinity', '-infinity', 'nan'})
+_MIN_REGISTER_ROWS = 8
+_MIN_DXF_BYTES = 200
+_MIN_PDF_BYTES = 500
+_MIN_MD_BYTES = 400
 
 TASK_SPEC: dict[str, Any] = {
     'id': 'wind-diaphragm-shear',
@@ -589,6 +610,262 @@ def _resolve_submission(root: Path) -> Path | None:
     return None
 
 
+def _find_zip_member(names: list[str], target_name: str) -> str | None:
+    if target_name in names:
+        return target_name
+    for name in names:
+        if name.endswith('/') or name.startswith('__MACOSX/'):
+            continue
+        if posixpath.basename(name) == target_name:
+            return name
+    return None
+
+
+def _is_nonfinite_cell(value: Any) -> bool:
+    if isinstance(value, bool) or isinstance(value, int):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, str):
+        return value.strip().lower() in _NONFINITE_TOKENS
+    return False
+
+
+def _extract_xlsx_sheets(
+    raw_bytes: bytes,
+    label: str,
+) -> tuple[dict[str, list[list[Any]]], list[str]]:
+    import openpyxl
+
+    issues: list[str] = []
+    sheets: dict[str, list[list[Any]]] = {}
+    wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
+    wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+    try:
+        for sname in wb_f.sheetnames:
+            ws_f = wb_f[sname]
+            ws_v = wb_v[sname]
+            rows_f = [list(r) for r in ws_f.iter_rows(values_only=True)]
+            rows_v = [list(r) for r in ws_v.iter_rows(values_only=True)]
+            non_empty_rows: list[list[Any]] = []
+            max_rows = max(len(rows_f), len(rows_v))
+            for r_idx in range(min(max_rows, 5000)):
+                rf = rows_f[r_idx] if r_idx < len(rows_f) else []
+                rv = rows_v[r_idx] if r_idx < len(rows_v) else []
+                merged: list[Any] = []
+                max_cols = max(len(rf), len(rv))
+                for c_idx in range(max_cols):
+                    vf = rf[c_idx] if c_idx < len(rf) else None
+                    vv = rv[c_idx] if c_idx < len(rv) else None
+                    for candidate in (vf, vv):
+                        if isinstance(candidate, str) and any(tok in candidate for tok in _XLSX_ERROR_TOKENS):
+                            issues.append(f'{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: error token {candidate}')
+                        elif _is_nonfinite_cell(candidate):
+                            issues.append(f'{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: non-finite value {candidate}')
+                    merged.append(vv if vv is not None else vf)
+                if any(v is not None and str(v).strip() != '' for v in merged):
+                    non_empty_rows.append(merged)
+            sheets[sname] = non_empty_rows
+    finally:
+        wb_f.close()
+        wb_v.close()
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
+            for wf in zf.namelist():
+                if wf.startswith('xl/worksheets/') and wf.endswith('.xml'):
+                    xml = zf.read(wf).decode('utf-8', 'replace')
+                    if re.search(r'>\s*[+-]?(?:inf(?:inity)?|nan)\s*<', xml, re.I):
+                        issues.append(f'{label} {wf}: non-finite value in worksheet XML')
+                        break
+    except Exception:
+        pass
+    return sheets, issues
+
+
+def _nontrivial_register_rows(rows: list[list[Any]]) -> int:
+    if len(rows) <= 1:
+        return 0
+    seen: set[tuple[str, ...]] = set()
+    count = 0
+    for row in rows[1:]:
+        cells = [str(v).strip() for v in row if v is not None and str(v).strip() != '']
+        if not cells:
+            continue
+        joined = ' '.join(cells)
+        if len(cells) < 2 and len(joined) < 10:
+            continue
+        sig = tuple(cells)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        count += 1
+    return count
+
+
+def _check_numeric_sheet_bounds(
+    rows: list[list[Any]],
+    sheet_name: str,
+    keywords: tuple[str, ...],
+    max_bound: float,
+) -> tuple[bool, str]:
+    if len(rows) <= 1:
+        return False, f'{sheet_name} has no data rows.'
+    headers = [str(h or '').strip().lower() for h in rows[0]]
+    matching_cols = [
+        idx for idx, h in enumerate(headers) if any(kw in h for kw in keywords)
+    ]
+    positive_vals: list[float] = []
+    for r_idx, row in enumerate(rows[1:], start=2):
+        cols = matching_cols if matching_cols else list(range(len(row)))
+        for c_idx in cols:
+            if c_idx >= len(row):
+                continue
+            val = row[c_idx]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            fval = float(val)
+            if not math.isfinite(fval):
+                return False, f'{sheet_name} R{r_idx}C{c_idx + 1} has non-finite value.'
+            if fval < 0.0:
+                return False, f'{sheet_name} R{r_idx}C{c_idx + 1} has negative value {fval}.'
+            if fval > max_bound:
+                return False, f'{sheet_name} R{r_idx}C{c_idx + 1} exceeds bound ({fval} > {max_bound}).'
+            if fval > 0.0:
+                positive_vals.append(fval)
+    if not positive_vals:
+        return False, f'{sheet_name} lacks positive finite numeric values.'
+    return True, f'{sheet_name} values are finite and bounded ({len(positive_vals)} positive entries).'
+
+
+def _verify_ple_bundle(archive: zipfile.ZipFile, names: list[str], checks: list[CheckResult]) -> dict[str, Any]:
+    lat_member = _find_zip_member(names, 'lateral_schedule.xlsx')
+    assert lat_member is not None
+    try:
+        lat_sheets, lat_issues = _extract_xlsx_sheets(archive.read(lat_member), 'lateral_schedule.xlsx')
+    except Exception as exc:
+        checks.append(_fail('lateral_schedule_xlsx', 'blocking', f'Could not parse lateral_schedule.xlsx: {exc}'))
+        return _finalize(checks)
+
+    missing_sheets = [s for s in _REQUIRED_LATERAL_SHEETS if s not in lat_sheets]
+    if missing_sheets:
+        checks.append(_fail(
+            'lateral_schedule_sheets',
+            'blocking',
+            'lateral_schedule.xlsx is missing required sheets: ' + ', '.join(missing_sheets),
+            measured=float(len(lat_sheets)),
+            expected=float(len(_REQUIRED_LATERAL_SHEETS)),
+        ))
+    else:
+        checks.append(_ok(
+            'lateral_schedule_sheets',
+            'lateral_schedule.xlsx contains all 9 required sheets.',
+            measured=float(len(_REQUIRED_LATERAL_SHEETS)),
+            expected=float(len(_REQUIRED_LATERAL_SHEETS)),
+        ))
+
+    empty_sheets = [s for s in _REQUIRED_LATERAL_SHEETS if s in lat_sheets and len(lat_sheets[s]) <= 1]
+    skeleton_sheets = [s for s in _REQUIRED_LATERAL_SHEETS if s in lat_sheets and len(lat_sheets[s]) <= 2]
+    if empty_sheets:
+        checks.append(_fail(
+            'lateral_schedule_populated',
+            'blocking',
+            'lateral_schedule.xlsx has empty/header-only sheet(s): ' + ', '.join(empty_sheets),
+        ))
+    elif len(skeleton_sheets) / len(_REQUIRED_LATERAL_SHEETS) >= 0.5:
+        checks.append(_fail(
+            'lateral_schedule_populated',
+            'blocking',
+            f'lateral_schedule.xlsx has {len(skeleton_sheets)}/{len(_REQUIRED_LATERAL_SHEETS)} 1-row stub sheet(s): ' + ', '.join(skeleton_sheets),
+        ))
+    else:
+        checks.append(_ok('lateral_schedule_populated', 'All required lateral_schedule.xlsx sheets have populated data rows.'))
+
+    if lat_issues:
+        checks.append(_fail(
+            'lateral_schedule_finite',
+            'blocking',
+            'lateral_schedule.xlsx has formula/non-finite errors: ' + '; '.join(lat_issues[:5]),
+        ))
+    else:
+        checks.append(_ok('lateral_schedule_finite', 'lateral_schedule.xlsx has finite values and zero formula errors.'))
+
+    if 'Drift' in lat_sheets:
+        drift_ok, drift_msg = _check_numeric_sheet_bounds(
+            lat_sheets['Drift'], 'Drift', ('drift', 'defl', 'delta', 'disp', 'ratio'), 5000.0
+        )
+        checks.append(_ok('lateral_drift_bounds', drift_msg) if drift_ok else _fail('lateral_drift_bounds', 'blocking', drift_msg))
+
+    if 'Cost' in lat_sheets:
+        cost_ok, cost_msg = _check_numeric_sheet_bounds(
+            lat_sheets['Cost'], 'Cost', ('cost', 'total', 'price', 'amount', 'subtotal'), 1e9
+        )
+        checks.append(_ok('lateral_cost_bounds', cost_msg) if cost_ok else _fail('lateral_cost_bounds', 'blocking', cost_msg))
+
+    reg_member = _find_zip_member(names, 'constraint_register.xlsx')
+    if reg_member is None:
+        checks.append(_fail('constraint_register', 'blocking', 'ZIP is missing constraint_register.xlsx.'))
+    else:
+        try:
+            reg_sheets, reg_issues = _extract_xlsx_sheets(archive.read(reg_member), 'constraint_register.xlsx')
+            max_rows = max((_nontrivial_register_rows(rows) for rows in reg_sheets.values()), default=0)
+            if reg_issues:
+                checks.append(_fail(
+                    'constraint_register',
+                    'blocking',
+                    'constraint_register.xlsx errors: ' + '; '.join(reg_issues[:5]),
+                ))
+            elif max_rows < _MIN_REGISTER_ROWS:
+                checks.append(_fail(
+                    'constraint_register',
+                    'blocking',
+                    f'constraint_register.xlsx has only {max_rows} non-trivial clause row(s); need >= {_MIN_REGISTER_ROWS}.',
+                    measured=float(max_rows),
+                    expected=float(_MIN_REGISTER_ROWS),
+                ))
+            else:
+                checks.append(_ok(
+                    'constraint_register',
+                    f'constraint_register.xlsx populated with {max_rows} non-trivial clause rows.',
+                    measured=float(max_rows),
+                    expected=float(_MIN_REGISTER_ROWS),
+                ))
+        except Exception as exc:
+            checks.append(_fail('constraint_register', 'blocking', f'Could not parse constraint_register.xlsx: {exc}'))
+
+    dxf_member = _find_zip_member(names, 'diaphragm_plan.dxf')
+    if dxf_member is None:
+        checks.append(_fail('diaphragm_plan_dxf', 'blocking', 'ZIP is missing diaphragm_plan.dxf.'))
+    else:
+        dxf_bytes = archive.read(dxf_member)
+        dxf_text = dxf_bytes.decode('latin-1', errors='ignore').upper()
+        if len(dxf_bytes) < _MIN_DXF_BYTES or ('SECTION' not in dxf_text and 'ENTITIES' not in dxf_text):
+            checks.append(_fail('diaphragm_plan_dxf', 'blocking', f'diaphragm_plan.dxf is missing or a stub ({len(dxf_bytes)} bytes).'))
+        else:
+            checks.append(_ok('diaphragm_plan_dxf', 'diaphragm_plan.dxf is present and non-stub.', measured=float(len(dxf_bytes))))
+
+    pdf_member = _find_zip_member(names, 'calculations.pdf')
+    if pdf_member is None:
+        checks.append(_fail('calculations_pdf', 'blocking', 'ZIP is missing calculations.pdf.'))
+    else:
+        pdf_bytes = archive.read(pdf_member)
+        if len(pdf_bytes) < _MIN_PDF_BYTES or b'%PDF' not in pdf_bytes[:1024]:
+            checks.append(_fail('calculations_pdf', 'blocking', f'calculations.pdf is invalid or a stub ({len(pdf_bytes)} bytes).'))
+        else:
+            checks.append(_ok('calculations_pdf', 'calculations.pdf is present and non-stub.', measured=float(len(pdf_bytes))))
+
+    md_member = _find_zip_member(names, 'design_basis.md')
+    if md_member is None:
+        checks.append(_fail('design_basis_md', 'blocking', 'ZIP is missing design_basis.md.'))
+    else:
+        md_bytes = archive.read(md_member)
+        if len(md_bytes) < _MIN_MD_BYTES:
+            checks.append(_fail('design_basis_md', 'blocking', f'design_basis.md is a stub ({len(md_bytes)} bytes < {_MIN_MD_BYTES}).'))
+        else:
+            checks.append(_ok('design_basis_md', 'design_basis.md is present and non-stub.', measured=float(len(md_bytes))))
+
+    return _finalize(checks)
+
+
 def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[str, Any]:
     '''Verify the task ZIP and the equilibrium of the diaphragm numbers inside it.
 
@@ -630,11 +907,21 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
         with zipfile.ZipFile(path, 'r') as archive:
             names = archive.namelist()
             if 'diaphragm_results.json' not in names:
+                if _find_zip_member(names, 'lateral_schedule.xlsx') is not None:
+                    checks.append(
+                        _ok(
+                            'archive_readable',
+                            'submission.zip contains lateral_schedule.xlsx PLE bundle.',
+                            measured=1.0,
+                            expected=1.0,
+                        )
+                    )
+                    return _verify_ple_bundle(archive, names, checks)
                 checks.append(
                     _fail(
                         'archive_readable',
                         'blocking',
-                        'ZIP is missing root member diaphragm_results.json.',
+                        'ZIP is missing root member diaphragm_results.json (or lateral_schedule.xlsx).',
                         measured=float(len(names)),
                         expected=1.0,
                     )

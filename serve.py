@@ -32,6 +32,7 @@ import base64
 import hashlib
 import inspect
 import io
+import ipaddress
 import json
 import os
 import posixpath
@@ -198,6 +199,35 @@ _DISALLOWED_ZDR_PATTERNS = (
     "data_retention=true",
 )
 _SAFE_PROXY_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+_INTERNAL_DNS_SUFFIXES = (
+    ".internal",
+    ".local",
+    ".localhost",
+    ".docker",
+    ".svc.cluster.local",
+)
+
+
+def _is_internal_docker_or_proxy_host(host: str) -> bool:
+    """True for Docker/proxy service names, internal DNS, and non-public IP literals."""
+    name = (host or "").strip().lower().rstrip(".")
+    if name.startswith("[") and name.endswith("]"):
+        name = name[1:-1]
+    if not name:
+        return False
+    if name in _SAFE_PROXY_HOSTS:
+        return True
+    if "." not in name and ":" not in name:
+        return True
+    for suffix in _INTERNAL_DNS_SUFFIXES:
+        bare = suffix.lstrip(".")
+        if name == bare or name.endswith(suffix):
+            return True
+    try:
+        addr = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_unspecified)
 
 SYSTEM = """You are an expert engineering agent working on a task in a Linux container. Your tools act inside it: \
 bash (starts in {workdir}), read_file, view_image, write_file, edit_file, plus harness verification/indexing tools \
@@ -218,7 +248,8 @@ path early (hard phase-gate by Turn 40, ideally ~10-20% budget), and call `verif
 - Phase 2 (O' -> 1 Optimization): Once G=1 is persisted, refine design objective O' toward 1.0 using code/SciPy or `optimize_objective`, \
 re-verifying G=1 at every step (any regression automatically rolls back to the last G=1 checkpoint).
 - Before finishing: Confirm every required deliverable exists on disk, is non-empty, and passes integrity checks (non-empty ZIP/XLSX without \
-`#REF!`/`#DIV/0!`, valid `.py`, and for `.ifc` models: typed IFC entities with real 3D `IfcShapeRepresentation` geometry, never placement-only proxies).
+`#REF!`/`#DIV/0!`/`inf`/`nan`, every required workbook sheet and constraint register populated with real computed multi-row engineering entries rather than 1-row/3-row stubs, \
+valid `.py`, and for `.ifc` models: typed IFC entities with real 3D `IfcShapeRepresentation` geometry, never placement-only proxies).
 - You have about {minutes} minutes in total (and at most {max_turns} turns); remaining time is shown after tool outputs.
 
 {plan}
@@ -255,7 +286,7 @@ def validate_zdr_runtime(
     if url:
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme and parsed.scheme != "https" and host not in _SAFE_PROXY_HOSTS:
+        if parsed.scheme and parsed.scheme != "https" and not _is_internal_docker_or_proxy_host(host):
             raise ZDRViolationError(f"Remote model URL '{url}' must use HTTPS unless routed through a local proxy.")
 
 
@@ -973,6 +1004,8 @@ class Agent:
         self._deliverable_write_hashes: dict[str, str] = {}
         self._last_runnable_py: dict[str, bytes] = {}
         self._dirty_py_deliverables: set[str] = set()
+        self._domain_verifier_signatures: set[str] = set()
+        self._domain_verifier_nudges = 0
 
     def _append_user_steering(self, text: str) -> None:
         """Append steering text without creating consecutive user messages."""
@@ -1145,10 +1178,61 @@ class Agent:
         digest = hashlib.sha256(raw).hexdigest()
         return base_info.get("size") == len(raw) and base_info.get("sha256") == digest
 
-    async def _snapshot_runnable_py_from_bash(self, command: str) -> None:
+    def _py_mentions_ifc(self, cpath: str, script_text: str) -> bool:
+        """True when instruction, expected deliverables, or the script itself names a `.ifc` output."""
+        if ".ifc" in (script_text or "").lower():
+            return True
+        if ".ifc" in (self.session.instruction or "").lower():
+            return True
+        for exp in self.expected_deliverables:
+            blobs = list(getattr(exp, "candidates", []) or [])
+            raw_spec = getattr(exp, "raw_spec", "")
+            if raw_spec:
+                blobs.append(raw_spec)
+            if any(".ifc" in str(blob).lower() for blob in blobs):
+                return True
+        return cpath.lower().endswith(".ifc")
+
+    async def _ifc_snapshot_block_reason(self, cpath: str, raw: bytes) -> str | None:
+        """Refuse `_last_runnable_py` when an IFC-producing script lacks a `check_ifc`-clean `.ifc`."""
+        try:
+            script = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            script = raw.decode("utf-8", "replace")
+        hinted = self._py_mentions_ifc(cpath, script)
+        probe_paths = [cpath]
+        for exp in self.expected_deliverables:
+            if getattr(exp, "is_glob", False):
+                continue
+            for cand in getattr(exp, "candidates", []) or []:
+                if str(cand).lower().endswith(".ifc") and str(cand) not in probe_paths:
+                    probe_paths.append(str(cand))
+        sc = await self._run_deliverable_self_check(probe_paths)
+        files = sc.get("files") or {}
+        ifc_paths = [path for path in files if str(path).lower().endswith(".ifc")]
+        if not hinted and not ifc_paths:
+            return None
+        issues = [str(item) for item in (sc.get("critical_issues") or [])]
+        ifc_issues = [
+            item for item in issues
+            if ".ifc" in item.lower() or "ifc " in item.lower() or "IFC" in item
+        ]
+        for path, meta in files.items():
+            if str(path).lower().endswith(".ifc") and isinstance(meta, dict) and meta.get("error"):
+                ifc_issues.append(f"{path}: {meta.get('error')}")
+        if ifc_paths and not ifc_issues:
+            return None
+        detail = ifc_issues[0] if ifc_issues else "no valid .ifc exists"
+        return (
+            f"[RUNNABLE-BASELINE-GATE] Refused to snapshot {cpath}: "
+            f"check_ifc failed or no valid .ifc deliverable ({detail})"
+        )
+
+    async def _snapshot_runnable_py_from_bash(self, command: str) -> list[str]:
         """Snapshot deliverable `.py` files after a successful python/python3 bash execution."""
         if not re.search(r"\bpython(?:3(?:\.\d+)?)?\b", command) or "-m py_compile" in command:
-            return
+            return []
+        notes: list[str] = []
         candidates: set[str] = (
             set(self._dirty_py_deliverables)
             | set(self._last_runnable_py.keys())
@@ -1173,14 +1257,23 @@ class Agent:
                     compile(raw.decode("utf-8", "strict"), cpath, "exec")
                 except (SyntaxError, UnicodeDecodeError):
                     continue
+                blocked = await self._ifc_snapshot_block_reason(cpath, raw)
+                if blocked:
+                    notes.append(blocked)
+                    continue
                 self._last_runnable_py[cpath] = raw
                 self._dirty_py_deliverables.discard(cpath)
+        return notes
 
     async def _smoke_check_dirty_py(self, rollback_on_fail: bool = False) -> list[str]:
         """Compile + smoke-run dirty `.py` deliverables; snapshot on pass or optionally rollback on fail."""
         failures: list[str] = []
         for cpath in sorted(list(self._dirty_py_deliverables)):
-            cmd = build_py_smoke_run_command(cpath, timeout_sec=30)
+            cmd = build_py_smoke_run_command(
+                cpath,
+                timeout_sec=30,
+                instruction=self.session.instruction or "",
+            )
             try:
                 res = await self.session.exec(cmd, timeout_sec=40)
             except (taskbridge.Cancelled, asyncio.CancelledError):
@@ -1193,6 +1286,10 @@ class Agent:
                 try:
                     raw = await self.session.read_file(cpath)
                     if raw and not self._is_unmodified_turn0_starter(cpath, raw):
+                        blocked = await self._ifc_snapshot_block_reason(cpath, raw)
+                        if blocked:
+                            failures.append(blocked)
+                            continue
                         self._last_runnable_py[cpath] = raw
                 except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
                     pass
@@ -1217,7 +1314,8 @@ class Agent:
                 print(msg, file=sys.stderr, flush=True)
                 await self.session.log(msg)
             else:
-                failures.append(f"{cpath} (exit_code={exit_code}):\n{err_tail}")
+                prefix = "[RUNNABLE-BASELINE-GATE] " if (parsed or {}).get("stage") == "check_ifc" else ""
+                failures.append(f"{prefix}{cpath} (exit_code={exit_code}):\n{err_tail}")
         return failures
 
     async def _maybe_run_midrun_self_check(self, tool_names: list[str]) -> None:
@@ -1264,6 +1362,7 @@ class Agent:
                 + "\n".join(f"- {iss}" for iss in issues[:10])
                 + "\nFix these issues before continuing or finalizing."
             )
+        await self._maybe_steer_domain_verifier(target_paths)
 
     async def _maybe_inject_pacing(self, left: float | None, initial_budget: float | None) -> None:
         """Inject hard phase-gate pacing nudges and disk-verified wrap-up / missing-deliverable alerts."""
@@ -1645,6 +1744,17 @@ class Agent:
                                             + "\nFix these issues and re-verify before finalizing."
                                         )
                                         continue
+
+                            domain_paths: list[str] = []
+                            if self.expects_output or self.expected_deliverables:
+                                domain_paths = [
+                                    vf["path"]
+                                    for vf in (disk_status.get("valid_files") or [])
+                                    if isinstance(vf, dict) and vf.get("path")
+                                ]
+                            if await self._maybe_steer_domain_verifier(domain_paths or None):
+                                nudges = 0
+                                continue
 
                         if self._dirty_py_deliverables:
                             await self._smoke_check_dirty_py(rollback_on_fail=True)
@@ -2114,11 +2224,14 @@ class Agent:
         if left is not None:
             cap = min(cap, max(1, int(left - self.finish_margin)))
         result = await self.session.exec(command, taskbridge.positive_int(timeout_sec, 120, cap))
+        runnable_notes: list[str] = []
         if result.get("exit_code") == 0:
-            await self._snapshot_runnable_py_from_bash(command)
+            runnable_notes = await self._snapshot_runnable_py_from_bash(command)
         note = " (timed out)" if result.get("timed_out") else ""
         out = f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
         clipped = clip(out, limit=self._tool_result_limit())
+        if runnable_notes:
+            clipped += "\n" + "\n".join(runnable_notes)
         if (
             result.get("exit_code") != 0
             and not self._last_runnable_py
@@ -2415,6 +2528,127 @@ class Agent:
             restored.append(cpath)
         return restored
 
+    def _domain_anchor_root(self) -> str:
+        """Return the task root the domain verifier should read."""
+        for root in self.project_roots:
+            if root:
+                return root
+        return self.session.workdir or "/"
+
+    async def _run_domain_verifier(
+        self,
+        deliverable_paths: list[str] | None = None,
+        final_message: str = "",
+    ) -> dict[str, Any]:
+        """Run `EngineeringVerifier.verify_domain` locally, or on files staged from taskbridge."""
+        empty: dict[str, Any] = {
+            "matched": False,
+            "task_id": self.task_id,
+            "domain": "",
+            "passed": False,
+            "score_estimate": 0.0,
+            "checks": [],
+            "blocking_errors": [],
+            "governing_standards": [],
+        }
+        verify_fn = getattr(self.verifier, "verify_domain", None)
+        if not callable(verify_fn):
+            return empty
+        anchor = self._domain_anchor_root()
+        message = final_message or str(getattr(self.session, "final_message", "") or "")
+        paths = list(deliverable_paths) if deliverable_paths is not None else list(self.expected_deliverables)
+        try:
+            local_ok = anchor != "/" and Path(anchor).is_dir()
+        except OSError:
+            local_ok = False
+        try:
+            if local_ok:
+                return verify_fn(
+                    Path(anchor),
+                    final_message=message,
+                    task_id=self.task_id,
+                    instruction=self.session.instruction or "",
+                    deliverable_paths=paths,
+                )
+
+            stage_paths: list[str] = []
+            for raw in paths:
+                if isinstance(raw, str) and raw:
+                    cpath = raw if raw.startswith("/") else self.path(raw)
+                    if cpath not in stage_paths:
+                        stage_paths.append(cpath)
+                    continue
+                for cand in getattr(raw, "candidates", []) or []:
+                    text = str(cand)
+                    if text:
+                        cpath = text if text.startswith("/") else self.path(text)
+                        if cpath not in stage_paths:
+                            stage_paths.append(cpath)
+            with tempfile.TemporaryDirectory(prefix="wm-domain-") as tmp:
+                root = Path(tmp)
+                anchor_prefix = anchor.rstrip("/") + "/"
+                for cpath in stage_paths:
+                    try:
+                        data = await self.session.read_file(cpath)
+                    except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
+                        continue
+                    if isinstance(data, str):
+                        data = data.encode("utf-8")
+                    if not data:
+                        continue
+                    rel = cpath[len(anchor_prefix):] if cpath.startswith(anchor_prefix) else posixpath.basename(cpath)
+                    rel = rel.lstrip("/")
+                    name = posixpath.basename(cpath) or "deliverable"
+                    destinations = []
+                    if rel:
+                        destinations.append(root / rel)
+                    out_dest = root / "output" / name
+                    if out_dest not in destinations:
+                        destinations.append(out_dest)
+                    absolute_rel = cpath.lstrip("/")
+                    if absolute_rel and (root / absolute_rel) not in destinations:
+                        destinations.append(root / absolute_rel)
+                    for dest in destinations:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(data)
+                return verify_fn(
+                    root,
+                    final_message=message,
+                    task_id=self.task_id,
+                    instruction=self.session.instruction or "",
+                    deliverable_paths=paths,
+                )
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            await self.session.log(f"domain verifier error: {exc}")
+            return empty
+
+    def _domain_error_signature(self, result: dict[str, Any]) -> str:
+        blob = json.dumps(result.get("blocking_errors") or result.get("checks") or ["domain"], sort_keys=True)[:800]
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:20]
+
+    async def _maybe_steer_domain_verifier(self, deliverable_paths: list[str] | None = None) -> bool:
+        """Inject one bounded `[DOMAIN-VERIFIER]` note. Same error signature never repeats."""
+        if self._domain_verifier_nudges >= 3:
+            return False
+        result = await self._run_domain_verifier(deliverable_paths=deliverable_paths)
+        if not result.get("matched") or result.get("passed"):
+            return False
+        signature = self._domain_error_signature(result)
+        if signature in self._domain_verifier_signatures:
+            return False
+        self._domain_verifier_signatures.add(signature)
+        self._domain_verifier_nudges += 1
+        errors = [str(item) for item in (result.get("blocking_errors") or ["domain verification failed"])]
+        self._append_user_steering(
+            "[DOMAIN-VERIFIER] Domain checks failed:\n"
+            + "\n".join(f"- {item}" for item in errors[:8])
+            + "\nEnsure every required sheet, constraint register, CAD/DXF drawing, PDF/report, "
+            "and finite engineering calculation is fully populated before finalizing."
+        )
+        return True
+
     async def verify_and_checkpoint(
         self,
         deliverable: dict[str, Any],
@@ -2460,6 +2694,17 @@ class Agent:
             if file_errors:
                 ver_dict["file_errors"] = file_errors
 
+        domain_verification = await self._run_domain_verifier(
+            deliverable_paths=check_targets or None,
+            final_message=str((deliverable or {}).get("summary") or ""),
+        )
+        if domain_verification.get("matched"):
+            ver_dict["domain_verification"] = domain_verification
+            if not domain_verification.get("passed"):
+                for err in domain_verification.get("blocking_errors") or ["domain verifier failed"]:
+                    file_errors.append(f"[DOMAIN-VERIFIER] {err}")
+                ver_dict["file_errors"] = file_errors
+
         g_final = 1 if (ver.score_breakdown.G == 1 and not file_errors) else 0
         self.last_verification = ver_dict
         self.last_deliverable = deliverable
@@ -2488,6 +2733,8 @@ class Agent:
             }
             if self_check:
                 resp_payload["self_check"] = self_check
+            if ver_dict.get("domain_verification"):
+                resp_payload["domain_verification"] = ver_dict["domain_verification"]
             return json.dumps(resp_payload)
 
         restored = []
@@ -2498,13 +2745,16 @@ class Agent:
             "; ".join(ver.repair_directives or file_errors)[:400],
             turn=self.turn_counter,
         )
-        return json.dumps({
+        fail_payload: dict[str, Any] = {
             "G": 0,
             "score_breakdown": ver.score_breakdown.to_dict(),
             "repair_directives": ver.repair_directives,
             "file_errors": file_errors,
             "rolled_back_files": restored,
-        })
+        }
+        if ver_dict.get("domain_verification"):
+            fail_payload["domain_verification"] = ver_dict["domain_verification"]
+        return json.dumps(fail_payload)
 
     async def optimize_objective(
         self,

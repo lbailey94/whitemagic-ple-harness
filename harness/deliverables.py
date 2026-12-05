@@ -866,18 +866,26 @@ def build_self_check_command(
         "end": SELF_CHECK_END,
     }
     script = f"""
-import csv, io, json, pathlib, py_compile, re, zipfile
+import csv, io, json, math, pathlib, py_compile, re, zipfile
 cfg = json.loads({json.dumps(json.dumps(payload))})
 ERROR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#NULL!')
 SPATIAL_TYPES = {{'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace', 'IfcSpatialElement', 'IfcSpatialStructureElement'}}
 FLOW_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment', 'IfcDistributionFlowElement', 'IfcFlowFitting', 'IfcFlowTerminal', 'IfcEnergyConversionDevice')
 SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment')
 
+def _cell_nonfinite(v):
+    if isinstance(v, bool) or isinstance(v, int):
+        return False
+    if isinstance(v, float):
+        return not math.isfinite(v)
+    if isinstance(v, str):
+        return v.strip().lower() in {{'inf', '-inf', '+inf', 'infinity', '-infinity', '+infinity', 'nan'}}
+    return False
+
 def check_xlsx_bytes(raw_bytes, label):
     issues = []
     sheet_info = {{}}
     empty_sheets = []
-    register_kws = ('register', 'constraint', 'requirement', 'schedule')
     try:
         import openpyxl
         wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
@@ -891,9 +899,18 @@ def check_xlsx_bytes(raw_bytes, label):
             ws_v = wb_v[sname]
             non_empty_rows = 0
             err_hits = []
+            nonfinite_hits = []
             for r_idx, row in enumerate(ws_f.iter_rows(values_only=True), start=1):
                 if any(v is not None and str(v).strip() != '' for v in row):
                     non_empty_rows += 1
+                if len(nonfinite_hits) < 5:
+                    for c_idx, v in enumerate(row, start=1):
+                        if _cell_nonfinite(v):
+                            hit = f'{{sname}}!R{{r_idx}}C{{c_idx}}={{v}}'
+                            if hit not in nonfinite_hits:
+                                nonfinite_hits.append(hit)
+                            if len(nonfinite_hits) >= 5:
+                                break
                 if non_empty_rows >= 5000:
                     break
             for r_idx, row in enumerate(ws_v.iter_rows(values_only=True), start=1):
@@ -902,7 +919,13 @@ def check_xlsx_bytes(raw_bytes, label):
                         err_hits.append(f'{{sname}}!R{{r_idx}}C{{c_idx}}={{v}}')
                         if len(err_hits) >= 5:
                             break
-                if r_idx >= 5000 or len(err_hits) >= 5:
+                    if _cell_nonfinite(v):
+                        hit = f'{{sname}}!R{{r_idx}}C{{c_idx}}={{v}}'
+                        if hit not in nonfinite_hits:
+                            nonfinite_hits.append(hit)
+                    if len(err_hits) >= 5 and len(nonfinite_hits) >= 5:
+                        break
+                if r_idx >= 5000 or (len(err_hits) >= 5 and len(nonfinite_hits) >= 5):
                     break
             data_rows = max(0, non_empty_rows - 1) if non_empty_rows > 0 else 0
             total_data_rows += data_rows
@@ -911,13 +934,21 @@ def check_xlsx_bytes(raw_bytes, label):
                 empty_sheets.append(sname)
             if data_rows <= 1:
                 skeleton_sheets += 1
-            if any(kw in sname.lower() for kw in register_kws) and data_rows < 3:
+            sheet_l = sname.lower()
+            if any(kw in sheet_l for kw in ('register', 'constraint')) and data_rows < 8:
+                issues.append(
+                    f'{{label}} sheet {{sname}}: only {{data_rows}} data row(s) populated; '
+                    f'register/constraint sheets need at least 8 non-trivial clause rows'
+                )
+            elif any(kw in sheet_l for kw in ('requirement', 'schedule')) and data_rows < 3:
                 issues.append(
                     f'{{label}} sheet {{sname}}: only {{data_rows}} data row(s) populated; '
                     f'extract and populate all applicable requirements/items'
                 )
             if err_hits:
                 issues.append(f'{{label}} sheet {{sname}}: cached formula error(s): {{err_hits}}')
+            if nonfinite_hits:
+                issues.append(f'{{label}} sheet {{sname}}: non-finite value(s): {{nonfinite_hits}}')
         n_sheets = len(wb_f.sheetnames)
         if wb_f.sheetnames and total_data_rows == 0:
             issues.append(f'{{label}}: all sheets are empty or header-only (0 data rows)')
@@ -928,7 +959,7 @@ def check_xlsx_bytes(raw_bytes, label):
                 f'{{label}}: {{len(empty_sheets)}}/{{n_sheets}} empty/header-only sheet(s) '
                 f'(data_rows=0): {{listed}}{{more}}'
             )
-        if n_sheets >= 3 and (skeleton_sheets / n_sheets) >= 0.75:
+        if n_sheets >= 4 and (skeleton_sheets / n_sheets) >= 0.5:
             issues.append(
                 f'{{label}}: {{skeleton_sheets}}/{{n_sheets}} sheets have <= 1 data row; '
                 f'workbook appears to contain minimal 1-row placeholder stubs and must be populated '
@@ -936,6 +967,16 @@ def check_xlsx_bytes(raw_bytes, label):
             )
         wb_f.close()
         wb_v.close()
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
+                for wf in zf.namelist():
+                    if wf.startswith('xl/worksheets/') and wf.endswith('.xml'):
+                        xml = zf.read(wf).decode('utf-8', 'replace')
+                        if re.search(r'>\\s*[+-]?(?:inf(?:inity)?|nan)\\s*<', xml, re.I):
+                            issues.append(f'{{label}} {{wf}}: non-finite cell value in worksheet XML')
+                            break
+        except Exception:
+            pass
         return {{'kind': 'xlsx', 'sheets': sheet_info, 'empty_sheets': empty_sheets}}, issues
     except ImportError:
         try:
@@ -950,6 +991,8 @@ def check_xlsx_bytes(raw_bytes, label):
                         if tok in xml:
                             issues.append(f'{{label}} {{wf}}: formula error token {{tok}}')
                             break
+                    if re.search(r'>\\s*[+-]?(?:inf(?:inity)?|nan)\\s*<', xml, re.I):
+                        issues.append(f'{{label}} {{wf}}: non-finite cell value')
                 return {{'kind': 'xlsx_xml', 'worksheets': len(ws_files)}}, issues
         except Exception as e:
             issues.append(f'{{label}}: invalid xlsx archive ({{e}})')
@@ -1157,20 +1200,120 @@ print(cfg['end'])
     return _wrap_python3_script(script)
 
 
-def build_py_smoke_run_command(py_path: str, timeout_sec: int = 30) -> str:
-    """Build container command to py_compile and smoke-run a `.py` deliverable into `/tmp/wm_py_smoke_out`."""
+def build_py_smoke_run_command(py_path: str, timeout_sec: int = 30, instruction: str = "") -> str:
+    """Compile and smoke-run a `.py` deliverable, then `check_ifc` any emitted `.ifc` before cleanup."""
+    routing_expected = bool(_ROUTING_KEYWORDS_RE.search(instruction or ""))
     payload = {
         "py_path": py_path,
         "out_dir": "/tmp/wm_py_smoke_out",
         "timeout_sec": max(1, int(timeout_sec)),
+        "routing_expected": routing_expected,
         "begin": PY_SMOKE_BEGIN,
         "end": PY_SMOKE_END,
     }
-    script = f"""
-import json, pathlib, py_compile, shutil, subprocess, sys
-cfg = json.loads({json.dumps(json.dumps(payload))})
+    script = (
+        "import json, pathlib, py_compile, re, shutil, subprocess, sys\n"
+        "cfg = json.loads(" + json.dumps(json.dumps(payload)) + ")\n"
+        + _PY_SMOKE_BODY
+    )
+    return _wrap_python3_script(script)
+
+
+_PY_SMOKE_BODY = r"""
+SPATIAL_TYPES = {'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace', 'IfcSpatialElement', 'IfcSpatialStructureElement'}
+FLOW_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment', 'IfcDistributionFlowElement', 'IfcFlowFitting', 'IfcFlowTerminal', 'IfcEnergyConversionDevice')
+SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment')
+
+def check_ifc(p, label):
+    issues = []
+    try:
+        import ifcopenshell
+        f = ifcopenshell.open(str(p))
+        prods = f.by_type('IfcProduct')
+        by_cls = {}
+        non_spatial = 0
+        non_spatial_geom = 0
+        flow_geom = 0
+        seg_geom = 0
+        for e in prods:
+            cls = e.is_a()
+            by_cls[cls] = by_cls.get(cls, 0) + 1
+            if cls in SPATIAL_TYPES:
+                continue
+            non_spatial += 1
+            rep = getattr(e, 'Representation', None)
+            reps = getattr(rep, 'Representations', None) if rep is not None else None
+            has_geom = bool(reps and any(bool(getattr(r, 'Items', None)) for r in reps))
+            if has_geom:
+                non_spatial_geom += 1
+                is_flow = False
+                for ft in FLOW_TYPES:
+                    try:
+                        if e.is_a(ft):
+                            is_flow = True
+                            break
+                    except RuntimeError:
+                        pass
+                if is_flow:
+                    flow_geom += 1
+                is_seg = False
+                for st in SEGMENT_TYPES:
+                    try:
+                        if e.is_a(st):
+                            is_seg = True
+                            break
+                    except RuntimeError:
+                        pass
+                if is_seg:
+                    seg_geom += 1
+        if not prods or non_spatial == 0:
+            issues.append(f'{label}: IFC has 0 non-spatial IfcProduct entities (classes={by_cls})')
+        elif non_spatial_geom == 0:
+            issues.append(
+                f'{label}: ALL {non_spatial} non-spatial IFC product(s) have Representation=None / zero 3D geometry '
+                f'(placement-only stubs give zero bounding box / zero routed length; classes={by_cls})'
+            )
+        elif cfg['routing_expected'] and flow_geom == 0 and seg_geom == 0:
+            issues.append(
+                f'{label}: 0 typed flow/segment entities (IfcFlowSegment/IfcPipeSegment/IfcCableCarrierSegment/IfcDuctSegment) '
+                f'with 3D geometry (classes={by_cls}). Do not emit placement-only or IfcBuildingElementProxy stubs for routed segments!'
+            )
+        return {'kind': 'ifc', 'non_spatial_products': non_spatial, 'non_spatial_with_geometry': non_spatial_geom}, issues
+    except ImportError:
+        txt = p.read_text('latin-1', errors='ignore')
+        shapes = len(re.findall(r'=\s*IFCSHAPEREPRESENTATION\b', txt, re.I))
+        segs = len(re.findall(r'=\s*IFC(?:FLOW|PIPE|DUCT|CABLECARRIER)SEGMENT\b', txt, re.I))
+        proxies = len(re.findall(r'=\s*IFCBUILDINGELEMENTPROXY\b', txt, re.I))
+        if shapes == 0:
+            issues.append(f'{label}: IFC contains 0 IfcShapeRepresentation entities (zero 3D geometry)')
+        elif cfg['routing_expected'] and segs == 0:
+            issues.append(f'{label}: IFC contains 0 typed flow/pipe/duct/cable-carrier segment entities (proxies={proxies})')
+        return {'kind': 'ifc_text', 'shapes': shapes, 'segments': segs}, issues
+    except Exception as e:
+        issues.append(f'{label}: failed to inspect IFC ({e})')
+        return {'kind': 'ifc', 'error': str(e)}, issues
+
+def collect_ifc_issues(py_path, out_dir):
+    issues = []
+    seen = set()
+    paths = []
+    outp = pathlib.Path(out_dir)
+    if outp.is_dir():
+        paths.extend(p for p in outp.rglob('*') if p.is_file() and p.suffix.lower() == '.ifc')
+    parent = pathlib.Path(py_path).parent
+    if parent.is_dir():
+        paths.extend(p for p in parent.iterdir() if p.is_file() and p.suffix.lower() == '.ifc')
+    for ifc in paths:
+        key = str(ifc)
+        if key in seen:
+            continue
+        seen.add(key)
+        _meta, iss = check_ifc(ifc, str(ifc))
+        issues.extend(iss)
+    return issues
+
 p = pathlib.Path(cfg['py_path'])
-res = {{'path': cfg['py_path'], 'ok': False, 'exit_code': 1, 'stage': 'init', 'stderr_tail': ''}}
+res = {'path': cfg['py_path'], 'ok': False, 'exit_code': 1, 'stage': 'init', 'stderr_tail': ''}
 if not p.is_file():
     res['stderr_tail'] = 'file does not exist'
 else:
@@ -1195,11 +1338,18 @@ else:
             res['ok'] = proc.returncode == 0
             res['stderr_tail'] = (proc.stderr or '')[-2000:]
             res['stdout_tail'] = (proc.stdout or '')[-1000:]
+            if res['ok']:
+                ifc_issues = collect_ifc_issues(p, out_dir)
+                if ifc_issues:
+                    res['ok'] = False
+                    res['stage'] = 'check_ifc'
+                    res['ifc_issues'] = ifc_issues[:12]
+                    res['stderr_tail'] = '; '.join(ifc_issues)[-2000:]
         except subprocess.TimeoutExpired as exc:
             res['stage'] = 'run'
             res['exit_code'] = 124
             raw_err = exc.stderr.decode('utf-8', 'replace') if isinstance(exc.stderr, bytes) else (exc.stderr or '')
-            res['stderr_tail'] = f'timeout after {{cfg["timeout_sec"]}}s: ' + raw_err[-1500:]
+            res['stderr_tail'] = 'timeout after ' + str(cfg['timeout_sec']) + 's: ' + raw_err[-1500:]
         except Exception as exc:
             res['stage'] = 'run'
             res['stderr_tail'] = str(exc)[-2000:]
@@ -1209,4 +1359,3 @@ print(cfg['begin'])
 print(json.dumps(res))
 print(cfg['end'])
 """
-    return _wrap_python3_script(script)

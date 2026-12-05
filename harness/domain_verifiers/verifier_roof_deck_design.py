@@ -23,10 +23,13 @@ Net uplift (ASD-style): demand = max(0, uplift_06W - 0.6 * dead).
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import io
+import math
+import posixpath
 import re
 import zipfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 TASK_SPEC = {
     "id": "roof-deck-design",
@@ -62,6 +65,12 @@ _MAX_ROOF_PSF = 500.0
 _MAX_BARE_DECK_SPAN_FT = 40.0
 _REQUIRED_MEMBER = "ROOF_DECK_CALC.txt"
 _REQUIRED_TOKENS = ("GRAVITY", "DEFLECTION", "DIAPHRAGM", "CHORD")
+_REQUIRED_DECK_SHEETS = ("Zones", "DesignBasis", "Drifts", "CalcSummary", "Diaphragm", "BOM")
+_XLSX_ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
+_NONFINITE_TOKENS = frozenset({"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"})
+_MIN_REGISTER_ROWS = 8
+_MIN_DXF_BYTES = 200
+_MIN_MD_BYTES = 400
 
 
 @dataclass
@@ -297,6 +306,244 @@ def _deliverable_relative(deliverable: str) -> Path:
     return Path(text)
 
 
+def _resolve_submission(root: Path, deliverable: str) -> Path:
+    primary = root / _deliverable_relative(deliverable)
+    candidates = (
+        primary,
+        root / "output" / "submission.zip",
+        root / "submission.zip",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return primary
+
+
+def _find_zip_member(names: list[str], target_name: str) -> str | None:
+    if target_name in names:
+        return target_name
+    for name in names:
+        if name.endswith("/") or name.startswith("__MACOSX/"):
+            continue
+        if posixpath.basename(name) == target_name:
+            return name
+    return None
+
+
+def _is_nonfinite_cell(value: Any) -> bool:
+    if isinstance(value, bool) or isinstance(value, int):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, str):
+        return value.strip().lower() in _NONFINITE_TOKENS
+    return False
+
+
+def _extract_xlsx_sheets(
+    raw_bytes: bytes,
+    label: str,
+) -> tuple[dict[str, list[list[Any]]], list[str]]:
+    import openpyxl
+
+    issues: list[str] = []
+    sheets: dict[str, list[list[Any]]] = {}
+    wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
+    wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+    try:
+        for sname in wb_f.sheetnames:
+            ws_f = wb_f[sname]
+            ws_v = wb_v[sname]
+            rows_f = [list(r) for r in ws_f.iter_rows(values_only=True)]
+            rows_v = [list(r) for r in ws_v.iter_rows(values_only=True)]
+            non_empty_rows: list[list[Any]] = []
+            max_rows = max(len(rows_f), len(rows_v))
+            for r_idx in range(min(max_rows, 5000)):
+                rf = rows_f[r_idx] if r_idx < len(rows_f) else []
+                rv = rows_v[r_idx] if r_idx < len(rows_v) else []
+                merged: list[Any] = []
+                for c_idx in range(max(len(rf), len(rv))):
+                    vf = rf[c_idx] if c_idx < len(rf) else None
+                    vv = rv[c_idx] if c_idx < len(rv) else None
+                    for candidate in (vf, vv):
+                        if isinstance(candidate, str) and any(tok in candidate for tok in _XLSX_ERROR_TOKENS):
+                            issues.append(f"{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: error token {candidate}")
+                        elif _is_nonfinite_cell(candidate):
+                            issues.append(f"{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: non-finite value {candidate}")
+                    merged.append(vv if vv is not None else vf)
+                if any(v is not None and str(v).strip() != "" for v in merged):
+                    non_empty_rows.append(merged)
+            sheets[sname] = non_empty_rows
+    finally:
+        wb_f.close()
+        wb_v.close()
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            for wf in zf.namelist():
+                if wf.startswith("xl/worksheets/") and wf.endswith(".xml"):
+                    xml = zf.read(wf).decode("utf-8", "replace")
+                    if re.search(r">\s*[+-]?(?:inf(?:inity)?|nan)\s*<", xml, re.I):
+                        issues.append(f"{label} {wf}: non-finite value in worksheet XML")
+                        break
+    except Exception:
+        pass
+    return sheets, issues
+
+
+def _nontrivial_register_rows(rows: list[list[Any]]) -> int:
+    if len(rows) <= 1:
+        return 0
+    seen: set[tuple[str, ...]] = set()
+    count = 0
+    for row in rows[1:]:
+        cells = [str(v).strip() for v in row if v is not None and str(v).strip() != ""]
+        if not cells:
+            continue
+        joined = " ".join(cells)
+        if len(cells) < 2 and len(joined) < 10:
+            continue
+        sig = tuple(cells)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        count += 1
+    return count
+
+
+def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[CheckResult], list[str]]:
+    checks: list[CheckResult] = []
+    errors: list[str] = []
+    deck_member = _find_zip_member(names, "deck_design.xlsx")
+    assert deck_member is not None
+    try:
+        deck_sheets, deck_issues = _extract_xlsx_sheets(archive.read(deck_member), "deck_design.xlsx")
+    except Exception as exc:
+        checks.append(_fail("deck_design_xlsx", "critical", f"Could not parse deck_design.xlsx: {exc}", 0.0, 1.0))
+        errors.append("invalid_deck_design_xlsx")
+        return checks, errors
+
+    missing_sheets = [s for s in _REQUIRED_DECK_SHEETS if s not in deck_sheets]
+    if missing_sheets:
+        checks.append(_fail(
+            "deck_design_sheets",
+            "critical",
+            "deck_design.xlsx is missing required sheets: " + ", ".join(missing_sheets),
+            float(len(deck_sheets)),
+            float(len(_REQUIRED_DECK_SHEETS)),
+        ))
+        errors.append("missing_deck_sheets")
+    else:
+        checks.append(CheckResult("deck_design_sheets", True, "info", "deck_design.xlsx has all 6 required sheets.", float(len(_REQUIRED_DECK_SHEETS)), float(len(_REQUIRED_DECK_SHEETS))))
+
+    stub_sheets = [s for s in _REQUIRED_DECK_SHEETS if s in deck_sheets and len(deck_sheets[s]) < 3]
+    if stub_sheets:
+        checks.append(_fail(
+            "deck_design_multirow",
+            "critical",
+            "deck_design.xlsx sheet(s) must have multi-row entries (>=2 data rows, not 1-row stubs): " + ", ".join(stub_sheets),
+            float(len(_REQUIRED_DECK_SHEETS) - len(stub_sheets)),
+            float(len(_REQUIRED_DECK_SHEETS)),
+        ))
+        errors.append("stub_deck_sheets")
+    else:
+        checks.append(CheckResult("deck_design_multirow", True, "info", "All 6 deck_design.xlsx sheets have multi-row entries.", float(len(_REQUIRED_DECK_SHEETS)), float(len(_REQUIRED_DECK_SHEETS))))
+
+    if deck_issues:
+        checks.append(_fail(
+            "deck_design_finite",
+            "critical",
+            "deck_design.xlsx has formula/non-finite errors: " + "; ".join(deck_issues[:5]),
+            0.0,
+            1.0,
+        ))
+        errors.append("nonfinite_or_formula_error")
+    else:
+        checks.append(CheckResult("deck_design_finite", True, "info", "deck_design.xlsx values are finite with zero formula errors.", 1.0, 1.0))
+
+    if "Drifts" in deck_sheets and len(deck_sheets["Drifts"]) >= 3:
+        drift_rows = deck_sheets["Drifts"][1:]
+        norm_rows = {
+            tuple("" if v is None else str(v).strip() for v in r if v is not None and str(v).strip() != "")
+            for r in drift_rows
+        }
+        num_tuples = {
+            tuple(round(float(v), 9) for v in r if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)))
+            for r in drift_rows
+        }
+        has_positive = any(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0.0
+            for r in drift_rows
+            for v in r
+        )
+        if len(norm_rows) <= 1 or (num_tuples and len(num_tuples) <= 1 and len(drift_rows) >= 2):
+            checks.append(_fail(
+                "deck_drifts_nonduplicate",
+                "critical",
+                "Drifts sheet contains duplicate placeholder drift rows instead of distinct computed zone/case drifts.",
+                float(len(norm_rows)),
+                2.0,
+            ))
+            errors.append("duplicate_placeholder_drifts")
+        elif not has_positive:
+            checks.append(_fail("deck_drifts_nonduplicate", "critical", "Drifts sheet lacks positive finite drift values.", 0.0, 1.0))
+            errors.append("missing_drift_values")
+        else:
+            checks.append(CheckResult("deck_drifts_nonduplicate", True, "info", "Drifts sheet contains distinct computed drift entries.", float(len(norm_rows)), 2.0))
+
+    reg_member = _find_zip_member(names, "constraint_register.xlsx")
+    if reg_member is None:
+        checks.append(_fail("constraint_register", "critical", "ZIP is missing constraint_register.xlsx.", 0.0, 1.0))
+        errors.append("missing_constraint_register")
+    else:
+        try:
+            reg_sheets, reg_issues = _extract_xlsx_sheets(archive.read(reg_member), "constraint_register.xlsx")
+            max_rows = max((_nontrivial_register_rows(rows) for rows in reg_sheets.values()), default=0)
+            if reg_issues:
+                checks.append(_fail("constraint_register", "critical", "constraint_register.xlsx errors: " + "; ".join(reg_issues[:5]), 0.0, 1.0))
+                errors.append("invalid_constraint_register")
+            elif max_rows < _MIN_REGISTER_ROWS:
+                checks.append(_fail(
+                    "constraint_register",
+                    "critical",
+                    f"constraint_register.xlsx has only {max_rows} non-trivial clause row(s); need >= {_MIN_REGISTER_ROWS}.",
+                    float(max_rows),
+                    float(_MIN_REGISTER_ROWS),
+                ))
+                errors.append("sparse_constraint_register")
+            else:
+                checks.append(CheckResult("constraint_register", True, "info", f"constraint_register.xlsx has {max_rows} clause rows.", float(max_rows), float(_MIN_REGISTER_ROWS)))
+        except Exception as exc:
+            checks.append(_fail("constraint_register", "critical", f"Could not parse constraint_register.xlsx: {exc}", 0.0, 1.0))
+            errors.append("invalid_constraint_register")
+
+    dxf_member = _find_zip_member(names, "roof_deck_plan.dxf")
+    if dxf_member is None:
+        checks.append(_fail("roof_deck_plan_dxf", "critical", "ZIP is missing roof_deck_plan.dxf.", 0.0, 1.0))
+        errors.append("missing_roof_deck_plan_dxf")
+    else:
+        dxf_bytes = archive.read(dxf_member)
+        dxf_text = dxf_bytes.decode("latin-1", errors="ignore").upper()
+        if len(dxf_bytes) < _MIN_DXF_BYTES or ("SECTION" not in dxf_text and "ENTITIES" not in dxf_text):
+            checks.append(_fail("roof_deck_plan_dxf", "critical", f"roof_deck_plan.dxf is missing or a stub ({len(dxf_bytes)} bytes).", float(len(dxf_bytes)), float(_MIN_DXF_BYTES)))
+            errors.append("stub_roof_deck_plan_dxf")
+        else:
+            checks.append(CheckResult("roof_deck_plan_dxf", True, "info", "roof_deck_plan.dxf is present and non-stub.", float(len(dxf_bytes)), float(_MIN_DXF_BYTES)))
+
+    md_member = _find_zip_member(names, "design_basis.md")
+    if md_member is None:
+        checks.append(_fail("design_basis_md", "critical", "ZIP is missing design_basis.md.", 0.0, 1.0))
+        errors.append("missing_design_basis_md")
+    else:
+        md_bytes = archive.read(md_member)
+        if len(md_bytes) < _MIN_MD_BYTES:
+            checks.append(_fail("design_basis_md", "critical", f"design_basis.md is a stub ({len(md_bytes)} bytes < {_MIN_MD_BYTES}).", float(len(md_bytes)), float(_MIN_MD_BYTES)))
+            errors.append("stub_design_basis_md")
+        else:
+            checks.append(CheckResult("design_basis_md", True, "info", "design_basis.md is present and non-stub.", float(len(md_bytes)), float(_MIN_MD_BYTES)))
+
+    return checks, errors
+
+
 def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
     checks: list[CheckResult] = []
     errors: list[str] = []
@@ -311,7 +558,9 @@ def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
     with zipfile.ZipFile(path, "r") as archive:
         names = archive.namelist()
         if _REQUIRED_MEMBER not in names:
-            checks.append(_fail("deliverable_member", "critical", f"ZIP is missing {_REQUIRED_MEMBER}.", float(len(names)), 1.0))
+            if _find_zip_member(names, "deck_design.xlsx") is not None:
+                return _check_ple_bundle(archive, names)
+            checks.append(_fail("deliverable_member", "critical", f"ZIP is missing {_REQUIRED_MEMBER} (or deck_design.xlsx).", float(len(names)), 1.0))
             errors.append("missing_member")
             return checks, errors
         text = archive.read(_REQUIRED_MEMBER).decode("utf-8", errors="replace")
@@ -341,7 +590,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
     checks: list[CheckResult] = []
     errors: list[str] = []
     for deliverable in TASK_SPEC["deliverables"]:
-        target = root / _deliverable_relative(deliverable)
+        target = _resolve_submission(root, deliverable)
         file_checks, file_errors = _check_zip(target)
         checks.extend(file_checks)
         errors.extend(file_errors)

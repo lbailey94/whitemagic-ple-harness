@@ -299,6 +299,10 @@ async def test_serve_cancel_protocol_emits_done(tmp_path: Path) -> None:
 def test_zdr_runtime_guard_and_submission_yaml() -> None:
     serve.validate_zdr_runtime(model_name="gemini-4-hydrogen", base_url="https://gateway.example.com/v1")
     serve.validate_zdr_runtime(model_name="gemini-4-hydrogen", base_url="http://host.docker.internal:4000/v1")
+    serve.validate_zdr_runtime(model_name="gemini-4-hydrogen", base_url="http://egress:8080/v1")
+    serve.validate_zdr_runtime(model_name="gemini-4-hydrogen", base_url="http://172.17.0.1:4000/v1")
+    serve.validate_zdr_runtime(model_name="gemini-4-hydrogen", base_url="http://gateway.docker.internal:4000/v1")
+    serve.validate_zdr_runtime(model_name="gemini-4-hydrogen", base_url="http://[::1]:4000/v1")
 
     with pytest.raises(ZDRViolationError):
         serve.validate_zdr_runtime(model_name="qwen:free", base_url="https://openrouter.ai/api/v1")

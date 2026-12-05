@@ -196,7 +196,7 @@ def test_xlsx_and_zip_completeness_checks(tmp_path: Path) -> None:
     full_xlsx.write_bytes(
         _make_minimal_xlsx_bytes({
             "Summary": [["K", "V"], ["A", 1], ["B", 2], ["C", 3]],
-            "Constraint_Register": [["ID", "Rule"], ["C1", "a"], ["C2", "b"], ["C3", "c"]],
+            "Constraint_Register": [["ID", "Rule"]] + [[f"C{i}", f"clause {i} applies"] for i in range(1, 9)],
             "Schedule": [["Mark", "Size"], ["S1", "10"], ["S2", "20"], ["S3", "30"]],
         })
     )
