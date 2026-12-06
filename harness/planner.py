@@ -6,8 +6,10 @@ import csv
 import email
 import email.policy
 import hashlib
+import importlib
 import json
 import re
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
@@ -217,28 +219,58 @@ class WorkspaceIndexer:
                 metadata={"pages": pages},
             )
         except Exception:
-            raw = p.read_bytes()[:262144]
-            text_ascii = raw.decode("latin-1", errors="ignore")
-            page_est = len(re.findall(r"/Type\s*/Page\b", text_ascii))
-            title_m = re.search(r"/Title\s*\(([^)]{1,120})\)", text_ascii)
-            title = title_m.group(1) if title_m else ""
-            units, clauses = _extract_hits(text_ascii)
-            summary = f"PDF (~{page_est or '?'} pages)"
-            if title:
-                summary += f" title={title!r}"
-            summary += " [optional: pypdf]"
-            return FileIndexEntry(
-                rel_path=rel,
-                ext=ext,
-                size_bytes=size_bytes,
-                sha256=digest,
-                kind="pdf",
-                parser_used="stdlib_pdf_fallback",
-                summary=summary,
-                unit_hits=units,
-                clause_hits=clauses,
-                metadata={"estimated_pages": page_est, "optional_extra": "pypdf"},
-            )
+            pass
+
+        for mod_name in ("pymupdf", "fitz"):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    mod = importlib.import_module(mod_name)
+                doc = mod.open(str(p))
+                try:
+                    pages = len(doc)
+                    sample = "\n".join((doc[i].get_text() or "")[:600] for i in range(min(3, pages)))
+                finally:
+                    doc.close()
+                units, clauses = _extract_hits(sample)
+                preview = " ".join(sample.split())[:180]
+                return FileIndexEntry(
+                    rel_path=rel,
+                    ext=ext,
+                    size_bytes=size_bytes,
+                    sha256=digest,
+                    kind="pdf",
+                    parser_used="pymupdf",
+                    summary=f"{pages} page(s); {preview or '(no extractable text)'}",
+                    unit_hits=units,
+                    clause_hits=clauses,
+                    metadata={"pages": pages},
+                )
+            except Exception:
+                continue
+
+        raw = p.read_bytes()[:262144]
+        text_ascii = raw.decode("latin-1", errors="ignore")
+        page_est = len(re.findall(r"/Type\s*/Page\b", text_ascii))
+        title_m = re.search(r"/Title\s*\(([^)]{1,120})\)", text_ascii)
+        title = title_m.group(1) if title_m else ""
+        units, clauses = _extract_hits(text_ascii)
+        summary = f"PDF (~{page_est or '?'} pages)"
+        if title:
+            summary += f" title={title!r}"
+        summary += " [optional: pymupdf/pypdf]"
+        return FileIndexEntry(
+            rel_path=rel,
+            ext=ext,
+            size_bytes=size_bytes,
+            sha256=digest,
+            kind="pdf",
+            parser_used="stdlib_pdf_fallback",
+            summary=summary,
+            unit_hits=units,
+            clause_hits=clauses,
+            metadata={"estimated_pages": page_est, "optional_extra": "pymupdf/pypdf"},
+        )
 
     def _index_eml(self, p: Path, rel: str, ext: str, size_bytes: int, digest: str) -> FileIndexEntry:
         raw = p.read_bytes()

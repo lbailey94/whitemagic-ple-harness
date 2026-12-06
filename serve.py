@@ -88,6 +88,7 @@ from harness.deliverables import (
     extract_project_roots,
     is_deliverable_path,
 )
+from harness.exec_recovery import diagnose_exec_error
 from harness.optimizer import ObjectiveOptimizer
 from harness.planner import EngineeringPlanner, build_remote_index_command
 from harness.receipts import build_receipt, write_receipt
@@ -235,7 +236,7 @@ bash (starts in {workdir}), read_file, view_image, write_file, edit_file, plus h
 
 Scoring & Execution Protocol (s = 0.4 * p + 0.6 * G * O'):
 - Structured-Data-First Inspection: A Turn-0 Auto-Workspace Manifest is attached to the task prompt. Read structured/machine-readable \
-files FIRST via ONE batch Python script in `bash` (`pymupdf`/`fitz`/`pypdf`/`pdftotext` for PDF, `openpyxl` for XLSX, `ezdxf` for DXF, \
+files FIRST via ONE batch Python script in `bash` (`pymupdf`/`pdftotext`/`pypdf` for PDF — prefer `import pymupdf` over `fitz`, `openpyxl` for XLSX, `ezdxf` for DXF, \
 `zipfile` for ZIP) instead of 1-by-1 discovery loops, BEFORE calling `view_image`. Never call `read_file` on binary/document containers \
 (.pdf, .xlsx, .zip, .docx, etc.).
 - Multimodal Drawings & Images: Reserve `view_image` (with optional `crop=[x0, y0, x1, y1]` to zoom into schedule tables, \
@@ -994,6 +995,8 @@ class Agent:
         )
         self.turn0_manifest: str = ""
         self.turn0_output_baselines: dict[str, dict[str, Any]] = {}
+        self.turn0_installed_packages: dict[str, str] = {}
+        self.turn0_missing_packages: list[str] = []
         self._missing_deliverable_retries = 0
         self._self_check_nudges = 0
         self._last_self_checked_hashes: dict[str, str] = {}
@@ -1044,6 +1047,12 @@ class Agent:
         baselines = parsed.get("output_baselines")
         if isinstance(baselines, dict):
             self.turn0_output_baselines = baselines
+        installed_pkgs = parsed.get("installed_packages")
+        if isinstance(installed_pkgs, dict):
+            self.turn0_installed_packages = {str(k): str(v) for k, v in installed_pkgs.items()}
+        missing_pkgs = parsed.get("missing_packages")
+        if isinstance(missing_pkgs, list):
+            self.turn0_missing_packages = [str(x) for x in missing_pkgs]
         if manifest_text:
             self.turn0_manifest = manifest_text
             self.waterfall.add_span("manifest", manifest_text, turn=0)
@@ -2243,6 +2252,15 @@ class Agent:
                     "\n[RUNNABLE-BASELINE-GATE] No exit-0 baseline is locked yet; "
                     "make this script exit 0 on a minimal valid baseline first before adding complexity."
                 )
+        recovery_hint = diagnose_exec_error(
+            command=command,
+            output=result.get("output") or "",
+            exit_code=int(result.get("exit_code") or 0),
+            installed_packages=self.turn0_installed_packages or None,
+            missing_packages=self.turn0_missing_packages or None,
+        )
+        if recovery_hint:
+            clipped = f"{clipped}\n{recovery_hint}"
         return clipped
 
     def _queue_image_attachment(
@@ -2292,7 +2310,7 @@ class Agent:
                 await self.session.exec(f"rm -f {shlex.quote(png_path)}", timeout_sec=10)
         raise RuntimeError(
             "PDF page rendering requires `pdftoppm` in the task container; "
-            "extract text/tables via bash (`pdftotext` / `pypdf`) instead."
+            "extract text/tables via bash (`pymupdf` / `pdftotext` / `pypdf`) instead."
         )
 
     async def view_image(

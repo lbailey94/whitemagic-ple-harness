@@ -15,7 +15,7 @@
 """General-purpose deliverable discovery, Turn-0 manifest, and disk self-checks.
 
 All container probe commands are pure-stdlib Python one-liners with optional-library
-fallbacks (`fitz`/`pypdf`/`pdfinfo`, `openpyxl`, `ezdxf`, `PIL`, `ifcopenshell`),
+fallbacks (`pymupdf`/`pypdf`/`pdfinfo`, `openpyxl`, `ezdxf`, `PIL`, `ifcopenshell`),
 zero task-specific hardcoding, and bounded output sizes.
 """
 
@@ -361,9 +361,9 @@ def detect_binary_read_rejection(path: str, data: bytes) -> str | None:
         f"error: {path} is a binary file ({magic_kind}, {len(data)} bytes); "
         "do NOT call read_file on binary/document containers. "
         "Run ONE batch Python extraction script via `bash` "
-        "(`fitz`/`pymupdf`/`pypdf`/`pdftotext` for PDF, `openpyxl` for XLSX/XLSM, "
-        "`ezdxf` for DXF, `zipfile` for ZIP) — and use `view_image(path, page=N, crop=...)` "
-        "ONLY for scanned/graphical pages without embedded text."
+        "(`pymupdf`/`pdftotext`/`pypdf` for PDF — prefer `import pymupdf` over `fitz`, "
+        "`openpyxl` for XLSX/XLSM, `ezdxf` for DXF, `zipfile` for ZIP) — and use "
+        "`view_image(path, page=N, crop=...)` ONLY for scanned/graphical pages without embedded text."
     )
 
 
@@ -409,11 +409,53 @@ def build_turn0_manifest_command(
         "end": MANIFEST_END,
     }
     script = f"""
-import hashlib, json, os, pathlib, re, struct, time, zipfile
+import hashlib, importlib, importlib.metadata, importlib.util, json, os, pathlib, re, shutil, struct, time, warnings, zipfile
 cfg = json.loads({json.dumps(json.dumps(payload))})
 t0 = time.monotonic()
 SKIP_DIRS = {{'.git', '__pycache__', '.pytest_cache', '.venv', 'venv', 'node_modules', '.mypy_cache', '.ruff_cache'}}
 HIGHLIGHT_DIRS = ('templates', 'input', 'output', 'project')
+KEY_PACKAGES = ('openpyxl', 'ezdxf', 'ifcopenshell', 'pymupdf', 'fitz', 'pypdf', 'pdfplumber', 'pandas', 'numpy', 'scipy', 'reportlab', 'shapely', 'trimesh')
+KEY_TOOLS = ('pdftotext', 'pdftoppm', 'libreoffice')
+DIST_ALIAS = {{'pymupdf': 'PyMuPDF', 'fitz': 'PyMuPDF'}}
+
+installed_packages = {{}}
+missing_packages = []
+for pkg in KEY_PACKAGES:
+    spec = None
+    try:
+        spec = importlib.util.find_spec(pkg)
+    except Exception:
+        spec = None
+    if spec is None:
+        missing_packages.append(pkg)
+        continue
+    ver = ''
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            mod = importlib.import_module(pkg)
+        raw_v = getattr(mod, '__version__', None) or getattr(mod, 'version', None)
+        if raw_v is not None and not callable(raw_v):
+            ver = str(raw_v)
+    except Exception:
+        pass
+    if not ver:
+        for dist in (DIST_ALIAS.get(pkg, pkg), pkg):
+            try:
+                ver = importlib.metadata.version(dist)
+                break
+            except Exception:
+                pass
+    installed_packages[pkg] = ver or 'installed'
+
+installed_tools = {{}}
+missing_tools = []
+for tool_name in KEY_TOOLS:
+    which_p = shutil.which(tool_name)
+    if which_p:
+        installed_tools[tool_name] = which_p
+    else:
+        missing_tools.append(tool_name)
 
 def sha256_file(p):
     h = hashlib.sha256()
@@ -426,15 +468,18 @@ def sha256_file(p):
     return h.hexdigest()
 
 def inspect_pdf(p):
-    try:
-        import fitz
-        doc = fitz.open(str(p))
-        n = len(doc)
-        txt = ''.join((doc[i].get_text() or '')[:400] for i in range(min(3, n))).strip()
-        doc.close()
-        return f'pdf {{n}}p text={{bool(txt)}} sample_chars={{len(txt)}}'
-    except Exception:
-        pass
+    for mod_name in ('pymupdf', 'fitz'):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                mod = importlib.import_module(mod_name)
+            doc = mod.open(str(p))
+            n = len(doc)
+            txt = ''.join((doc[i].get_text() or '')[:400] for i in range(min(3, n))).strip()
+            doc.close()
+            return f'pdf {{n}}p text={{bool(txt)}} sample_chars={{len(txt)}}'
+        except Exception:
+            pass
     try:
         import pypdf
         r = pypdf.PdfReader(str(p))
@@ -444,7 +489,6 @@ def inspect_pdf(p):
     except Exception:
         pass
     try:
-        import shutil, subprocess
         if shutil.which('pdfinfo'):
             out = subprocess.check_output(['pdfinfo', str(p)], stderr=subprocess.DEVNULL, text=True, timeout=5)
             m = re.search(r'^Pages:\\s+(\\d+)', out, re.M)
@@ -610,7 +654,14 @@ def inspect_file(p):
         return f'err={{str(e)[:60]}}'
     return ext.lstrip('.') or 'file'
 
-lines = []
+inst_pkgs_s = ', '.join(f'{{k}}=={{v}}' if v and v != 'installed' else k for k, v in installed_packages.items()) or 'none'
+miss_pkgs_s = ', '.join(missing_packages) or 'none'
+inst_tools_s = ', '.join(installed_tools.keys()) or 'none'
+miss_tools_s = ', '.join(missing_tools) or 'none'
+lines = [
+    f'Python packages: installed=[{{inst_pkgs_s}}]; missing=[{{miss_pkgs_s}}] (do NOT import missing packages)',
+    f'CLI tools: installed=[{{inst_tools_s}}]; missing=[{{miss_tools_s}}]',
+]
 baselines = {{}}
 seen_files = 0
 for r_str in cfg['roots']:
@@ -656,7 +707,14 @@ text = '\\n'.join(lines)
 if len(text) > cfg['max_chars']:
     text = text[:cfg['max_chars'] - 64] + f'\\n[... manifest truncated at {{cfg["max_chars"]}} chars ...]'
 print(cfg['begin'])
-print(json.dumps({{'manifest_text': text, 'output_baselines': baselines}}))
+print(json.dumps({{
+    'manifest_text': text,
+    'output_baselines': baselines,
+    'installed_packages': installed_packages,
+    'missing_packages': missing_packages,
+    'installed_tools': installed_tools,
+    'missing_tools': missing_tools,
+}}))
 print(cfg['end'])
 """
     return _wrap_python3_script(script)

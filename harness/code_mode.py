@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import importlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -246,7 +248,22 @@ class CodeSandbox:
             preview = (reader.pages[0].extract_text() or "")[:400] if reader.pages else ""
             return {"kind": "pdf", "parser": "pypdf", "pages": len(reader.pages), "preview": preview}
         except ImportError:
-            return {"kind": "pdf", "available": False, "optional_extra": "pypdf"}
+            pass
+        for mod_name in ("pymupdf", "fitz"):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    mod = importlib.import_module(mod_name)
+                doc = mod.open(str(path))
+                try:
+                    pages = len(doc)
+                    preview = (doc[0].get_text() or "")[:400] if pages else ""
+                finally:
+                    doc.close()
+                return {"kind": "pdf", "parser": "pymupdf", "pages": pages, "preview": preview}
+            except Exception:
+                continue
+        return {"kind": "pdf", "available": False, "optional_extra": "pymupdf/pypdf"}
 
     def _inspect_xlsx(self, path: Path) -> dict[str, Any]:
         try:
