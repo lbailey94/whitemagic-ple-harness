@@ -664,6 +664,7 @@ lines = [
 ]
 baselines = {{}}
 seen_files = 0
+seen_exts = set()
 for r_str in cfg['roots']:
     rp = pathlib.Path(r_str)
     if not rp.exists():
@@ -686,6 +687,8 @@ for r_str in cfg['roots']:
     lines.append(f'Root {{rp}}: {{len(all_files)}} file(s); key_dirs={{highlights}}')
     for fp in all_files:
         rel = fp.relative_to(rp).as_posix()
+        if fp.suffix:
+            seen_exts.add(fp.suffix.lower())
         sz = fp.stat().st_size
         abs_p = str(fp)
         if '/output/' in abs_p or rel.startswith('output/'):
@@ -700,6 +703,8 @@ for r_str in cfg['roots']:
 
 for cand in cfg['extra_candidates']:
     cp = pathlib.Path(cand)
+    if cp.suffix:
+        seen_exts.add(cp.suffix.lower())
     if cp.is_file() and str(cp) not in baselines:
         baselines[str(cp)] = {{'size': cp.stat().st_size, 'sha256': sha256_file(cp)}}
 
@@ -714,10 +719,85 @@ print(json.dumps({{
     'missing_packages': missing_packages,
     'installed_tools': installed_tools,
     'missing_tools': missing_tools,
+    'extensions': sorted(seen_exts),
 }}))
 print(cfg['end'])
 """
     return _wrap_python3_script(script)
+
+
+def format_turn0_api_reminders(
+    instruction: str,
+    expected_deliverables: list[ExpectedDeliverable] | None = None,
+    installed_packages: dict[str, str] | None = None,
+    missing_packages: list[str] | None = None,
+    extensions: list[str] | None = None,
+    manifest_text: str = "",
+) -> str:
+    """Return concise verified API quick-reference reminders relevant to task file types."""
+    hay = (instruction or "").lower()
+    cand_texts = " ".join(
+        str(cand).lower()
+        for exp in (expected_deliverables or [])
+        for cand in getattr(exp, "candidates", ())
+    )
+    exts = set(extensions or [])
+    inst = installed_packages or {}
+    miss = set(missing_packages or [])
+
+    def _pkg_available(pkg: str) -> bool:
+        if pkg in inst:
+            return True
+        if pkg in miss:
+            return False
+        return True
+
+    reminders: list[str] = []
+    wants_ifc = (
+        ".ifc" in exts
+        or ".ifc" in hay
+        or ".ifc" in cand_texts
+        or "ifcopenshell" in hay
+        or ".ifc" in (manifest_text or "").lower()
+    )
+    wants_dxf = (
+        ".dxf" in exts
+        or ".dxf" in hay
+        or ".dxf" in cand_texts
+        or "ezdxf" in hay
+        or ".dxf" in (manifest_text or "").lower()
+    )
+    wants_xlsx = (
+        ".xlsx" in exts
+        or ".xlsm" in exts
+        or ".xlsx" in hay
+        or ".xlsx" in cand_texts
+        or "openpyxl" in hay
+        or ".xlsx" in (manifest_text or "").lower()
+    )
+
+    if wants_ifc and _pkg_available("ifcopenshell"):
+        ver = inst.get("ifcopenshell", "")
+        ver_tag = f" ({ver})" if ver and ver != "installed" else ""
+        reminders.append(
+            f"[API-QUICKREF ifcopenshell{ver_tag}]\n"
+            '- Units: `ifcopenshell.api.run("unit.add_si_unit", m, unit_type="LENGTHUNIT", prefix="MILLI")` (NOT `unit_type="LENGTH"`, `name="MILLIMETRE"`).\n'
+            '- Hierarchy & containment: `aggregate.assign_object(m, products=[child], relating_object=parent)` for Project->Site->Building->Storey; `spatial.assign_container(m, products=[elem], relating_structure=storey)` (plural `products=[...]`, never assign elements to `IfcProject`).\n'
+            '- Geometry: `geometry.assign_representation(m, product=elem, representation=rep)` (NOT `aggregate.assign_representation`). Use float tuples for `IfcCartesianPoint((0.0,0.0,0.0))` / `IfcDirection((0.0,0.0,1.0))` and `createIfcRectangleProfileDef("AREA", None, pos2d, w, d)`.\n'
+            '- Schema introspection: never call `m.by_type()` on enum types (e.g. `IfcProfileType`) or `.get_enumerations()` on entity methods; use `ifcopenshell.ifcopenshell_wrapper.schema_by_name("IFC4").declaration_by_name(...)`.'
+        )
+    if wants_dxf and _pkg_available("ezdxf"):
+        reminders.append(
+            "[API-QUICKREF ezdxf]\n"
+            '- Text placement: `msp.add_text("...", dxfattribs={"height": 5.0, "insert": (x, y)})` or `.set_placement((x, y))` (NOT `.set_pos()` / `.set_location()`).\n'
+            '- Layers: `doc.layers.add(name, dxfattribs={"color": 7})` (NOT `doc.layers.new(..., dxftype=...)`).'
+        )
+    if wants_xlsx and _pkg_available("openpyxl"):
+        reminders.append(
+            "[API-QUICKREF openpyxl]\n"
+            "- Save on the Workbook (`wb.save(path)`), never on a Worksheet (`ws.save`)."
+        )
+    return "\n\n".join(reminders)
 
 
 def build_disk_check_command(

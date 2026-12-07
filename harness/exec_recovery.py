@@ -31,9 +31,13 @@ _ERROR_SIGNAL_RE = re.compile(
 _MISSING_MOD_RE = re.compile(
     r"(?:ModuleNotFoundError|ImportError):\s*No module named ['\"]([^'\"]+)['\"]"
 )
+_CANNOT_IMPORT_RE = re.compile(
+    r"ImportError:\s*cannot import name ['\"]([^'\"]+)['\"] from ['\"]([^'\"]+)['\"]"
+)
 _INLINE_PY_C_RE = re.compile(r"\bpython(?:3(?:\.\d+)?)?\b[^\n]*\s-c\b")
 _SYNTAX_ERR_RE = re.compile(
-    r"SyntaxError:|IndentationError:|unexpected EOF while looking for matching|unterminated string literal"
+    r"SyntaxError:|IndentationError:|unexpected EOF while looking for matching|"
+    r"unterminated string literal|unexpected character after line continuation|bash: -c:"
 )
 
 _IFC_CONTEXT_RE = re.compile(
@@ -167,15 +171,29 @@ def diagnose_exec_error(
     """Return a bounded `[EXEC-RECOVERY-HINT]` for known container runtime failures, else None."""
     out = output or ""
     cmd = command or ""
+    if "[EXEC-RECOVERY-HINT]" in out:
+        return None
     if exit_code == 0 and not _ERROR_SIGNAL_RE.search(out):
         return None
+
+    if "aggregate.assign_representation" in out or "aggregate.assign_representation" in cmd:
+        return _clamp_hint(
+            "ifcopenshell v0.8/IFC4: use geometry.assign_representation(model, product=elem, representation=rep) "
+            "(under geometry, not aggregate)"
+        )
 
     m_mod = _MISSING_MOD_RE.search(out)
     if m_mod:
         return _diagnose_missing_module(m_mod.group(1), installed_packages, missing_packages)
+    m_cannot = _CANNOT_IMPORT_RE.search(out)
+    if m_cannot:
+        return _clamp_hint(
+            f"ImportError: cannot import '{m_cannot.group(1)}' from '{m_cannot.group(2)}'. "
+            f"Inspect available symbols via dir({m_cannot.group(2)}) or use a documented API alternative."
+        )
 
     if _SYNTAX_ERR_RE.search(out):
-        if _INLINE_PY_C_RE.search(cmd):
+        if _INLINE_PY_C_RE.search(cmd) or 'File "<string>"' in out or "bash: -c:" in out:
             return _clamp_hint(
                 "Inline python3 -c quoting/multiline SyntaxError. Write a .py file with write_file "
                 "(or use python3 - <<'EOF') instead of nested quotes in python3 -c."
@@ -209,6 +227,13 @@ def diagnose_exec_error(
         return _clamp_hint(
             "FileNotFoundError: check cwd vs project root ([PATH-ANCHOR]/Turn-0 manifest), "
             "use absolute paths, list parent dirs with ls, and os.makedirs(os.path.dirname(p), exist_ok=True) before writing."
+        )
+
+    if exit_code != 0 and any(
+        k in out for k in ("TypeError", "AttributeError", "RuntimeError", "ValueError", "KeyError")
+    ):
+        return _clamp_hint(
+            "Runtime error: check exact API signature/attributes with inspect.signature(...) or dir(...) in a short script before editing."
         )
 
     return None

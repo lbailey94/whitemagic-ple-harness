@@ -17,11 +17,14 @@ from harness.code_mode import CodeSandbox
 from harness.deliverables import (
     MANIFEST_BEGIN,
     MANIFEST_END,
+    ExpectedDeliverable,
+    _wrap_python3_script,
     build_turn0_manifest_command,
     extract_marker_json,
+    format_turn0_api_reminders,
 )
 from harness.exec_recovery import MAX_HINT_CHARS, diagnose_exec_error
-from harness.planner import WorkspaceIndexer
+from harness.planner import WorkspaceIndexer, build_remote_index_command
 from tests.test_protocol import _text_turn, _tool_turn
 from tests.test_vision_and_pacing import _run_ws_agent
 
@@ -441,3 +444,123 @@ def test_pymupdf_fallback_in_turn0_inspect_pdf_subprocess(tmp_path: Path) -> Non
     assert parsed is not None
     assert parsed["installed_packages"]["pymupdf"] == "1.24.99"
     assert "pdf 3p text=True sample_chars=48" in parsed["manifest_text"]
+
+
+@pytest.mark.parametrize(
+    "dir_name",
+    [
+        "quote'single",
+        'quote"double',
+        "expand$HOME`id`$(echo pwned)",
+        "spaces and;semicolon&amp",
+    ],
+)
+def test_base64_quote_safety_remote_index_and_wrap_script(
+    tmp_path: Path, dir_name: str
+) -> None:
+    ws = tmp_path / dir_name
+    ws.mkdir(parents=True)
+    (ws / "notes.txt").write_text("line1 $HOME 'single' \"double\"\nline2\n", encoding="utf-8")
+    (ws / "table.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (ws / "mail.eml").write_bytes(b"Subject: Structural $Update 'v2.7'\n\nBody\n")
+    (ws / "raw.bin").write_bytes(b"\x00\x01\x02\x03")
+
+    idx_cmd = build_remote_index_command(str(ws), max_files=50)
+    assert "base64.b64decode" in idx_cmd
+    idx_proc = subprocess.run(idx_cmd, shell=True, capture_output=True, text=True, timeout=20)
+    assert idx_proc.returncode == 0, idx_proc.stderr
+    idx_data = json.loads(idx_proc.stdout)
+    assert idx_data["total_files"] == 4
+    by_path = {e["path"]: e for e in idx_data["entries"]}
+    assert "Structural $Update 'v2.7'" in by_path["mail.eml"]["info"]
+    assert by_path["raw.bin"]["info"] == "binary"
+    assert by_path["table.csv"]["info"] == "a,b | 1,2"
+
+    manifest_cmd = build_turn0_manifest_command([str(ws)])
+    assert "base64.b64decode" in manifest_cmd
+    m_proc = subprocess.run(manifest_cmd, shell=True, capture_output=True, text=True, timeout=20)
+    assert m_proc.returncode == 0, m_proc.stderr
+    parsed = extract_marker_json(m_proc.stdout, MANIFEST_BEGIN, MANIFEST_END)
+    assert parsed is not None
+    assert dir_name in parsed["manifest_text"]
+    assert ".eml" in parsed["extensions"]
+
+    tricky_payload = "print(\"a'b $USER `uname` \\n\\x00ok\")"
+    wrapped = _wrap_python3_script(tricky_payload)
+    w_proc = subprocess.run(wrapped, shell=True, capture_output=True, text=True, timeout=20)
+    assert w_proc.returncode == 0, w_proc.stderr
+    assert "a'b $USER `uname`" in w_proc.stdout
+
+
+def test_complementary_exec_recovery_cannot_import_generic_runtime_and_sandbox(
+    tmp_path: Path,
+) -> None:
+    cannot_hint = diagnose_exec_error(
+        "python3 a.py",
+        "ImportError: cannot import name 'FooBar' from 'ifcopenshell.api'",
+        exit_code=1,
+    )
+    assert cannot_hint is not None
+    assert "FooBar" in cannot_hint
+    assert len(cannot_hint) <= MAX_HINT_CHARS
+
+    # Already-annotated output is not double-annotated
+    assert diagnose_exec_error("python3 a.py", f"err\n{cannot_hint}", exit_code=1) is None
+
+    # Generic runtime_error triggers on exit_code != 0, never on clean exit_code == 0
+    rt_hint = diagnose_exec_error("python3 a.py", "KeyError: 'missing_col'", exit_code=1)
+    assert rt_hint is not None
+    assert "inspect.signature" in rt_hint
+    assert diagnose_exec_error("python3 a.py", "KeyError: 'missing_col'", exit_code=0) is None
+
+    # CodeSandbox.run_python annotates stderr within inline_max_bytes
+    sb = CodeSandbox(workdir=tmp_path, timeout_seconds=5.0, inline_max_bytes=900)
+    res_fail = sb.run_python(
+        "import nonexistent_pandas_pkg",
+        installed_packages={"openpyxl": "3.1.5"},
+        missing_packages=["pandas"],
+    )
+    assert res_fail.ok is False
+    assert "[EXEC-RECOVERY-HINT]" in res_fail.stderr
+    assert len(res_fail.stderr.encode("utf-8")) <= 900
+
+    # Turn-0 API reminders respect relevance and missing packages
+    ifc_ref = format_turn0_api_reminders(
+        "Build output/model.ifc",
+        expected_deliverables=[ExpectedDeliverable(raw_spec="output/model.ifc", candidates=("/w/output/model.ifc",))],
+        installed_packages={"ifcopenshell": "0.8.4"},
+        missing_packages=["ezdxf"],
+        extensions=[".ifc", ".dxf"],
+    )
+    assert "[API-QUICKREF ifcopenshell (0.8.4)]" in ifc_ref
+    assert "[API-QUICKREF ezdxf]" not in ifc_ref
+
+
+@pytest.mark.asyncio
+async def test_serve_e2e_turn0_api_quickref_and_index_workspace_base64(tmp_path: Path) -> None:
+    workdir = tmp_path / "mep 'proj' $1"
+    (workdir / "input").mkdir(parents=True)
+    (workdir / "output").mkdir(parents=True)
+    (workdir / "input" / "spec.txt").write_text("Produce output/summary.xlsx.\n", encoding="utf-8")
+
+    instruction = "Write summary into output/summary.xlsx using openpyxl."
+    turns: list[Any] = [
+        _tool_turn("idx_1", "index_workspace", {}),
+        _tool_turn("write_ok", "write_file", {"path": "output/summary.txt", "content": "ok\n"}),
+        _text_turn("Done."),
+        _text_turn("Done."),
+    ]
+    fake_client, frames, agent = await _run_ws_agent(
+        workdir,
+        tmp_path / "state",
+        turns,
+        instruction=instruction,
+        max_turns=10,
+    )
+    assert any(f.get("type") == "done" for f in frames)
+    turn1_user = fake_client.chat.completions.calls[0]["messages"][1]["content"]
+    if "openpyxl" in agent.turn0_installed_packages:
+        assert "[API-QUICKREF openpyxl]" in turn1_user
+    turn2_msgs = fake_client.chat.completions.calls[1]["messages"]
+    idx_out = next(m["content"] for m in turn2_msgs if m.get("tool_call_id") == "idx_1")
+    assert '"total_files": 1' in idx_out

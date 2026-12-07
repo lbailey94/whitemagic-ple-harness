@@ -86,6 +86,7 @@ from harness.deliverables import (
     extract_expected_deliverables,
     extract_marker_json,
     extract_project_roots,
+    format_turn0_api_reminders,
     is_deliverable_path,
 )
 from harness.exec_recovery import diagnose_exec_error
@@ -997,6 +998,7 @@ class Agent:
         self.turn0_output_baselines: dict[str, dict[str, Any]] = {}
         self.turn0_installed_packages: dict[str, str] = {}
         self.turn0_missing_packages: list[str] = []
+        self.turn0_extensions: list[str] = []
         self._missing_deliverable_retries = 0
         self._self_check_nudges = 0
         self._last_self_checked_hashes: dict[str, str] = {}
@@ -1053,6 +1055,9 @@ class Agent:
         missing_pkgs = parsed.get("missing_packages")
         if isinstance(missing_pkgs, list):
             self.turn0_missing_packages = [str(x) for x in missing_pkgs]
+        exts = parsed.get("extensions")
+        if isinstance(exts, list):
+            self.turn0_extensions = [str(x) for x in exts]
         if manifest_text:
             self.turn0_manifest = manifest_text
             self.waterfall.add_span("manifest", manifest_text, turn=0)
@@ -1324,7 +1329,15 @@ class Agent:
                 await self.session.log(msg)
             else:
                 prefix = "[RUNNABLE-BASELINE-GATE] " if (parsed or {}).get("stage") == "check_ifc" else ""
-                failures.append(f"{prefix}{cpath} (exit_code={exit_code}):\n{err_tail}")
+                smoke_hint = diagnose_exec_error(
+                    command=cpath,
+                    output=err_tail,
+                    exit_code=int(exit_code or 1),
+                    installed_packages=self.turn0_installed_packages or None,
+                    missing_packages=self.turn0_missing_packages or None,
+                )
+                err_display = f"{err_tail.rstrip()}\n{smoke_hint}" if smoke_hint else err_tail
+                failures.append(f"{prefix}{cpath} (exit_code={exit_code}):\n{err_display}")
         return failures
 
     async def _maybe_run_midrun_self_check(self, tool_names: list[str]) -> None:
@@ -1630,6 +1643,16 @@ class Agent:
                     f"{user_prompt}\n\n"
                     f"## AUTO-WORKSPACE MANIFEST (Turn 0)\n{manifest_text}"
                 )
+            api_reminders = format_turn0_api_reminders(
+                self.session.instruction,
+                self.expected_deliverables,
+                installed_packages=self.turn0_installed_packages or None,
+                missing_packages=self.turn0_missing_packages or None,
+                extensions=self.turn0_extensions or None,
+                manifest_text=manifest_text,
+            )
+            if api_reminders:
+                user_prompt = f"{user_prompt}\n\n{api_reminders}"
 
             matched_domains = match_domain_verifiers(
                 instruction=self.session.instruction,
@@ -2238,7 +2261,16 @@ class Agent:
             runnable_notes = await self._snapshot_runnable_py_from_bash(command)
         note = " (timed out)" if result.get("timed_out") else ""
         out = f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
-        clipped = clip(out, limit=self._tool_result_limit())
+        limit = self._tool_result_limit()
+        recovery_hint = diagnose_exec_error(
+            command=command,
+            output=result.get("output") or "",
+            exit_code=int(result.get("exit_code") or 0),
+            installed_packages=self.turn0_installed_packages or None,
+            missing_packages=self.turn0_missing_packages or None,
+        )
+        clip_limit = max(1000, limit - len(recovery_hint) - 2) if recovery_hint else limit
+        clipped = clip(out, limit=clip_limit)
         if runnable_notes:
             clipped += "\n" + "\n".join(runnable_notes)
         if (
@@ -2252,13 +2284,6 @@ class Agent:
                     "\n[RUNNABLE-BASELINE-GATE] No exit-0 baseline is locked yet; "
                     "make this script exit 0 on a minimal valid baseline first before adding complexity."
                 )
-        recovery_hint = diagnose_exec_error(
-            command=command,
-            output=result.get("output") or "",
-            exit_code=int(result.get("exit_code") or 0),
-            installed_packages=self.turn0_installed_packages or None,
-            missing_packages=self.turn0_missing_packages or None,
-        )
         if recovery_hint:
             clipped = f"{clipped}\n{recovery_hint}"
         return clipped
@@ -2429,6 +2454,16 @@ class Agent:
         cmd = build_remote_index_command(target, max_files=max_files)
         res = await self.session.exec(cmd, timeout_sec=60)
         out = res.get("output") or ""
+        if res.get("exit_code") not in (None, 0):
+            idx_hint = diagnose_exec_error(
+                command=cmd,
+                output=out,
+                exit_code=int(res.get("exit_code") or 1),
+                installed_packages=self.turn0_installed_packages or None,
+                missing_packages=self.turn0_missing_packages or None,
+            )
+            if idx_hint:
+                out = f"{out.rstrip()}\n{idx_hint}" if out else idx_hint
         self.waterfall.add_span("index", out, turn=self.turn_counter)
         self.waterfall.compact(current_turn=self.turn_counter)
         return out or f"exit_code={res.get('exit_code')}"

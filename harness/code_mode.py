@@ -16,6 +16,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from harness.exec_recovery import diagnose_exec_error
+
 
 @dataclass(frozen=True)
 class CodeRunResult:
@@ -66,7 +68,13 @@ class CodeSandbox:
         self.inline_max_bytes = inline_max_bytes
         self.spill_dir = Path(spill_dir).resolve() if spill_dir else (self.workdir / ".code_spills")
 
-    def run_python(self, code: str, env_overrides: dict[str, str] | None = None) -> CodeRunResult:
+    def run_python(
+        self,
+        code: str,
+        env_overrides: dict[str, str] | None = None,
+        installed_packages: dict[str, str] | None = None,
+        missing_packages: list[str] | None = None,
+    ) -> CodeRunResult:
         """Execute Python snippet in isolated subprocess with strict timeout and <=8KB inline output."""
         code_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
         safe_env = {
@@ -128,6 +136,20 @@ class CodeSandbox:
         else:
             inline_out = raw_out
             inline_err = raw_err
+
+        if not timed_out and exit_code != 0:
+            hint = diagnose_exec_error(
+                code,
+                raw_err or inline_err,
+                exit_code=exit_code,
+                installed_packages=installed_packages,
+                missing_packages=missing_packages,
+            )
+            if hint:
+                hint_bytes = len(hint.encode("utf-8", errors="replace")) + 1
+                base_budget = max(0, self.inline_max_bytes - hint_bytes)
+                clipped_err, _ = _cap_text_bytes(inline_err, base_budget)
+                inline_err = f"{clipped_err.rstrip()}\n{hint}" if clipped_err else hint
 
         return CodeRunResult(
             ok=(not timed_out and exit_code == 0),

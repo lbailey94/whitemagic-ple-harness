@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import email
+import email.parser
 import email.policy
 import hashlib
 import importlib
@@ -553,27 +555,39 @@ class WorkspaceIndexer:
 
 
 def build_remote_index_command(workdir: str = ".", max_files: int = 200) -> str:
-    """Build a read-only stdlib python3 one-liner to index a task container workspace without creating files."""
-    script = (
-        "import json,os,pathlib,re,zipfile,email,email.policy;"
-        f"root=pathlib.Path({workdir!r});"
-        "files=[p for p in sorted(root.rglob('*')) if p.is_file() and '.git' not in p.parts];"
-        "by_ext={};entries=[];"
-        f"for p in files[:{int(max_files)}]:\n"
-        " ext=p.suffix.lower() or '<none>';by_ext[ext]=by_ext.get(ext,0)+1;"
-        " rel=p.relative_to(root).as_posix();sz=p.stat().st_size;info='';\n"
-        " try:\n"
-        "  if ext=='.eml': m=email.parser.BytesParser(policy=email.policy.default).parsebytes(p.read_bytes()); info=f'subj={m.get(\"Subject\",\"\")!r}'\n"
-        "  elif ext in ('.csv','.tsv'): lines=p.read_text(errors='replace').splitlines()[:2]; info=' | '.join(lines)[:120]\n"
-        "  elif ext in ('.xlsx','.xlsm'):\n"
-        "   with zipfile.ZipFile(p) as z: info=f'zip_items={len(z.namelist())}'\n"
-        "  else:\n"
-        "   b=p.read_bytes()[:2048]; info='binary' if b'\\x00' in b else ' '.join(b.decode('utf-8','replace').splitlines()[:2])[:120]\n"
-        " except Exception as e: info=str(e)[:80]\n"
-        " entries.append({'path':rel,'ext':ext,'bytes':sz,'info':info})\n"
-        "print(json.dumps({'total_files':len(files),'by_ext':by_ext,'entries':entries}))"
-    )
-    return f"python3 -c {json.dumps(script)}"
+    """Build a read-only stdlib python3 command to index a task container workspace cleanly."""
+    script = "\n".join([
+        "import email, email.parser, email.policy, json, pathlib, zipfile",
+        f"root = pathlib.Path({workdir!r})",
+        "files = [p for p in sorted(root.rglob('*')) if p.is_file() and '.git' not in p.parts]",
+        "by_ext = {}",
+        "entries = []",
+        f"for p in files[:{int(max_files)}]:",
+        "    ext = p.suffix.lower() or '<none>'",
+        "    by_ext[ext] = by_ext.get(ext, 0) + 1",
+        "    rel = p.relative_to(root).as_posix()",
+        "    sz = p.stat().st_size",
+        "    info = ''",
+        "    try:",
+        "        if ext == '.eml':",
+        "            m = email.parser.BytesParser(policy=email.policy.default).parsebytes(p.read_bytes())",
+        "            info = f\"subj={m.get('Subject', '')!r}\"",
+        "        elif ext in ('.csv', '.tsv'):",
+        "            lines = p.read_text(errors='replace').splitlines()[:2]",
+        "            info = ' | '.join(lines)[:120]",
+        "        elif ext in ('.xlsx', '.xlsm'):",
+        "            with zipfile.ZipFile(p) as z:",
+        "                info = f'zip_items={len(z.namelist())}'",
+        "        else:",
+        "            b = p.read_bytes()[:2048]",
+        "            info = 'binary' if b'\\x00' in b else ' '.join(b.decode('utf-8', 'replace').splitlines()[:2])[:120]",
+        "    except Exception as e:",
+        "        info = str(e)[:80]",
+        "    entries.append({'path': rel, 'ext': ext, 'bytes': sz, 'info': info})",
+        "print(json.dumps({'total_files': len(files), 'by_ext': by_ext, 'entries': entries}))",
+    ])
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    return f"python3 -c 'import base64;exec(base64.b64decode(\"{b64}\").decode())'"
 
 
 @dataclass
