@@ -220,6 +220,7 @@ def normalize_domain_result(
         "matched": bool(data.get("matched", True)),
         "task_id": resolved_id,
         "domain": domain,
+        "grading": entry.grading if entry is not None else str(data.get("grading") or ""),
         "passed": bool(data.get("passed", False)),
         "score_estimate": score,
         "checks": checks,

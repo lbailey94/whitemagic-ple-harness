@@ -34,6 +34,7 @@ import inspect
 import io
 import ipaddress
 import json
+import math
 import os
 import posixpath
 import re
@@ -1011,6 +1012,7 @@ class Agent:
         self._dirty_py_deliverables: set[str] = set()
         self._domain_verifier_signatures: set[str] = set()
         self._domain_verifier_nudges = 0
+        self._design_basis_pin_audit_sent = False
 
     def _append_user_steering(self, text: str) -> None:
         """Append steering text without creating consecutive user messages."""
@@ -1140,12 +1142,26 @@ class Agent:
             base_msg = f"{base_msg}; {'; '.join(hints)}"
         return base_msg
 
-    async def _run_deliverable_self_check(self, paths: list[str]) -> dict[str, Any]:
+    async def _run_deliverable_self_check(
+        self,
+        paths: list[str],
+        *,
+        cost_bound: float | None = None,
+        expected_scenarios: list[str] | None = None,
+        expected_extensions: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Run general-purpose container self-check on deliverable files by extension."""
         clean_paths = [self.path(p) if not p.startswith("/") else p for p in paths if p]
         if not clean_paths:
             return {"files": {}, "critical_issues": []}
-        cmd = build_self_check_command(clean_paths, instruction=self.session.instruction)
+        cmd = build_self_check_command(
+            clean_paths,
+            instruction=self.session.instruction,
+            task_id=self.task_id,
+            cost_bound=cost_bound,
+            expected_scenarios=expected_scenarios,
+            expected_extensions=expected_extensions,
+        )
         try:
             res = await self.session.exec(cmd, timeout_sec=20)
         except (taskbridge.Cancelled, asyncio.CancelledError):
@@ -1229,11 +1245,27 @@ class Agent:
         issues = [str(item) for item in (sc.get("critical_issues") or [])]
         ifc_issues = [
             item for item in issues
-            if ".ifc" in item.lower() or "ifc " in item.lower() or "IFC" in item
+            if any(
+                tok in item.lower()
+                for tok in (".ifc", "ifc ", "routed_length", "connectivity", "unreached", "err_connectivity")
+            )
         ]
         for path, meta in files.items():
-            if str(path).lower().endswith(".ifc") and isinstance(meta, dict) and meta.get("error"):
-                ifc_issues.append(f"{path}: {meta.get('error')}")
+            if str(path).lower().endswith(".ifc") and isinstance(meta, dict):
+                if meta.get("error"):
+                    ifc_issues.append(f"{path}: {meta.get('error')}")
+                if hinted:
+                    rlen = meta.get("routed_length_mm")
+                    if rlen is not None and float(rlen) <= 0.0:
+                        ifc_issues.append(
+                            f"{path}: routed_length_mm={rlen} <= 0 (zero-length geometry / ERR_CONNECTIVITY)"
+                        )
+                    unreached = meta.get("unreached_consumers") or []
+                    if meta.get("connectivity_ok") is False or unreached:
+                        unr_str = ", ".join(str(u) for u in unreached[:15]) if unreached else "disconnected"
+                        ifc_issues.append(
+                            f"{path}: IFC connectivity failed; unreached consumers: {unr_str}"
+                        )
         if ifc_paths and not ifc_issues:
             return None
         detail = ifc_issues[0] if ifc_issues else "no valid .ifc exists"
@@ -1552,6 +1584,91 @@ class Agent:
                         "so a rollback-safe runnable snapshot is locked in."
                     )
                     break
+
+        if (
+            self.turn_counter >= 15
+            and not self._design_basis_pin_audit_sent
+            and self._is_design_basis_task()
+        ):
+            self._design_basis_pin_audit_sent = True
+            audit = self._design_basis_pin_audit()
+            if audit["missing"]:
+                self._append_user_steering(
+                    f"[DESIGN-BASIS-PIN-AUDIT] Turn {self.turn_counter}/{self.max_turns}: "
+                    f"Missing `pin_invariant` entries for {', '.join(audit['missing'])} before `submission.zip` packaging. "
+                    "Call `pin_invariant` to lock governing standard, load factors, and scenario matrix now so DesignBasis "
+                    "parameters remain invariant across scenarios and compaction."
+                )
+
+    def _is_design_basis_task(self) -> bool:
+        """True for multi-scenario, submission.zip, or structural engineering tasks."""
+        inst = (self.session.instruction or "").lower()
+        if ".zip" in inst or "submission.zip" in inst:
+            return True
+        if any(
+            kw in inst
+            for kw in (
+                "designbasis",
+                "design basis",
+                "multi-scenario",
+                "scenario",
+                "diaphragm",
+                "roof deck",
+                "roof-deck",
+                "wind-diaphragm",
+                "seismic-diaphragm",
+            )
+        ):
+            return True
+        for exp in self.expected_deliverables:
+            cands = list(getattr(exp, "candidates", []) or [])
+            if any(str(c).lower().endswith(".zip") for c in cands):
+                return True
+        return False
+
+    def _design_basis_pin_audit(self) -> dict[str, Any]:
+        """Audit CrystalWaterfall pins for governing standard, load factors, and scenario matrix."""
+        pins = self.waterfall.list_pins()
+        has_standard = False
+        has_load_factors = False
+        has_scenarios = False
+        for p in pins:
+            blob = f"{p.key} {p.value} {p.source_clause}".lower()
+            if p.source_clause.strip() or any(
+                kw in blob
+                for kw in (
+                    "standard", "code", "governing", "asce", "aisc", "aci", "aisi",
+                    "ibc", "nec", "nfpa", "awc", "sdpws", "ashrae", "bsria",
+                )
+            ):
+                has_standard = True
+            if any(
+                kw in blob
+                for kw in (
+                    "load_factor", "factor", "combo", "lrfd", "asd",
+                    "omega", "phi", "sds", "wind", "gamma", "load_case",
+                )
+            ):
+                has_load_factors = True
+            if any(
+                kw in blob
+                for kw in ("scenario", "matrix", "scenarios", "w02", "s02", "cases", "zone")
+            ):
+                has_scenarios = True
+        missing: list[str] = []
+        if not has_standard:
+            missing.append("governing_standard")
+        if not has_load_factors:
+            missing.append("load_factors")
+        if not has_scenarios:
+            missing.append("scenario_matrix")
+        return {
+            "complete": len(missing) == 0,
+            "has_standard": has_standard,
+            "has_load_factors": has_load_factors,
+            "has_scenarios": has_scenarios,
+            "missing": missing,
+        }
 
     def _maybe_inject_image_guard(self) -> None:
         """Pause consecutive view_image loops and steer toward bash inspection + G=1 write."""
@@ -2592,16 +2709,19 @@ class Agent:
         self,
         deliverable_paths: list[str] | None = None,
         final_message: str = "",
+        deliverable: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run `EngineeringVerifier.verify_domain` locally, or on files staged from taskbridge."""
         empty: dict[str, Any] = {
             "matched": False,
             "task_id": self.task_id,
             "domain": "",
+            "grading": "",
             "passed": False,
             "score_estimate": 0.0,
             "checks": [],
             "blocking_errors": [],
+            "repair_directives": [],
             "governing_standards": [],
         }
         verify_fn = getattr(self.verifier, "verify_domain", None)
@@ -2614,15 +2734,44 @@ class Agent:
             local_ok = anchor != "/" and Path(anchor).is_dir()
         except OSError:
             local_ok = False
+
+        def _invoke_verify(root_arg: Path) -> dict[str, Any]:
+            call_kwargs: dict[str, Any] = {
+                "final_message": message,
+                "task_id": self.task_id,
+                "instruction": self.session.instruction or "",
+                "deliverable_paths": paths,
+            }
+            try:
+                sig = inspect.signature(verify_fn)
+                if "deliverable" in sig.parameters:
+                    call_kwargs["deliverable"] = deliverable
+            except (TypeError, ValueError):
+                pass
+            res = verify_fn(root_arg, **call_kwargs)
+            if isinstance(res, dict) and res.get("matched"):
+                chk_reg = getattr(self.verifier, "check_register_completeness", None)
+                if callable(chk_reg):
+                    reg_ok, reg_errs, reg_dirs = chk_reg(
+                        res, root_dir=root_arg if root_arg.is_dir() else None
+                    )
+                    if not reg_ok:
+                        res["passed"] = False
+                        be = list(res.get("blocking_errors") or [])
+                        for err in reg_errs:
+                            if err not in be:
+                                be.append(err)
+                        res["blocking_errors"] = be
+                        rd = list(res.get("repair_directives") or [])
+                        for d in reg_dirs:
+                            if d not in rd:
+                                rd.append(d)
+                        res["repair_directives"] = rd
+            return res
+
         try:
             if local_ok:
-                return verify_fn(
-                    Path(anchor),
-                    final_message=message,
-                    task_id=self.task_id,
-                    instruction=self.session.instruction or "",
-                    deliverable_paths=paths,
-                )
+                return _invoke_verify(Path(anchor))
 
             stage_paths: list[str] = []
             for raw in paths:
@@ -2664,13 +2813,7 @@ class Agent:
                     for dest in destinations:
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         dest.write_bytes(data)
-                return verify_fn(
-                    root,
-                    final_message=message,
-                    task_id=self.task_id,
-                    instruction=self.session.instruction or "",
-                    deliverable_paths=paths,
-                )
+                return _invoke_verify(root)
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except Exception as exc:
@@ -2738,25 +2881,148 @@ class Agent:
                     if isinstance(vf, dict) and vf.get("path")
                 ]
 
+        cost_bound: float | None = None
+        if isinstance(objective, dict) and objective.get("bound") is not None:
+            try:
+                cost_bound = float(objective["bound"])
+            except (TypeError, ValueError):
+                cost_bound = None
+        expected_scenarios: list[str] | None = None
+        if isinstance(objective, dict) and isinstance(objective.get("scenarios"), (list, tuple)):
+            expected_scenarios = [str(s) for s in objective["scenarios"] if str(s).strip()]
+
         self_check: dict[str, Any] = {}
+        ifc_connectivity_failed = False
         if check_targets:
-            self_check = await self._run_deliverable_self_check(check_targets)
+            self_check = await self._run_deliverable_self_check(
+                check_targets,
+                cost_bound=cost_bound,
+                expected_scenarios=expected_scenarios,
+            )
             ver_dict["self_check"] = self_check
             for iss in self_check.get("critical_issues") or []:
                 file_errors.append(f"[OUTPUT-SELF-CHECK] {iss}")
-            if file_errors:
-                ver_dict["file_errors"] = file_errors
+                if any(tok in str(iss).lower() for tok in ("routed_length", "connectivity", "unreached")):
+                    ifc_connectivity_failed = True
+            for fpath, fmeta in (self_check.get("files") or {}).items():
+                if str(fpath).lower().endswith(".ifc") and isinstance(fmeta, dict):
+                    rlen = fmeta.get("routed_length_mm")
+                    if rlen is not None and float(rlen) <= 0.0:
+                        ifc_connectivity_failed = True
+                        msg = f"[IFC-CONNECTIVITY] {fpath}: routed_length_mm={rlen} <= 0 (zero-length geometry)"
+                        if msg not in file_errors:
+                            file_errors.append(msg)
+                        ver.repair_directives.append(
+                            f"Route non-zero 3D IfcFlowSegment geometry in {fpath} (routed_length_mm > 0)."
+                        )
+                    unreached = fmeta.get("unreached_consumers") or []
+                    if fmeta.get("connectivity_ok") is False or unreached:
+                        ifc_connectivity_failed = True
+                        unr_str = ", ".join(str(u) for u in unreached[:25]) if unreached else "disconnected"
+                        msg = f"[IFC-CONNECTIVITY] {fpath}: unreached consumer(s): {unr_str}"
+                        if msg not in file_errors:
+                            file_errors.append(msg)
+                        ver.repair_directives.append(
+                            f"Connect routed IFC flow segments to unreached consumer(s): {unr_str}."
+                        )
+        if ifc_connectivity_failed:
+            self.has_deliverable_write = False
+
+        # P0-2: Finite-cost, finite ratios, and multi-scenario DesignBasis schema + pin audit guard
+        quantities = (deliverable or {}).get("quantities") or {}
+        if isinstance(quantities, dict):
+            for qk, qv in quantities.items():
+                val = qv.get("value") if isinstance(qv, dict) else qv
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    fv = float(val)
+                    if not math.isfinite(fv):
+                        file_errors.append(f"[FINITE-GUARD] quantity '{qk}' is non-finite ({val}).")
+                        ver.repair_directives.append(f"Compute finite value for quantity '{qk}'.")
+                    elif cost_bound is not None and any(
+                        tok in str(qk).lower() for tok in ("cost", "installed_cost", "total_cost")
+                    ) and fv >= cost_bound:
+                        file_errors.append(
+                            f"[FINITE-GUARD] cost '{qk}'={fv} >= bound {cost_bound}."
+                        )
+                        ver.repair_directives.append(
+                            f"Reduce '{qk}' below bound {cost_bound} while maintaining G=1."
+                        )
+        for cost_key in ("cost", "installed_cost", "total_cost"):
+            if cost_key in (deliverable or {}):
+                raw_c = deliverable[cost_key]
+                try:
+                    fc = float(raw_c)
+                    if not math.isfinite(fc):
+                        file_errors.append(f"[FINITE-GUARD] {cost_key}={raw_c} is non-finite.")
+                        ver.repair_directives.append(f"Compute finite {cost_key}.")
+                    elif cost_bound is not None and fc >= cost_bound:
+                        file_errors.append(f"[FINITE-GUARD] {cost_key}={fc} >= bound {cost_bound}.")
+                        ver.repair_directives.append(f"Ensure {cost_key} < {cost_bound}.")
+                except (TypeError, ValueError):
+                    file_errors.append(f"[FINITE-GUARD] {cost_key}={raw_c!r} is non-numeric.")
+                    ver.repair_directives.append(f"Provide numeric finite {cost_key}.")
+
+        db_obj = (deliverable or {}).get("design_basis")
+        if db_obj is None:
+            db_obj = (deliverable or {}).get("DesignBasis")
+        if db_obj is not None:
+            if not isinstance(db_obj, dict) or not db_obj:
+                file_errors.append("[DESIGN-BASIS] DesignBasis payload is empty or invalid.")
+                ver.repair_directives.append("Populate DesignBasis with governing standard, load factors, and parameters.")
+            else:
+                empty_db = [k for k, v in db_obj.items() if v is None or str(v).strip() == ""]
+                if empty_db:
+                    file_errors.append(f"[DESIGN-BASIS] Unpopulated DesignBasis key(s): {empty_db[:5]}.")
+                    ver.repair_directives.append(f"Populate DesignBasis fields: {empty_db[:5]}.")
+        sc_obj = (deliverable or {}).get("scenarios")
+        if sc_obj is not None:
+            if not isinstance(sc_obj, (list, dict)) or not sc_obj:
+                file_errors.append("[DESIGN-BASIS] Multi-scenario matrix 'scenarios' is empty.")
+                ver.repair_directives.append("Populate all required scenario entries in 'scenarios'.")
+            elif isinstance(sc_obj, list):
+                missing_ids = [
+                    idx for idx, item in enumerate(sc_obj)
+                    if not isinstance(item, dict) or not any(
+                        str(item.get(sk) or "").strip() for sk in ("scenario_id", "id", "name", "case")
+                    )
+                ]
+                if missing_ids:
+                    file_errors.append(f"[DESIGN-BASIS] Scenario row(s) missing scenario ID: {missing_ids[:5]}.")
+                    ver.repair_directives.append("Assign explicit scenario IDs to every scenario row.")
+
+        warnings_list: list[str] = []
+        if self._is_design_basis_task():
+            pin_audit = self._design_basis_pin_audit()
+            ver_dict["pin_audit"] = pin_audit
+            if not pin_audit["complete"]:
+                warn = (
+                    "[DESIGN-BASIS-PIN-AUDIT] Missing pin_invariant entries for: "
+                    + ", ".join(pin_audit["missing"])
+                )
+                warnings_list.append(warn)
+                has_zip_target = any(str(t).lower().endswith(".zip") for t in check_targets)
+                if self._design_basis_pin_audit_sent and (has_zip_target or db_obj is not None or sc_obj is not None):
+                    file_errors.append(warn)
+                    ver.repair_directives.append(
+                        f"Call pin_invariant for {', '.join(pin_audit['missing'])} before G=1 checkpointing."
+                    )
 
         domain_verification = await self._run_domain_verifier(
             deliverable_paths=check_targets or None,
             final_message=str((deliverable or {}).get("summary") or ""),
+            deliverable=deliverable,
         )
         if domain_verification.get("matched"):
             ver_dict["domain_verification"] = domain_verification
             if not domain_verification.get("passed"):
                 for err in domain_verification.get("blocking_errors") or ["domain verifier failed"]:
                     file_errors.append(f"[DOMAIN-VERIFIER] {err}")
-                ver_dict["file_errors"] = file_errors
+                for rdir in domain_verification.get("repair_directives") or []:
+                    if rdir and rdir not in ver.repair_directives:
+                        ver.repair_directives.append(rdir)
+
+        if file_errors:
+            ver_dict["file_errors"] = file_errors
 
         g_final = 1 if (ver.score_breakdown.G == 1 and not file_errors) else 0
         self.last_verification = ver_dict
@@ -2788,6 +3054,10 @@ class Agent:
                 resp_payload["self_check"] = self_check
             if ver_dict.get("domain_verification"):
                 resp_payload["domain_verification"] = ver_dict["domain_verification"]
+            if warnings_list:
+                resp_payload["warnings"] = warnings_list
+            if ver_dict.get("pin_audit"):
+                resp_payload["pin_audit"] = ver_dict["pin_audit"]
             return json.dumps(resp_payload)
 
         restored = []
@@ -2807,6 +3077,10 @@ class Agent:
         }
         if ver_dict.get("domain_verification"):
             fail_payload["domain_verification"] = ver_dict["domain_verification"]
+        if warnings_list:
+            fail_payload["warnings"] = warnings_list
+        if ver_dict.get("pin_audit"):
+            fail_payload["pin_audit"] = ver_dict["pin_audit"]
         return json.dumps(fail_payload)
 
     async def optimize_objective(

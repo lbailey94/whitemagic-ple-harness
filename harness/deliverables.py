@@ -991,193 +991,544 @@ print(cfg['end'])
     return _wrap_python3_script(script)
 
 
+def _infer_zip_expected_extensions(instruction: str) -> list[str]:
+    """Infer explicitly requested multi-artifact extensions from instruction text."""
+    if not instruction:
+        return []
+    found: list[str] = []
+    for ext in (".xlsx", ".dxf", ".pdf", ".json"):
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(ext)}\b", instruction, re.I):
+            found.append(ext)
+    if len(found) >= 2:
+        return found
+    return []
+
+
+def _infer_cost_bound(instruction: str) -> float | None:
+    """Extract explicit finite cost upper bound from instruction text if present."""
+    if not instruction:
+        return None
+    m = re.search(
+        r"\b(?:cost|installed_cost|total_cost|budget)\s*(?:<=?|<|under|below)\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\b",
+        instruction,
+        re.I,
+    )
+    if not m:
+        return None
+    try:
+        val = float(m.group(1).replace(",", ""))
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _infer_expected_scenarios(instruction: str) -> list[str]:
+    """Extract explicit scenario ranges like W02..W06 or S02..S10 from instruction text."""
+    if not instruction:
+        return []
+    scenarios: list[str] = []
+    for m in re.finditer(r"\b([A-Z])(\d{2})\s*(?:\.\.|-|to)\s*\1(\d{2})\b", instruction):
+        prefix = m.group(1)
+        lo, hi = int(m.group(2)), int(m.group(3))
+        if 0 <= lo < hi and (hi - lo) <= 30:
+            for idx in range(lo, hi + 1):
+                tok = f"{prefix}{idx:02d}"
+                if tok not in scenarios:
+                    scenarios.append(tok)
+    return scenarios
+
+
 def build_self_check_command(
     file_paths: list[str],
     instruction: str = "",
+    *,
+    task_id: str = "",
+    cost_bound: float | None = None,
+    expected_scenarios: list[str] | None = None,
+    expected_extensions: list[str] | None = None,
 ) -> str:
     """Build general-purpose container python3 self-check command for output deliverables."""
     routing_expected = bool(_ROUTING_KEYWORDS_RE.search(instruction or ""))
+    inferred_bound = cost_bound if cost_bound is not None else _infer_cost_bound(instruction)
+    inferred_scenarios = (
+        list(expected_scenarios)
+        if expected_scenarios is not None
+        else _infer_expected_scenarios(instruction)
+    )
+    inferred_exts = (
+        list(expected_extensions)
+        if expected_extensions is not None
+        else _infer_zip_expected_extensions(instruction)
+    )
     payload = {
         "paths": file_paths,
         "routing_expected": routing_expected,
+        "task_id": task_id,
+        "cost_bound": inferred_bound,
+        "expected_scenarios": inferred_scenarios,
+        "expected_extensions": inferred_exts,
         "begin": SELF_CHECK_BEGIN,
         "end": SELF_CHECK_END,
     }
-    script = f"""
-import csv, io, json, math, pathlib, py_compile, re, zipfile
-cfg = json.loads({json.dumps(json.dumps(payload))})
+    script = (
+        "import csv, io, json, math, pathlib, py_compile, re, tempfile, zipfile\n"
+        f"cfg = json.loads({json.dumps(json.dumps(payload))})\n"
+        + _CHECK_IFC_BODY
+        + "\n"
+        + _SELF_CHECK_BODY
+    )
+    return _wrap_python3_script(script)
+
+
+_CHECK_IFC_BODY = r"""
 ERROR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#NULL!')
-SPATIAL_TYPES = {{'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace', 'IfcSpatialElement', 'IfcSpatialStructureElement'}}
+SPATIAL_TYPES = {'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace', 'IfcSpatialElement', 'IfcSpatialStructureElement'}
 FLOW_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment', 'IfcDistributionFlowElement', 'IfcFlowFitting', 'IfcFlowTerminal', 'IfcEnergyConversionDevice')
 SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment')
+CONSUMER_TYPES = ('IfcFlowTerminal', 'IfcEnergyConversionDevice')
 
-def _cell_nonfinite(v):
-    if isinstance(v, bool) or isinstance(v, int):
-        return False
-    if isinstance(v, float):
-        return not math.isfinite(v)
-    if isinstance(v, str):
-        return v.strip().lower() in {{'inf', '-inf', '+inf', 'infinity', '-infinity', '+infinity', 'nan'}}
-    return False
+def _pt_dist(a, b):
+    n = min(len(a), len(b), 3)
+    return math.sqrt(sum((float(a[i]) - float(b[i])) ** 2 for i in range(n)))
 
-def check_xlsx_bytes(raw_bytes, label):
-    issues = []
-    sheet_info = {{}}
-    empty_sheets = []
+def _add_pts(a, b):
+    return (
+        float(a[0]) + float(b[0]),
+        float(a[1]) + float(b[1]),
+        (float(a[2]) if len(a) > 2 else 0.0) + (float(b[2]) if len(b) > 2 else 0.0),
+    )
+
+def _ifc_unit_scale_mm(f):
     try:
-        import openpyxl
-        wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
-        wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-        if not wb_f.sheetnames:
-            issues.append(f'{{label}}: workbook has 0 sheets')
-        total_data_rows = 0
-        skeleton_sheets = 0
-        for sname in wb_f.sheetnames:
-            ws_f = wb_f[sname]
-            ws_v = wb_v[sname]
-            non_empty_rows = 0
-            err_hits = []
-            nonfinite_hits = []
-            for r_idx, row in enumerate(ws_f.iter_rows(values_only=True), start=1):
-                if any(v is not None and str(v).strip() != '' for v in row):
-                    non_empty_rows += 1
-                if len(nonfinite_hits) < 5:
-                    for c_idx, v in enumerate(row, start=1):
-                        if _cell_nonfinite(v):
-                            hit = f'{{sname}}!R{{r_idx}}C{{c_idx}}={{v}}'
-                            if hit not in nonfinite_hits:
-                                nonfinite_hits.append(hit)
-                            if len(nonfinite_hits) >= 5:
-                                break
-                if non_empty_rows >= 5000:
-                    break
-            for r_idx, row in enumerate(ws_v.iter_rows(values_only=True), start=1):
-                for c_idx, v in enumerate(row, start=1):
-                    if isinstance(v, str) and any(tok in v for tok in ERROR_TOKENS):
-                        err_hits.append(f'{{sname}}!R{{r_idx}}C{{c_idx}}={{v}}')
-                        if len(err_hits) >= 5:
-                            break
-                    if _cell_nonfinite(v):
-                        hit = f'{{sname}}!R{{r_idx}}C{{c_idx}}={{v}}'
-                        if hit not in nonfinite_hits:
-                            nonfinite_hits.append(hit)
-                    if len(err_hits) >= 5 and len(nonfinite_hits) >= 5:
-                        break
-                if r_idx >= 5000 or (len(err_hits) >= 5 and len(nonfinite_hits) >= 5):
-                    break
-            data_rows = max(0, non_empty_rows - 1) if non_empty_rows > 0 else 0
-            total_data_rows += data_rows
-            sheet_info[sname] = {{'non_empty_rows': non_empty_rows, 'data_rows': data_rows}}
-            if data_rows == 0:
-                empty_sheets.append(sname)
-            if data_rows <= 1:
-                skeleton_sheets += 1
-            sheet_l = sname.lower()
-            if any(kw in sheet_l for kw in ('register', 'constraint')) and data_rows < 8:
-                issues.append(
-                    f'{{label}} sheet {{sname}}: only {{data_rows}} data row(s) populated; '
-                    f'register/constraint sheets need at least 8 non-trivial clause rows'
-                )
-            elif any(kw in sheet_l for kw in ('requirement', 'schedule')) and data_rows < 3:
-                issues.append(
-                    f'{{label}} sheet {{sname}}: only {{data_rows}} data row(s) populated; '
-                    f'extract and populate all applicable requirements/items'
-                )
-            if err_hits:
-                issues.append(f'{{label}} sheet {{sname}}: cached formula error(s): {{err_hits}}')
-            if nonfinite_hits:
-                issues.append(f'{{label}} sheet {{sname}}: non-finite value(s): {{nonfinite_hits}}')
-        n_sheets = len(wb_f.sheetnames)
-        if wb_f.sheetnames and total_data_rows == 0:
-            issues.append(f'{{label}}: all sheets are empty or header-only (0 data rows)')
-        if n_sheets >= 2 and empty_sheets:
-            listed = empty_sheets[:8]
-            more = f' (+{{len(empty_sheets) - 8}} more)' if len(empty_sheets) > 8 else ''
+        for ua in f.by_type('IfcUnitAssignment'):
+            for u in getattr(ua, 'Units', None) or ():
+                if u.is_a('IfcSIUnit') and getattr(u, 'UnitType', None) == 'LENGTHUNIT':
+                    pref = getattr(u, 'Prefix', None)
+                    if pref == 'MILLI':
+                        return 1.0
+                    if pref == 'CENTI':
+                        return 10.0
+                    if pref is None:
+                        return 1000.0
+                if u.is_a('IfcConversionBasedUnit') and getattr(u, 'UnitType', None) == 'LENGTHUNIT':
+                    nm = str(getattr(u, 'Name', '') or '').lower()
+                    if 'foot' in nm or 'feet' in nm:
+                        return 304.8
+                    if 'inch' in nm:
+                        return 25.4
+    except Exception:
+        pass
+    return 1.0
+
+def _ifc_placement_origin(ent, scale_mm):
+    origin = (0.0, 0.0, 0.0)
+    pl = getattr(ent, 'ObjectPlacement', None)
+    depth = 0
+    while pl is not None and depth < 12:
+        depth += 1
+        rel = getattr(pl, 'RelativePlacement', None)
+        loc = getattr(rel, 'Location', None) if rel is not None else None
+        coords = getattr(loc, 'Coordinates', None) if loc is not None else None
+        if coords and len(coords) >= 2:
+            origin = _add_pts(origin, tuple(float(c) * scale_mm for c in coords[:3]))
+        pl = getattr(pl, 'PlacementRelTo', None)
+    return origin
+
+def _ifc_item_length_and_endpoints(item, origin, scale_mm, seen=None):
+    if seen is None:
+        seen = set()
+    iid = getattr(item, 'id', lambda: id(item))()
+    if iid in seen:
+        return 0.0, []
+    seen.add(iid)
+    total = 0.0
+    pts_out = []
+    try:
+        if item.is_a('IfcMappedItem'):
+            src = getattr(item, 'MappingSource', None)
+            mrep = getattr(src, 'MappedRepresentation', None) if src is not None else None
+            sub_origin = origin
+            morg = getattr(src, 'MappingOrigin', None) if src is not None else None
+            mloc = getattr(morg, 'Location', None) if morg is not None else None
+            if mloc and getattr(mloc, 'Coordinates', None):
+                sub_origin = _add_pts(sub_origin, tuple(float(c) * scale_mm for c in mloc.Coordinates[:3]))
+            mtgt = getattr(item, 'MappingTarget', None)
+            torg = getattr(mtgt, 'LocalOrigin', None) if mtgt is not None else None
+            if torg and getattr(torg, 'Coordinates', None):
+                sub_origin = _add_pts(sub_origin, tuple(float(c) * scale_mm for c in torg.Coordinates[:3]))
+            for sub in getattr(mrep, 'Items', None) or ():
+                l, epts = _ifc_item_length_and_endpoints(sub, sub_origin, scale_mm, seen)
+                total += l
+                pts_out.extend(epts)
+            return total, pts_out
+        if item.is_a('IfcBooleanResult'):
+            op1 = getattr(item, 'FirstOperand', None)
+            if op1 is not None:
+                return _ifc_item_length_and_endpoints(op1, origin, scale_mm, seen)
+        if item.is_a('IfcExtrudedAreaSolid'):
+            d = float(getattr(item, 'Depth', 0.0) or 0.0) * scale_mm
+            pos = getattr(item, 'Position', None)
+            loc = getattr(pos, 'Location', None) if pos is not None else None
+            p0 = origin
+            if loc and getattr(loc, 'Coordinates', None):
+                p0 = _add_pts(origin, tuple(float(c) * scale_mm for c in loc.Coordinates[:3]))
+            edir = getattr(item, 'ExtrudedDirection', None)
+            ratios = getattr(edir, 'DirectionRatios', None) if edir is not None else None
+            vec = (0.0, 0.0, 1.0)
+            if ratios and len(ratios) >= 2:
+                rx = float(ratios[0])
+                ry = float(ratios[1])
+                rz = float(ratios[2]) if len(ratios) > 2 else 0.0
+                mag = math.sqrt(rx * rx + ry * ry + rz * rz)
+                if mag > 1e-12:
+                    vec = (rx / mag, ry / mag, rz / mag)
+            p1 = (p0[0] + vec[0] * d, p0[1] + vec[1] * d, p0[2] + vec[2] * d)
+            if d > 0.0:
+                total += d
+                pts_out.extend([p0, p1])
+            return total, pts_out
+        if item.is_a('IfcSweptDiskSolid'):
+            dir_curve = getattr(item, 'Directrix', None)
+            if dir_curve is not None:
+                return _ifc_item_length_and_endpoints(dir_curve, origin, scale_mm, seen)
+        if item.is_a('IfcPolyline'):
+            raw_pts = [
+                _add_pts(origin, tuple(float(c) * scale_mm for c in pt.Coordinates[:3]))
+                for pt in (getattr(item, 'Points', None) or ())
+                if getattr(pt, 'Coordinates', None)
+            ]
+            for i in range(len(raw_pts) - 1):
+                total += _pt_dist(raw_pts[i], raw_pts[i + 1])
+            if raw_pts:
+                pts_out.extend([raw_pts[0], raw_pts[-1]])
+            return total, pts_out
+        if item.is_a('IfcIndexedPolyCurve'):
+            plist = getattr(item, 'Points', None)
+            coords = getattr(plist, 'CoordList', None) or getattr(plist, 'Coords', None) or ()
+            raw_pts = [_add_pts(origin, tuple(float(c) * scale_mm for c in pt[:3])) for pt in coords]
+            segs = getattr(item, 'Segments', None) or ()
+            if segs:
+                for seg in segs:
+                    idx_list = getattr(seg, 'wrappedValue', None)
+                    if isinstance(idx_list, (list, tuple)) and len(idx_list) >= 2:
+                        for i in range(len(idx_list) - 1):
+                            a_i, b_i = int(idx_list[i]) - 1, int(idx_list[i + 1]) - 1
+                            if 0 <= a_i < len(raw_pts) and 0 <= b_i < len(raw_pts):
+                                total += _pt_dist(raw_pts[a_i], raw_pts[b_i])
+            else:
+                for i in range(len(raw_pts) - 1):
+                    total += _pt_dist(raw_pts[i], raw_pts[i + 1])
+            if raw_pts:
+                pts_out.extend([raw_pts[0], raw_pts[-1]])
+            return total, pts_out
+        if item.is_a('IfcTrimmedCurve'):
+            basis = getattr(item, 'BasisCurve', None)
+            if basis is not None:
+                return _ifc_item_length_and_endpoints(basis, origin, scale_mm, seen)
+        if item.is_a('IfcCompositeCurve'):
+            for seg in getattr(item, 'Segments', None) or ():
+                pc = getattr(seg, 'ParentCurve', None)
+                if pc is not None:
+                    l, epts = _ifc_item_length_and_endpoints(pc, origin, scale_mm, seen)
+                    total += l
+                    pts_out.extend(epts)
+            return total, pts_out
+        if item.is_a('IfcTessellatedFaceSet') or item.is_a('IfcTriangulatedFaceSet'):
+            coords_obj = getattr(item, 'Coordinates', None)
+            coords = getattr(coords_obj, 'CoordList', None) or ()
+            raw_pts = [_add_pts(origin, tuple(float(c) * scale_mm for c in pt[:3])) for pt in coords]
+            if len(raw_pts) >= 2:
+                xs = [p[0] for p in raw_pts]
+                ys = [p[1] for p in raw_pts]
+                zs = [p[2] for p in raw_pts]
+                p_min = (min(xs), min(ys), min(zs))
+                p_max = (max(xs), max(ys), max(zs))
+                total += max(abs(p_max[0] - p_min[0]), abs(p_max[1] - p_min[1]), abs(p_max[2] - p_min[2]))
+                pts_out.extend([p_min, p_max])
+            return total, pts_out
+    except Exception:
+        pass
+    return total, pts_out
+
+def _consumer_label(ent):
+    for attr in ('Name', 'Tag', 'GlobalId'):
+        v = getattr(ent, attr, None)
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    try:
+        return f'#{ent.id()}'
+    except Exception:
+        return 'consumer'
+
+def _check_ifc_text_fallback(txt, label):
+    issues = []
+    sm = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", txt)
+    schema = sm.group(1) if sm else '?'
+    scale_mm = 1.0
+    if re.search(r"IFCSIUNIT\s*\([^)]*'LENGTHUNIT'\s*,\s*\$\s*,\s*\.METRE\.", txt, re.I):
+        scale_mm = 1000.0
+    elif re.search(r"IFCSIUNIT\s*\([^)]*'LENGTHUNIT'\s*,\s*\.CENTI\.", txt, re.I):
+        scale_mm = 10.0
+
+    entities = {}
+    for m in re.finditer(r'#(\d+)\s*=\s*(IFC[A-Z0-9_]+)\s*\(([^;]*?)\)\s*;', txt, re.I | re.S):
+        entities[int(m.group(1))] = (m.group(2).upper(), m.group(3))
+
+    def _parse_refs(s):
+        return [int(x) for x in re.findall(r'#(\d+)', s)]
+
+    def _split_top_args(s):
+        args, buf, depth, in_q = [], [], 0, False
+        for ch in s:
+            if ch == "'":
+                in_q = not in_q
+                buf.append(ch)
+            elif not in_q and ch == '(':
+                depth += 1
+                buf.append(ch)
+            elif not in_q and ch == ')':
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif not in_q and depth == 0 and ch == ',':
+                args.append(''.join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            args.append(''.join(buf).strip())
+        return args
+
+    def _point(pid):
+        ent = entities.get(pid)
+        if not ent or ent[0] != 'IFCCARTESIANPOINT':
+            return None
+        nums = [float(x) * scale_mm for x in re.findall(r'[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?', ent[1])]
+        if len(nums) >= 2:
+            return (nums[0], nums[1], nums[2] if len(nums) > 2 else 0.0)
+        return None
+
+    def _placement_pos(pid, depth=0):
+        if depth > 10 or pid not in entities:
+            return None
+        tp, body = entities[pid]
+        if tp != 'IFCLOCALPLACEMENT':
+            return None
+        args = _split_top_args(body)
+        origin = (0.0, 0.0, 0.0)
+        if len(args) >= 1 and args[0].startswith('#'):
+            p_parent = _placement_pos(int(args[0][1:]), depth + 1)
+            if p_parent is not None:
+                origin = p_parent
+        if len(args) >= 2 and args[1].startswith('#'):
+            ax = entities.get(int(args[1][1:]))
+            if ax and ax[0].startswith('IFCAXIS2PLACEMENT'):
+                ax_args = _split_top_args(ax[1])
+                if ax_args and ax_args[0].startswith('#'):
+                    pt = _point(int(ax_args[0][1:]))
+                    if pt is not None:
+                        return _add_pts(origin, pt)
+        return origin
+
+    def _item_len_pts(iid, origin):
+        ent = entities.get(iid)
+        if not ent:
+            return 0.0, []
+        tp, body = ent
+        args = _split_top_args(body)
+        if tp == 'IFCEXTRUDEDAREASOLID':
+            try:
+                d = float(args[3]) * scale_mm if len(args) >= 4 else 0.0
+            except ValueError:
+                d = 0.0
+            p0 = origin
+            if len(args) >= 2 and args[1].startswith('#'):
+                ax = entities.get(int(args[1][1:]))
+                if ax:
+                    ax_args = _split_top_args(ax[1])
+                    if ax_args and ax_args[0].startswith('#'):
+                        pt = _point(int(ax_args[0][1:]))
+                        if pt is not None:
+                            p0 = _add_pts(origin, pt)
+            p1 = (p0[0], p0[1], p0[2] + d)
+            return (d, [p0, p1]) if d > 0.0 else (0.0, [])
+        if tp == 'IFCPOLYLINE':
+            pts = [p for pid in _parse_refs(body) for p in [_point(pid)] if p is not None]
+            pts = [_add_pts(origin, p) for p in pts]
+            l = sum(_pt_dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+            return l, ([pts[0], pts[-1]] if pts else [])
+        if tp == 'IFCSWEPTDISKSOLID' and args and args[0].startswith('#'):
+            return _item_len_pts(int(args[0][1:]), origin)
+        return 0.0, []
+
+    shapes = len(re.findall(r'=\s*IFCSHAPEREPRESENTATION\b', txt, re.I))
+    segs = len(re.findall(r'=\s*IFC(?:FLOW|PIPE|DUCT|CABLECARRIER)SEGMENT\b', txt, re.I))
+    proxies = len(re.findall(r'=\s*IFCBUILDINGELEMENTPROXY\b', txt, re.I))
+
+    adj = {}
+    def _link(a, b):
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+
+    for eid, (tp, body) in entities.items():
+        if tp in ('IFCRELCONNECTSPORTS', 'IFCRELCONNECTSPORTTOELEMENT', 'IFCRELCONNECTSELEMENTS'):
+            refs = _parse_refs(body)
+            for i in range(len(refs) - 1):
+                _link(refs[i], refs[i + 1])
+        elif tp in ('IFCRELNESTS', 'IFCRELAGGREGATES'):
+            args = _split_top_args(body)
+            if len(args) >= 6:
+                rel_o = _parse_refs(args[4])
+                rel_m = _parse_refs(args[5])
+                for o in rel_o:
+                    for m_id in rel_m:
+                        _link(o, m_id)
+
+    routed_length_mm = 0.0
+    seg_endpoints = []
+    seg_ids = set()
+    consumers = []
+    seg_types_u = tuple(t.upper() for t in SEGMENT_TYPES)
+    flow_types_u = tuple(t.upper() for t in FLOW_TYPES)
+    cons_types_u = tuple(t.upper() for t in CONSUMER_TYPES)
+
+    for eid, (tp, body) in entities.items():
+        args = _split_top_args(body)
+        origin = (0.0, 0.0, 0.0)
+        if len(args) >= 6 and args[5].startswith('#'):
+            ppos = _placement_pos(int(args[5][1:]))
+            if ppos is not None:
+                origin = ppos
+        if tp in cons_types_u:
+            cid = f'#{eid}'
+            if len(args) >= 3 and args[2].startswith("'") and len(args[2]) >= 2:
+                nm = args[2].strip("'").strip()
+                if nm:
+                    cid = nm
+            elif len(args) >= 1 and args[0].startswith("'") and len(args[0]) >= 2:
+                gid = args[0].strip("'").strip()
+                if gid:
+                    cid = gid
+            cpos = _placement_pos(int(args[5][1:])) if len(args) >= 6 and args[5].startswith('#') else None
+            consumers.append((eid, cid, cpos))
+        elif tp in seg_types_u or (segs == 0 and tp in flow_types_u):
+            seg_ids.add(eid)
+            if len(args) >= 7 and args[6].startswith('#'):
+                pds = entities.get(int(args[6][1:]))
+                if pds and pds[0] == 'IFCPRODUCTDEFINITIONSHAPE':
+                    for rid in _parse_refs(pds[1]):
+                        rep = entities.get(rid)
+                        if rep and rep[0] == 'IFCSHAPEREPRESENTATION':
+                            rep_args = _split_top_args(rep[1])
+                            items_str = rep_args[3] if len(rep_args) >= 4 else rep[1]
+                            for iid in _parse_refs(items_str):
+                                l, epts = _item_len_pts(iid, origin)
+                                routed_length_mm += l
+                                seg_endpoints.extend(epts)
+
+    reached_ids = set(seg_ids)
+    q = list(seg_ids)
+    while q:
+        cur = q.pop()
+        for nxt in adj.get(cur, ()):
+            if nxt not in reached_ids:
+                reached_ids.add(nxt)
+                q.append(nxt)
+
+    unreached_consumers = []
+    for eid, cid, cpos in consumers:
+        ok = eid in reached_ids
+        if not ok and cpos is not None and seg_endpoints:
+            if any(_pt_dist(cpos, ep) <= 1500.0 for ep in seg_endpoints):
+                ok = True
+        if not ok:
+            unreached_consumers.append(cid)
+
+    connectivity_ok = bool(routed_length_mm > 0.0 and not unreached_consumers)
+    if shapes == 0:
+        issues.append(f'{label}: IFC contains 0 IfcShapeRepresentation entities (zero 3D geometry)')
+    elif cfg['routing_expected'] and segs == 0:
+        issues.append(f'{label}: IFC contains 0 typed flow/pipe/duct/cable-carrier segment entities (proxies={proxies})')
+    elif cfg['routing_expected']:
+        if routed_length_mm <= 0.0:
             issues.append(
-                f'{{label}}: {{len(empty_sheets)}}/{{n_sheets}} empty/header-only sheet(s) '
-                f'(data_rows=0): {{listed}}{{more}}'
+                f'{label}: IFC routed_length_mm={routed_length_mm:.1f} <= 0 '
+                f'(zero-length segment geometry / ERR_CONNECTIVITY)'
             )
-        if n_sheets >= 4 and (skeleton_sheets / n_sheets) >= 0.5:
+        if unreached_consumers:
             issues.append(
-                f'{{label}}: {{skeleton_sheets}}/{{n_sheets}} sheets have <= 1 data row; '
-                f'workbook appears to contain minimal 1-row placeholder stubs and must be populated '
-                f'with complete computed engineering results across all sheets/scenarios before finalizing'
+                f'{label}: IFC connectivity_ok=False; {len(unreached_consumers)} unreached consumer(s): '
+                + ', '.join(unreached_consumers[:25])
             )
-        wb_f.close()
-        wb_v.close()
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
-                for wf in zf.namelist():
-                    if wf.startswith('xl/worksheets/') and wf.endswith('.xml'):
-                        xml = zf.read(wf).decode('utf-8', 'replace')
-                        if re.search(r'>\\s*[+-]?(?:inf(?:inity)?|nan)\\s*<', xml, re.I):
-                            issues.append(f'{{label}} {{wf}}: non-finite cell value in worksheet XML')
-                            break
-        except Exception:
-            pass
-        return {{'kind': 'xlsx', 'sheets': sheet_info, 'empty_sheets': empty_sheets}}, issues
-    except ImportError:
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
-                names = zf.namelist()
-                ws_files = [n for n in names if n.startswith('xl/worksheets/') and n.endswith('.xml')]
-                if not ws_files:
-                    issues.append(f'{{label}}: missing xl/worksheets XML')
-                for wf in ws_files:
-                    xml = zf.read(wf).decode('utf-8', 'replace')
-                    for tok in ERROR_TOKENS:
-                        if tok in xml:
-                            issues.append(f'{{label}} {{wf}}: formula error token {{tok}}')
-                            break
-                    if re.search(r'>\\s*[+-]?(?:inf(?:inity)?|nan)\\s*<', xml, re.I):
-                        issues.append(f'{{label}} {{wf}}: non-finite cell value')
-                return {{'kind': 'xlsx_xml', 'worksheets': len(ws_files)}}, issues
-        except Exception as e:
-            issues.append(f'{{label}}: invalid xlsx archive ({{e}})')
-            return {{'kind': 'xlsx', 'error': str(e)}}, issues
-    except Exception as e:
-        issues.append(f'{{label}}: failed to parse xlsx ({{e}})')
-        return {{'kind': 'xlsx', 'error': str(e)}}, issues
-
-def check_json_text(text, label):
-    issues = []
-    try:
-        obj = json.loads(text)
-        if obj in ({{}}, [], None, ''):
-            issues.append(f'{{label}}: JSON content is empty ({{type(obj).__name__}})')
-        return {{'kind': 'json', 'type': type(obj).__name__, 'len': len(obj) if hasattr(obj, '__len__') else 1}}, issues
-    except Exception as e:
-        issues.append(f'{{label}}: invalid JSON ({{e}})')
-        return {{'kind': 'json', 'error': str(e)}}, issues
-
-def check_csv_text(text, label, delim=','):
-    issues = []
-    try:
-        rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
-        if len(rows) <= 1:
-            issues.append(f'{{label}}: CSV has {{len(rows)}} non-empty row(s) (missing data rows)')
-        return {{'kind': 'csv', 'rows': len(rows)}}, issues
-    except Exception as e:
-        issues.append(f'{{label}}: invalid CSV ({{e}})')
-        return {{'kind': 'csv', 'error': str(e)}}, issues
+    return {
+        'kind': 'ifc_text',
+        'schema': schema,
+        'shapes': shapes,
+        'segments': segs,
+        'proxies': proxies,
+        'routed_length_mm': round(routed_length_mm, 3),
+        'unreached_consumers': unreached_consumers,
+        'connectivity_ok': connectivity_ok,
+    }, issues
 
 def check_ifc(p, label):
     issues = []
     try:
         import ifcopenshell
         f = ifcopenshell.open(str(p))
+        scale_mm = _ifc_unit_scale_mm(f)
         prods = f.by_type('IfcProduct')
-        by_cls = {{}}
+        by_cls = {}
         non_spatial = 0
         non_spatial_geom = 0
         flow_geom = 0
         seg_geom = 0
+        routed_length_mm = 0.0
+        seg_endpoints = []
+        seg_ids = set()
+        consumers = []
+
+        adj = {}
+        def _link(a, b):
+            if a is not None and b is not None:
+                adj.setdefault(a, set()).add(b)
+                adj.setdefault(b, set()).add(a)
+
+        for rel_type in ('IfcRelConnectsPorts', 'IfcRelConnectsPortToElement', 'IfcRelConnectsElements'):
+            try:
+                for rel in f.by_type(rel_type):
+                    vals = [
+                        getattr(rel, attr, None)
+                        for attr in ('RelatingPort', 'RelatedPort', 'RelatedElement', 'RelatingElement')
+                    ]
+                    rids = [v.id() for v in vals if v is not None and hasattr(v, 'id')]
+                    for i in range(len(rids) - 1):
+                        _link(rids[i], rids[i + 1])
+            except Exception:
+                pass
+        for rel_type in ('IfcRelNests', 'IfcRelAggregates'):
+            try:
+                for rel in f.by_type(rel_type):
+                    ro = getattr(rel, 'RelatingObject', None)
+                    if ro is not None and hasattr(ro, 'id'):
+                        for obj in getattr(rel, 'RelatedObjects', None) or ():
+                            if hasattr(obj, 'id'):
+                                _link(ro.id(), obj.id())
+            except Exception:
+                pass
+
         for e in prods:
             cls = e.is_a()
             by_cls[cls] = by_cls.get(cls, 0) + 1
             if cls in SPATIAL_TYPES:
                 continue
             non_spatial += 1
+            is_consumer = any(
+                (lambda ct: (e.is_a(ct) if hasattr(e, 'is_a') else False))(ct)
+                for ct in CONSUMER_TYPES
+            )
+            if is_consumer:
+                cpos = _ifc_placement_origin(e, scale_mm) if getattr(e, 'ObjectPlacement', None) is not None else None
+                consumers.append((e.id(), _consumer_label(e), cpos))
             rep = getattr(e, 'Representation', None)
             reps = getattr(rep, 'Representations', None) if rep is not None else None
             has_geom = bool(reps and any(bool(getattr(r, 'Items', None)) for r in reps))
@@ -1203,19 +1554,63 @@ def check_ifc(p, label):
                         pass
                 if is_seg:
                     seg_geom += 1
+                    seg_ids.add(e.id())
+                if is_seg or (not is_consumer and is_flow):
+                    origin = _ifc_placement_origin(e, scale_mm)
+                    ent_len = 0.0
+                    ent_pts = []
+                    for r in reps or ():
+                        for item in getattr(r, 'Items', None) or ():
+                            l, epts = _ifc_item_length_and_endpoints(item, origin, scale_mm)
+                            ent_len += l
+                            ent_pts.extend(epts)
+                    if is_seg or (seg_geom == 0 and ent_len > 0.0):
+                        routed_length_mm += ent_len
+                        seg_endpoints.extend(ent_pts)
+
+        reached_ids = set(seg_ids)
+        q = list(seg_ids)
+        while q:
+            cur = q.pop()
+            for nxt in adj.get(cur, ()):
+                if nxt not in reached_ids:
+                    reached_ids.add(nxt)
+                    q.append(nxt)
+
+        unreached_consumers = []
+        for cid_int, cid_label, cpos in consumers:
+            ok = cid_int in reached_ids
+            if not ok and cpos is not None and seg_endpoints:
+                if any(_pt_dist(cpos, ep) <= 1500.0 for ep in seg_endpoints):
+                    ok = True
+            if not ok:
+                unreached_consumers.append(cid_label)
+
+        connectivity_ok = bool(routed_length_mm > 0.0 and not unreached_consumers)
         if not prods or non_spatial == 0:
-            issues.append(f'{{label}}: IFC has 0 non-spatial IfcProduct entities (classes={{by_cls}})')
+            issues.append(f'{label}: IFC has 0 non-spatial IfcProduct entities (classes={by_cls})')
         elif non_spatial_geom == 0:
             issues.append(
-                f'{{label}}: ALL {{non_spatial}} non-spatial IFC product(s) have Representation=None / zero 3D geometry '
-                f'(placement-only stubs give zero bounding box / zero routed length; classes={{by_cls}})'
+                f'{label}: ALL {non_spatial} non-spatial IFC product(s) have Representation=None / zero 3D geometry '
+                f'(placement-only stubs give zero bounding box / zero routed length; classes={by_cls})'
             )
         elif cfg['routing_expected'] and flow_geom == 0 and seg_geom == 0:
             issues.append(
-                f'{{label}}: 0 typed flow/segment entities (IfcFlowSegment/IfcPipeSegment/IfcCableCarrierSegment/IfcDuctSegment) '
-                f'with 3D geometry (classes={{by_cls}}). Do not emit placement-only or IfcBuildingElementProxy stubs for routed segments!'
+                f'{label}: 0 typed flow/segment entities (IfcFlowSegment/IfcPipeSegment/IfcCableCarrierSegment/IfcDuctSegment) '
+                f'with 3D geometry (classes={by_cls}). Do not emit placement-only or IfcBuildingElementProxy stubs for routed segments!'
             )
-        return {{
+        elif cfg['routing_expected']:
+            if routed_length_mm <= 0.0:
+                issues.append(
+                    f'{label}: IFC routed_length_mm={routed_length_mm:.1f} <= 0 '
+                    f'(zero-length segment geometry / ERR_CONNECTIVITY; classes={by_cls})'
+                )
+            if unreached_consumers:
+                issues.append(
+                    f'{label}: IFC connectivity_ok=False; {len(unreached_consumers)} unreached consumer(s): '
+                    + ', '.join(unreached_consumers[:25])
+                )
+        return {
             'kind': 'ifc',
             'schema': f.schema,
             'total_products': len(prods),
@@ -1223,65 +1618,521 @@ def check_ifc(p, label):
             'non_spatial_with_geometry': non_spatial_geom,
             'flow_with_geometry': flow_geom,
             'segments_with_geometry': seg_geom,
+            'routed_length_mm': round(routed_length_mm, 3),
+            'unreached_consumers': unreached_consumers,
+            'connectivity_ok': connectivity_ok,
             'classes': by_cls,
-        }}, issues
+        }, issues
     except ImportError:
         txt = p.read_text('latin-1', errors='ignore')
-        sm = re.search(r"FILE_SCHEMA\\s*\\(\\s*\\(\\s*'([^']+)'", txt)
-        schema = sm.group(1) if sm else '?'
-        shapes = len(re.findall(r'=\\s*IFCSHAPEREPRESENTATION\\b', txt, re.I))
-        segs = len(re.findall(r'=\\s*IFC(?:FLOW|PIPE|DUCT|CABLECARRIER)SEGMENT\\b', txt, re.I))
-        proxies = len(re.findall(r'=\\s*IFCBUILDINGELEMENTPROXY\\b', txt, re.I))
-        if shapes == 0:
-            issues.append(f'{{label}}: IFC contains 0 IfcShapeRepresentation entities (zero 3D geometry)')
-        elif cfg['routing_expected'] and segs == 0:
-            issues.append(f'{{label}}: IFC contains 0 typed flow/pipe/duct/cable-carrier segment entities (proxies={{proxies}})')
-        return {{'kind': 'ifc_text', 'schema': schema, 'shapes': shapes, 'segments': segs, 'proxies': proxies}}, issues
+        return _check_ifc_text_fallback(txt, label)
     except Exception as e:
-        issues.append(f'{{label}}: failed to inspect IFC ({{e}})')
-        return {{'kind': 'ifc', 'error': str(e)}}, issues
+        issues.append(f'{label}: failed to inspect IFC ({e})')
+        return {'kind': 'ifc', 'error': str(e)}, issues
+"""
 
-META_TEXT_NAMES = {{'manifest.txt', 'version.txt', 'checksums.txt', 'sha256.txt', 'metadata.txt'}}
+
+_SELF_CHECK_BODY = r"""
+META_TEXT_NAMES = {'manifest.txt', 'version.txt', 'checksums.txt', 'sha256.txt', 'metadata.txt'}
+
+def _cell_nonfinite(v):
+    if isinstance(v, bool) or isinstance(v, int):
+        return False
+    if isinstance(v, float):
+        return not math.isfinite(v)
+    if isinstance(v, str):
+        return v.strip().lower() in {'inf', '-inf', '+inf', 'infinity', '-infinity', '+infinity', 'nan'}
+    return False
+
+def _norm_scalar_key(raw_key):
+    s = re.sub(r'[^a-z0-9]+', '_', str(raw_key or '').strip().lower()).strip('_')
+    return s
+
+def _as_finite_float(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if math.isfinite(float(v)) else None
+    if isinstance(v, str):
+        s = v.strip().replace(',', '').lstrip('$')
+        if not s:
+            return None
+        try:
+            fv = float(s)
+            return fv if math.isfinite(fv) else None
+        except ValueError:
+            return None
+    return None
+
+def _extract_text_scalars(text):
+    scalars = {}
+    for m in re.finditer(
+        r'\b([A-Za-z][A-Za-z0-9_ ]{2,36})\s*[:=]\s*\$?\s*([-+]?\d[\d,]*(?:\.\d+)?)\b',
+        text or '',
+    ):
+        k = _norm_scalar_key(m.group(1))
+        if not k or len(k) < 3:
+            continue
+        fv = _as_finite_float(m.group(2))
+        if fv is not None and any(tok in k for tok in ('cost', 'shear', 'chord', 'drift', 'util', 'ratio', 'length', 'area', 'force', 'load', 'moment', 'pressure')):
+            scalars[k] = fv
+    return scalars
+
+def check_xlsx_bytes(raw_bytes, label):
+    issues = []
+    sheet_info = {}
+    empty_sheets = []
+    scalars = {}
+    seen_scenarios = set()
+    cost_bound = cfg.get('cost_bound')
+    expected_scenarios = [str(s).strip() for s in (cfg.get('expected_scenarios') or []) if str(s).strip()]
+    try:
+        import openpyxl
+        wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
+        wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        if not wb_f.sheetnames:
+            issues.append(f'{label}: workbook has 0 sheets')
+        total_data_rows = 0
+        skeleton_sheets = 0
+        for sname in wb_f.sheetnames:
+            ws_f = wb_f[sname]
+            ws_v = wb_v[sname]
+            non_empty_rows = 0
+            err_hits = []
+            nonfinite_hits = []
+            bound_hits = []
+            headers = []
+            sheet_l = sname.lower()
+            is_design_basis = any(kw in sheet_l for kw in ('designbasis', 'design_basis', 'design basis'))
+            is_scenario_sheet = any(kw in sheet_l for kw in ('scenario', 'loadcase', 'load_case', 'drift', 'calc', 'summary', 'cost'))
+            blank_db_params = []
+            blank_scenarios = 0
+            for r_idx, row in enumerate(ws_f.iter_rows(values_only=True), start=1):
+                if any(v is not None and str(v).strip() != '' for v in row):
+                    non_empty_rows += 1
+                    if r_idx == 1:
+                        headers = [str(v).strip().lower() if v is not None else '' for v in row]
+                if len(nonfinite_hits) < 5:
+                    for c_idx, v in enumerate(row, start=1):
+                        if _cell_nonfinite(v):
+                            hit = f'{sname}!R{r_idx}C{c_idx}={v}'
+                            if hit not in nonfinite_hits:
+                                nonfinite_hits.append(hit)
+                            if len(nonfinite_hits) >= 5:
+                                break
+                if non_empty_rows >= 5000:
+                    break
+            scen_cols = [idx for idx, h in enumerate(headers) if any(k in h for k in ('scenario', 'loadcase', 'load_case', 'case_id'))]
+            cost_cols = [idx for idx, h in enumerate(headers) if any(k in h for k in ('cost', 'capex', 'npv', 'price')) and 'unit' not in h]
+            ratio_cols = [idx for idx, h in enumerate(headers) if any(k in h for k in ('ratio', 'util', 'dc_', 'demand_capacity', 'drift', 'defl'))]
+            for r_idx, row in enumerate(ws_v.iter_rows(values_only=True), start=1):
+                for c_idx, v in enumerate(row, start=1):
+                    if isinstance(v, str) and any(tok in v for tok in ERROR_TOKENS):
+                        err_hits.append(f'{sname}!R{r_idx}C{c_idx}={v}')
+                        if len(err_hits) >= 5:
+                            break
+                    if _cell_nonfinite(v):
+                        hit = f'{sname}!R{r_idx}C{c_idx}={v}'
+                        if hit not in nonfinite_hits:
+                            nonfinite_hits.append(hit)
+                    if r_idx > 1 and isinstance(v, str):
+                        for sc_tok in expected_scenarios:
+                            if sc_tok in v:
+                                seen_scenarios.add(sc_tok)
+                    if len(err_hits) >= 5 and len(nonfinite_hits) >= 5:
+                        break
+                if r_idx > 1 and any(v is not None and str(v).strip() != '' for v in row):
+                    if is_design_basis and len(row) >= 2:
+                        p_name = str(row[0] or '').strip()
+                        p_val = row[1]
+                        if p_name and (p_val is None or str(p_val).strip() == '' or str(p_val).strip().upper() in ('TBD', 'TODO', 'N/A', 'NONE', '--')):
+                            blank_db_params.append(p_name)
+                        if p_name:
+                            fv = _as_finite_float(p_val)
+                            if fv is not None:
+                                scalars[_norm_scalar_key(p_name)] = fv
+                    for sc_col in scen_cols:
+                        if sc_col < len(row):
+                            sv = str(row[sc_col] or '').strip()
+                            if not sv or sv.upper() in ('TBD', 'TODO', 'NONE', '--'):
+                                blank_scenarios += 1
+                            else:
+                                seen_scenarios.add(sv)
+                    for cc in cost_cols:
+                        if cc < len(row):
+                            fv = _as_finite_float(row[cc])
+                            if fv is not None and cost_bound is not None and fv >= float(cost_bound):
+                                bound_hits.append(f'{sname}!R{r_idx}C{cc + 1}={fv} >= bound {cost_bound}')
+                    for rc in ratio_cols:
+                        if rc < len(row):
+                            sv = str(row[rc] or '').strip().lower()
+                            if sv in ('tbd', 'todo', 'n/a', '--'):
+                                bound_hits.append(f'{sname}!R{r_idx}C{rc + 1}={sv}')
+                if r_idx >= 5000:
+                    break
+            data_rows = max(0, non_empty_rows - 1) if non_empty_rows > 0 else 0
+            total_data_rows += data_rows
+            sheet_info[sname] = {'non_empty_rows': non_empty_rows, 'data_rows': data_rows}
+            if data_rows == 0:
+                empty_sheets.append(sname)
+            if data_rows <= 1:
+                skeleton_sheets += 1
+            if any(kw in sheet_l for kw in ('register', 'constraint')) and data_rows < 8:
+                issues.append(
+                    f'{label} sheet {sname}: only {data_rows} data row(s) populated; '
+                    f'register/constraint sheets need at least 8 non-trivial clause rows'
+                )
+            elif any(kw in sheet_l for kw in ('requirement', 'schedule')) and data_rows < 3:
+                issues.append(
+                    f'{label} sheet {sname}: only {data_rows} data row(s) populated; '
+                    f'extract and populate all applicable requirements/items'
+                )
+            if is_design_basis and blank_db_params:
+                issues.append(f'{label} sheet {sname}: unpopulated DesignBasis parameter(s): {blank_db_params[:5]}')
+            if (is_design_basis or is_scenario_sheet) and blank_scenarios > 0:
+                issues.append(f'{label} sheet {sname}: {blank_scenarios} row(s) have blank/placeholder scenario IDs')
+            if err_hits:
+                issues.append(f'{label} sheet {sname}: cached formula error(s): {err_hits}')
+            if nonfinite_hits:
+                issues.append(f'{label} sheet {sname}: non-finite value(s): {nonfinite_hits}')
+            if bound_hits:
+                issues.append(f'{label} sheet {sname}: cost/ratio bound violation(s): {bound_hits[:5]}')
+        n_sheets = len(wb_f.sheetnames)
+        if wb_f.sheetnames and total_data_rows == 0:
+            issues.append(f'{label}: all sheets are empty or header-only (0 data rows)')
+        if n_sheets >= 2 and empty_sheets:
+            listed = empty_sheets[:8]
+            more = f' (+{len(empty_sheets) - 8} more)' if len(empty_sheets) > 8 else ''
+            issues.append(
+                f'{label}: {len(empty_sheets)}/{n_sheets} empty/header-only sheet(s) '
+                f'(data_rows=0): {listed}{more}'
+            )
+        if n_sheets >= 4 and (skeleton_sheets / n_sheets) >= 0.5:
+            issues.append(
+                f'{label}: {skeleton_sheets}/{n_sheets} sheets have <= 1 data row; '
+                f'workbook appears to contain minimal 1-row placeholder stubs and must be populated '
+                f'with complete computed engineering results across all sheets/scenarios before finalizing'
+            )
+        wb_f.close()
+        wb_v.close()
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
+                for wf in zf.namelist():
+                    if wf.startswith('xl/worksheets/') and wf.endswith('.xml'):
+                        xml = zf.read(wf).decode('utf-8', 'replace')
+                        if re.search(r'>\s*[+-]?(?:inf(?:inity)?|nan)\s*<', xml, re.I):
+                            issues.append(f'{label} {wf}: non-finite cell value in worksheet XML')
+                            break
+        except Exception:
+            pass
+        return {
+            'kind': 'xlsx',
+            'sheets': sheet_info,
+            'empty_sheets': empty_sheets,
+            'seen_scenarios': sorted(seen_scenarios),
+            'scalars': scalars,
+        }, issues
+    except ImportError:
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
+                names = zf.namelist()
+                ws_files = [n for n in names if n.startswith('xl/worksheets/') and n.endswith('.xml')]
+                if not ws_files:
+                    issues.append(f'{label}: missing xl/worksheets XML')
+                for wf in ws_files:
+                    xml = zf.read(wf).decode('utf-8', 'replace')
+                    for tok in ERROR_TOKENS:
+                        if tok in xml:
+                            issues.append(f'{label} {wf}: formula error token {tok}')
+                            break
+                    if re.search(r'>\s*[+-]?(?:inf(?:inity)?|nan)\s*<', xml, re.I):
+                        issues.append(f'{label} {wf}: non-finite cell value')
+                return {'kind': 'xlsx_xml', 'worksheets': len(ws_files), 'seen_scenarios': [], 'scalars': {}}, issues
+        except Exception as e:
+            issues.append(f'{label}: invalid xlsx archive ({e})')
+            return {'kind': 'xlsx', 'error': str(e)}, issues
+    except Exception as e:
+        issues.append(f'{label}: failed to parse xlsx ({e})')
+        return {'kind': 'xlsx', 'error': str(e)}, issues
+
+def check_json_text(text, label):
+    issues = []
+    scalars = {}
+    seen_scenarios = set()
+    cost_bound = cfg.get('cost_bound')
+    expected_scenarios = [str(s).strip() for s in (cfg.get('expected_scenarios') or []) if str(s).strip()]
+    try:
+        obj = json.loads(text)
+        if obj in ({}, [], None, ''):
+            issues.append(f'{label}: JSON content is empty ({type(obj).__name__})')
+            return {'kind': 'json', 'type': type(obj).__name__, 'len': 0, 'seen_scenarios': [], 'scalars': {}}, issues
+
+        nonfinite_keys = []
+        bound_hits = []
+        schema_issues = []
+
+        def _walk(node, path=''):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    kl = str(k).lower()
+                    sub = f'{path}.{k}' if path else str(k)
+                    if kl in ('designbasis', 'design_basis') and v in ({}, [], None, ''):
+                        schema_issues.append(f'{sub}: DesignBasis is empty')
+                    if kl == 'scenarios':
+                        if isinstance(v, list):
+                            if not v:
+                                schema_issues.append(f'{sub}: scenarios list is empty')
+                            for idx, item in enumerate(v):
+                                if isinstance(item, dict):
+                                    sid = None
+                                    for sk in ('scenario_id', 'id', 'name', 'case', 'scenario'):
+                                        if item.get(sk) is not None and str(item.get(sk)).strip():
+                                            sid = str(item.get(sk)).strip()
+                                            break
+                                    if not sid:
+                                        schema_issues.append(f'{sub}[{idx}]: missing scenario ID')
+                                    else:
+                                        seen_scenarios.add(sid)
+                        elif isinstance(v, dict):
+                            if not v:
+                                schema_issues.append(f'{sub}: scenarios map is empty')
+                            for sk in v.keys():
+                                if str(sk).strip():
+                                    seen_scenarios.add(str(sk).strip())
+                    if _cell_nonfinite(v):
+                        nonfinite_keys.append(f'{sub}={v}')
+                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                        fv = float(v)
+                        if any(tok in kl for tok in ('cost', 'capex', 'npv')) and cost_bound is not None and fv >= float(cost_bound):
+                            bound_hits.append(f'{sub}={fv} >= bound {cost_bound}')
+                        if any(tok in kl for tok in ('cost', 'shear', 'chord', 'drift', 'util', 'ratio', 'length', 'area', 'force', 'moment')):
+                            scalars[_norm_scalar_key(k)] = fv
+                    else:
+                        _walk(v, sub)
+            elif isinstance(node, list):
+                for idx, item in enumerate(node[:500]):
+                    _walk(item, f'{path}[{idx}]')
+
+        _walk(obj)
+        for tok in expected_scenarios:
+            if tok in text:
+                seen_scenarios.add(tok)
+        if nonfinite_keys:
+            issues.append(f'{label}: non-finite numeric value(s): {nonfinite_keys[:5]}')
+        if bound_hits:
+            issues.append(f'{label}: cost bound violation(s): {bound_hits[:5]}')
+        for si in schema_issues[:5]:
+            issues.append(f'{label}: {si}')
+        return {
+            'kind': 'json',
+            'type': type(obj).__name__,
+            'len': len(obj) if hasattr(obj, '__len__') else 1,
+            'seen_scenarios': sorted(seen_scenarios),
+            'scalars': scalars,
+        }, issues
+    except Exception as e:
+        issues.append(f'{label}: invalid JSON ({e})')
+        return {'kind': 'json', 'error': str(e)}, issues
+
+def check_csv_text(text, label, delim=','):
+    issues = []
+    try:
+        rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
+        if len(rows) <= 1:
+            issues.append(f'{label}: CSV has {len(rows)} non-empty row(s) (missing data rows)')
+        return {'kind': 'csv', 'rows': len(rows)}, issues
+    except Exception as e:
+        issues.append(f'{label}: invalid CSV ({e})')
+        return {'kind': 'csv', 'error': str(e)}, issues
+
+def check_dxf_bytes(raw_bytes, label):
+    issues = []
+    scalars = {}
+    if not raw_bytes or len(raw_bytes) < 60:
+        issues.append(f'{label}: DXF file is empty or stub ({len(raw_bytes)} bytes)')
+        return {'kind': 'dxf', 'entities': 0, 'scalars': {}}, issues
+    try:
+        import ezdxf
+        doc = ezdxf.read(io.StringIO(raw_bytes.decode('utf-8', 'replace')))
+        cnt = 0
+        texts = []
+        for ent in doc.modelspace():
+            cnt += 1
+            t = ent.dxftype()
+            if t in ('TEXT', 'MTEXT'):
+                val = getattr(ent.dxf, 'text', '') if t == 'TEXT' else getattr(ent, 'text', '')
+                if val:
+                    texts.append(str(val))
+        if cnt == 0:
+            issues.append(f'{label}: DXF modelspace has 0 entities')
+        scalars = _extract_text_scalars('\n'.join(texts))
+        return {'kind': 'dxf', 'entities': cnt, 'scalars': scalars}, issues
+    except ImportError:
+        txt = raw_bytes.decode('latin-1', 'ignore')
+        up = txt.upper()
+        if 'SECTION' not in up or 'ENTITIES' not in up:
+            issues.append(f'{label}: DXF missing SECTION/ENTITIES')
+            return {'kind': 'dxf', 'entities': 0, 'scalars': {}}, issues
+        lines = txt.splitlines()
+        in_ent = False
+        cnt = 0
+        texts = []
+        i = 0
+        while i + 1 < len(lines):
+            c, v = lines[i].strip(), lines[i + 1].strip()
+            if c == '2' and v.upper() == 'ENTITIES':
+                in_ent = True
+            elif c == '0' and v.upper() == 'ENDSEC':
+                in_ent = False
+            elif in_ent and c == '0' and v:
+                cnt += 1
+            elif in_ent and c in ('1', '3') and v:
+                texts.append(v)
+            i += 2
+        if cnt == 0:
+            issues.append(f'{label}: DXF ENTITIES section has 0 entities')
+        scalars = _extract_text_scalars('\n'.join(texts))
+        return {'kind': 'dxf', 'entities': cnt, 'scalars': scalars}, issues
+    except Exception as e:
+        issues.append(f'{label}: invalid DXF ({e})')
+        return {'kind': 'dxf', 'error': str(e), 'scalars': {}}, issues
+
+def check_pdf_bytes(raw_bytes, label):
+    issues = []
+    scalars = {}
+    if not raw_bytes or len(raw_bytes) < 120 or b'%PDF' not in raw_bytes[:1024]:
+        issues.append(f'{label}: PDF is invalid or stub ({len(raw_bytes)} bytes)')
+        return {'kind': 'pdf', 'pages': 0, 'scalars': {}}, issues
+    text_buf = ''
+    pages = 0
+    for mod_name in ('pymupdf', 'fitz'):
+        try:
+            import importlib
+            mod = importlib.import_module(mod_name)
+            doc = mod.open(stream=raw_bytes, filetype='pdf')
+            pages = len(doc)
+            text_buf = '\n'.join((doc[i].get_text() or '') for i in range(min(10, pages)))
+            doc.close()
+            break
+        except Exception:
+            pass
+    if pages == 0:
+        try:
+            import pypdf
+            r = pypdf.PdfReader(io.BytesIO(raw_bytes))
+            pages = len(r.pages)
+            text_buf = '\n'.join((r.pages[i].extract_text() or '') for i in range(min(10, pages)))
+        except Exception:
+            pass
+    if pages == 0:
+        raw_txt = raw_bytes.decode('latin-1', 'ignore')
+        pages = len(re.findall(r'/Type\s*/Page\b', raw_txt))
+        text_buf = raw_txt
+        if pages == 0 and len(raw_bytes) >= 200:
+            pages = 1
+    if pages == 0:
+        issues.append(f'{label}: PDF contains 0 pages')
+    scalars = _extract_text_scalars(text_buf)
+    return {'kind': 'pdf', 'pages': pages, 'scalars': scalars}, issues
 
 def check_zip(p, label):
     issues = []
-    members_meta = {{}}
+    members_meta = {}
+    scalars_by_ext = {}
+    all_seen_scenarios = set()
     try:
         with zipfile.ZipFile(p, 'r') as zf:
             bad = zf.testzip()
             if bad is not None:
-                issues.append(f'{{label}}: corrupt zip member {{bad}}')
+                issues.append(f'{label}: corrupt zip member {bad}')
             infos = [i for i in zf.infolist() if not i.filename.endswith('/')]
             if not infos:
-                issues.append(f'{{label}}: zip archive is empty (0 files)')
+                issues.append(f'{label}: zip archive is empty (0 files)')
             zero_bytes = [i.filename for i in infos if i.file_size == 0]
             if zero_bytes:
-                issues.append(f'{{label}}: 0-byte zip member(s): {{zero_bytes[:5]}}')
-            for info in infos[:30]:
+                issues.append(f'{label}: 0-byte zip member(s): {zero_bytes[:5]}')
+            present_exts = set()
+            for info in infos[:40]:
                 members_meta[info.filename] = info.file_size
                 low = info.filename.lower()
+                if '.' in low.rsplit('/', 1)[-1]:
+                    present_exts.add('.' + low.rsplit('.', 1)[-1])
                 if info.file_size > 0 and info.file_size <= 20_000_000:
                     base_low = low.rsplit('/', 1)[-1]
                     if low.endswith(('.md', '.txt')) and base_low not in META_TEXT_NAMES and info.file_size < 400:
                         issues.append(
-                            f'{{label}}!{{info.filename}}: report/memo member is a stub ({{info.file_size}} bytes); '
+                            f'{label}!{info.filename}: report/memo member is a stub ({info.file_size} bytes); '
                             f'populate with full engineering documentation and calculations'
                         )
                     elif low.endswith(('.xlsx', '.xlsm')):
-                        _, sub_iss = check_xlsx_bytes(zf.read(info.filename), f'{{label}}!{{info.filename}}')
+                        sub_meta, sub_iss = check_xlsx_bytes(zf.read(info.filename), f'{label}!{info.filename}')
                         issues.extend(sub_iss)
+                        all_seen_scenarios.update(sub_meta.get('seen_scenarios') or ())
+                        if sub_meta.get('scalars'):
+                            scalars_by_ext.setdefault('.xlsx', {}).update(sub_meta['scalars'])
                     elif low.endswith('.json'):
-                        _, sub_iss = check_json_text(zf.read(info.filename).decode('utf-8', 'replace'), f'{{label}}!{{info.filename}}')
+                        sub_meta, sub_iss = check_json_text(zf.read(info.filename).decode('utf-8', 'replace'), f'{label}!{info.filename}')
                         issues.extend(sub_iss)
+                        all_seen_scenarios.update(sub_meta.get('seen_scenarios') or ())
+                        if sub_meta.get('scalars'):
+                            scalars_by_ext.setdefault('.json', {}).update(sub_meta['scalars'])
                     elif low.endswith(('.csv', '.tsv')):
-                        _, sub_iss = check_csv_text(zf.read(info.filename).decode('utf-8', 'replace'), f'{{label}}!{{info.filename}}', '\\t' if low.endswith('.tsv') else ',')
+                        _, sub_iss = check_csv_text(zf.read(info.filename).decode('utf-8', 'replace'), f'{label}!{info.filename}', '\t' if low.endswith('.tsv') else ',')
                         issues.extend(sub_iss)
-            return {{'kind': 'zip', 'file_count': len(infos), 'members': members_meta}}, issues
-    except Exception as e:
-        issues.append(f'{{label}}: invalid zip archive ({{e}})')
-        return {{'kind': 'zip', 'error': str(e)}}, issues
+                    elif low.endswith('.dxf'):
+                        sub_meta, sub_iss = check_dxf_bytes(zf.read(info.filename), f'{label}!{info.filename}')
+                        issues.extend(sub_iss)
+                        if sub_meta.get('scalars'):
+                            scalars_by_ext.setdefault('.dxf', {}).update(sub_meta['scalars'])
+                    elif low.endswith('.pdf'):
+                        sub_meta, sub_iss = check_pdf_bytes(zf.read(info.filename), f'{label}!{info.filename}')
+                        issues.extend(sub_iss)
+                        if sub_meta.get('scalars'):
+                            scalars_by_ext.setdefault('.pdf', {}).update(sub_meta['scalars'])
 
-results = {{}}
+            req_exts = [str(e).lower() for e in (cfg.get('expected_extensions') or []) if str(e).strip()]
+            if req_exts:
+                missing_exts = [e for e in req_exts if e not in present_exts]
+                if missing_exts:
+                    issues.append(
+                        f'{label}: missing expected artifact extension(s) {missing_exts} in zip '
+                        f'(present={sorted(present_exts)})'
+                    )
+
+            exp_scens = [str(s).strip() for s in (cfg.get('expected_scenarios') or []) if str(s).strip()]
+            if exp_scens:
+                missing_scens = [s for s in exp_scens if s not in all_seen_scenarios]
+                if missing_scens:
+                    issues.append(
+                        f'{label}: missing expected scenario ID(s) {missing_scens[:10]} across workbook/JSON members'
+                    )
+
+            all_keys = set()
+            for sc_map in scalars_by_ext.values():
+                all_keys.update(sc_map.keys())
+            for sk in sorted(all_keys):
+                vals = [(ext, sc_map[sk]) for ext, sc_map in sorted(scalars_by_ext.items()) if sk in sc_map]
+                if len(vals) >= 2:
+                    ref_ext, ref_val = vals[0]
+                    for oth_ext, oth_val in vals[1:]:
+                        denom = max(abs(ref_val), abs(oth_val), 1e-9)
+                        if abs(ref_val - oth_val) > 1e-3 and (abs(ref_val - oth_val) / denom) > 0.05:
+                            issues.append(
+                                f'{label}: [CROSS-ARTIFACT-PARITY] scalar "{sk}" disagrees between '
+                                f'{ref_ext}={ref_val} and {oth_ext}={oth_val}'
+                            )
+            return {
+                'kind': 'zip',
+                'file_count': len(infos),
+                'members': members_meta,
+                'extensions': sorted(present_exts),
+                'seen_scenarios': sorted(all_seen_scenarios),
+            }, issues
+    except Exception as e:
+        issues.append(f'{label}: invalid zip archive ({e})')
+        return {'kind': 'zip', 'error': str(e)}, issues
+
+results = {}
 all_issues = []
 expanded = []
 seen = set()
@@ -1299,12 +2150,12 @@ for raw in cfg['paths']:
 for raw in expanded:
     p = pathlib.Path(raw)
     if not p.is_file():
-        all_issues.append(f'{{raw}}: file does not exist')
+        all_issues.append(f'{raw}: file does not exist')
         continue
     sz = p.stat().st_size
     if sz == 0:
-        all_issues.append(f'{{raw}}: file is 0 bytes')
-        results[raw] = {{'size': 0}}
+        all_issues.append(f'{raw}: file is 0 bytes')
+        results[raw] = {'size': 0}
         continue
     ext = p.suffix.lower()
     if ext == '.zip':
@@ -1315,27 +2166,30 @@ for raw in expanded:
         iss = []
         try:
             py_compile.compile(str(p), doraise=True)
-            meta = {{'kind': 'py', 'syntax_ok': True}}
+            meta = {'kind': 'py', 'syntax_ok': True}
         except Exception as e:
-            iss.append(f'{{raw}}: Python syntax error: {{e}}')
-            meta = {{'kind': 'py', 'syntax_ok': False, 'error': str(e)}}
+            iss.append(f'{raw}: Python syntax error: {e}')
+            meta = {'kind': 'py', 'syntax_ok': False, 'error': str(e)}
     elif ext == '.ifc':
         meta, iss = check_ifc(p, raw)
     elif ext == '.json':
         meta, iss = check_json_text(p.read_text('utf-8', 'replace'), raw)
     elif ext in ('.csv', '.tsv'):
-        meta, iss = check_csv_text(p.read_text('utf-8', 'replace'), raw, '\\t' if ext == '.tsv' else ',')
+        meta, iss = check_csv_text(p.read_text('utf-8', 'replace'), raw, '\t' if ext == '.tsv' else ',')
+    elif ext == '.dxf':
+        meta, iss = check_dxf_bytes(p.read_bytes(), raw)
+    elif ext == '.pdf':
+        meta, iss = check_pdf_bytes(p.read_bytes(), raw)
     else:
-        meta, iss = {{'kind': ext.lstrip('.') or 'file'}}, []
+        meta, iss = {'kind': ext.lstrip('.') or 'file'}, []
     meta['size'] = sz
     results[raw] = meta
     all_issues.extend(iss)
 
 print(cfg['begin'])
-print(json.dumps({{'files': results, 'critical_issues': all_issues}}))
+print(json.dumps({'files': results, 'critical_issues': all_issues}))
 print(cfg['end'])
 """
-    return _wrap_python3_script(script)
 
 
 def build_py_smoke_run_command(py_path: str, timeout_sec: int = 30, instruction: str = "") -> str:
@@ -1350,87 +2204,16 @@ def build_py_smoke_run_command(py_path: str, timeout_sec: int = 30, instruction:
         "end": PY_SMOKE_END,
     }
     script = (
-        "import json, pathlib, py_compile, re, shutil, subprocess, sys\n"
+        "import json, math, pathlib, py_compile, re, shutil, subprocess, sys\n"
         "cfg = json.loads(" + json.dumps(json.dumps(payload)) + ")\n"
+        + _CHECK_IFC_BODY
+        + "\n"
         + _PY_SMOKE_BODY
     )
     return _wrap_python3_script(script)
 
 
 _PY_SMOKE_BODY = r"""
-SPATIAL_TYPES = {'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace', 'IfcSpatialElement', 'IfcSpatialStructureElement'}
-FLOW_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment', 'IfcDistributionFlowElement', 'IfcFlowFitting', 'IfcFlowTerminal', 'IfcEnergyConversionDevice')
-SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment')
-
-def check_ifc(p, label):
-    issues = []
-    try:
-        import ifcopenshell
-        f = ifcopenshell.open(str(p))
-        prods = f.by_type('IfcProduct')
-        by_cls = {}
-        non_spatial = 0
-        non_spatial_geom = 0
-        flow_geom = 0
-        seg_geom = 0
-        for e in prods:
-            cls = e.is_a()
-            by_cls[cls] = by_cls.get(cls, 0) + 1
-            if cls in SPATIAL_TYPES:
-                continue
-            non_spatial += 1
-            rep = getattr(e, 'Representation', None)
-            reps = getattr(rep, 'Representations', None) if rep is not None else None
-            has_geom = bool(reps and any(bool(getattr(r, 'Items', None)) for r in reps))
-            if has_geom:
-                non_spatial_geom += 1
-                is_flow = False
-                for ft in FLOW_TYPES:
-                    try:
-                        if e.is_a(ft):
-                            is_flow = True
-                            break
-                    except RuntimeError:
-                        pass
-                if is_flow:
-                    flow_geom += 1
-                is_seg = False
-                for st in SEGMENT_TYPES:
-                    try:
-                        if e.is_a(st):
-                            is_seg = True
-                            break
-                    except RuntimeError:
-                        pass
-                if is_seg:
-                    seg_geom += 1
-        if not prods or non_spatial == 0:
-            issues.append(f'{label}: IFC has 0 non-spatial IfcProduct entities (classes={by_cls})')
-        elif non_spatial_geom == 0:
-            issues.append(
-                f'{label}: ALL {non_spatial} non-spatial IFC product(s) have Representation=None / zero 3D geometry '
-                f'(placement-only stubs give zero bounding box / zero routed length; classes={by_cls})'
-            )
-        elif cfg['routing_expected'] and flow_geom == 0 and seg_geom == 0:
-            issues.append(
-                f'{label}: 0 typed flow/segment entities (IfcFlowSegment/IfcPipeSegment/IfcCableCarrierSegment/IfcDuctSegment) '
-                f'with 3D geometry (classes={by_cls}). Do not emit placement-only or IfcBuildingElementProxy stubs for routed segments!'
-            )
-        return {'kind': 'ifc', 'non_spatial_products': non_spatial, 'non_spatial_with_geometry': non_spatial_geom}, issues
-    except ImportError:
-        txt = p.read_text('latin-1', errors='ignore')
-        shapes = len(re.findall(r'=\s*IFCSHAPEREPRESENTATION\b', txt, re.I))
-        segs = len(re.findall(r'=\s*IFC(?:FLOW|PIPE|DUCT|CABLECARRIER)SEGMENT\b', txt, re.I))
-        proxies = len(re.findall(r'=\s*IFCBUILDINGELEMENTPROXY\b', txt, re.I))
-        if shapes == 0:
-            issues.append(f'{label}: IFC contains 0 IfcShapeRepresentation entities (zero 3D geometry)')
-        elif cfg['routing_expected'] and segs == 0:
-            issues.append(f'{label}: IFC contains 0 typed flow/pipe/duct/cable-carrier segment entities (proxies={proxies})')
-        return {'kind': 'ifc_text', 'shapes': shapes, 'segments': segs}, issues
-    except Exception as e:
-        issues.append(f'{label}: failed to inspect IFC ({e})')
-        return {'kind': 'ifc', 'error': str(e)}, issues
-
 def collect_ifc_issues(py_path, out_dir):
     issues = []
     seen = set()

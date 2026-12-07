@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import math
 import operator
 import re
 import shutil
+import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -998,6 +1000,335 @@ class EngineeringVerifier:
             score_breakdown=score_bd,
         )
 
+    def check_register_completeness(
+        self,
+        domain_result: dict[str, Any],
+        root_dir: Path | None = None,
+        *,
+        min_rows: int = 8,
+        min_precision: float = 0.6,
+    ) -> tuple[bool, list[str], list[str]]:
+        """Enforce P0-3 constraint register completeness floor (rows, unregistered families, precision)."""
+        blocking: list[str] = []
+        directives: list[str] = []
+
+        reg = (
+            domain_result.get("register")
+            if isinstance(domain_result.get("register"), Mapping)
+            else domain_result.get("register_metrics")
+            if isinstance(domain_result.get("register_metrics"), Mapping)
+            else domain_result.get("metrics")
+            if isinstance(domain_result.get("metrics"), Mapping)
+            else {}
+        )
+
+        rows_filed: int | None = None
+        for src in (domain_result, reg):
+            if "rows_filed" in src and src["rows_filed"] is not None:
+                try:
+                    rows_filed = int(src["rows_filed"])
+                    break
+                except (TypeError, ValueError):
+                    pass
+
+        unregistered: list[str] = []
+        for src in (domain_result, reg):
+            raw_unreg = src.get("unregistered") if "unregistered" in src else src.get("unregistered_families")
+            if isinstance(raw_unreg, (list, tuple, set)):
+                unregistered = [str(x) for x in raw_unreg if str(x).strip()]
+                break
+            if isinstance(raw_unreg, (int, float)) and not isinstance(raw_unreg, bool) and int(raw_unreg) > 0:
+                unregistered = [f"{int(raw_unreg)} unregistered family/families"]
+                break
+
+        precision: float | None = None
+        for src in (domain_result, reg):
+            for pk in ("precision", "register_precision"):
+                if pk in src and src[pk] is not None:
+                    try:
+                        precision = float(src[pk])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            if precision is not None:
+                break
+
+        # Inspect constraint_register member in root_dir/submission.zip if rows_filed wasn't explicitly supplied
+        if rows_filed is None and root_dir is not None and root_dir.is_dir():
+            zips = [root_dir / "output" / "submission.zip", root_dir / "submission.zip"]
+            zpath = next((z for z in zips if z.is_file()), None)
+            if zpath is not None and zipfile.is_zipfile(zpath):
+                try:
+                    with zipfile.ZipFile(zpath, "r") as zf:
+                        for mname in zf.namelist():
+                            low = mname.lower()
+                            if "constraint_register" in low and low.endswith(".xlsx"):
+                                import openpyxl
+                                wb = openpyxl.load_workbook(io.BytesIO(zf.read(mname)), read_only=True, data_only=True)
+                                best_rows = 0
+                                for sname in wb.sheetnames:
+                                    ws = wb[sname]
+                                    cnt = 0
+                                    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                                        if r_idx == 1:
+                                            continue
+                                        if sum(1 for c in row if c is not None and str(c).strip() != "") >= 2:
+                                            cnt += 1
+                                    best_rows = max(best_rows, cnt)
+                                wb.close()
+                                rows_filed = best_rows
+                                break
+                            if "constraint_register" in low and low.endswith(".json"):
+                                obj = json.loads(zf.read(mname).decode("utf-8", "replace"))
+                                if isinstance(obj, list):
+                                    rows_filed = len(obj)
+                                elif isinstance(obj, dict):
+                                    items = obj.get("rows") or obj.get("constraints") or obj.get("items")
+                                    if isinstance(items, list):
+                                        rows_filed = len(items)
+                                break
+                except Exception:
+                    pass
+
+        for chk in domain_result.get("checks") or []:
+            if isinstance(chk, Mapping) and "register" in str(chk.get("name", "")).lower():
+                if not chk.get("passed", True):
+                    msg = str(chk.get("message") or chk.get("detail") or "constraint register check failed")
+                    if msg not in blocking:
+                        blocking.append(msg)
+                    directives.append(
+                        f"Populate constraint register with >= {min_rows} non-trivial clause rows and matching check IDs."
+                    )
+
+        if rows_filed is not None and rows_filed < min_rows:
+            msg = f"Constraint register incomplete: rows_filed={rows_filed} < min_rows={min_rows}."
+            blocking.append(msg)
+            directives.append(
+                f"Populate constraint register with at least {min_rows} non-trivial clause rows (currently {rows_filed})."
+            )
+        if unregistered:
+            msg = f"Unregistered failing constraint families in constraint register: {unregistered}."
+            blocking.append(msg)
+            directives.append(
+                f"Register every active/failing constraint family in the constraint register: {', '.join(unregistered[:10])}."
+            )
+        if precision is not None and (math.isnan(precision) or precision < min_precision):
+            msg = f"Constraint register precision {precision:.3f} below floor {min_precision:.2f}."
+            blocking.append(msg)
+            directives.append(
+                f"Align constraint register clause/check IDs with verified checks so precision >= {min_precision:.2f}."
+            )
+
+        return (len(blocking) == 0), blocking, directives
+
+    def check_checks_judge_deliverable(
+        self,
+        task_id: str,
+        root_dir: Path,
+        *,
+        deliverable: dict[str, Any] | None = None,
+    ) -> tuple[list[VerificationFinding], list[str], list[str]]:
+        """P1-2 automatic unit-consistency & multi-package manifest checks for `checks-judge` tasks."""
+        findings: list[VerificationFinding] = []
+        blocking: list[str] = []
+        directives: list[str] = []
+
+        # 1. Run check_unit_consistency on any unit-tagged deliverable quantities / claims
+        if isinstance(deliverable, Mapping):
+            quantities = deliverable.get("quantities") or {}
+            if isinstance(quantities, Mapping):
+                for qk, qv in quantities.items():
+                    if not isinstance(qv, Mapping):
+                        continue
+                    val = qv.get("value")
+                    unit = str(qv.get("unit") or "").strip()
+                    exp_unit = str(qv.get("expected_unit") or qv.get("target_unit") or "").strip()
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and unit and exp_unit:
+                        f = self.check_unit_consistency(
+                            check_id=f"judge_qty:{qk}",
+                            value=float(val),
+                            actual_unit=unit,
+                            expected_unit=exp_unit,
+                            expected_value=qv.get("expected_value"),
+                        )
+                        findings.append(f)
+                        if not f.passed:
+                            blocking.append(f.message)
+                            if f.repair_directive:
+                                directives.append(f.repair_directive)
+
+            for idx, cl in enumerate(deliverable.get("claims") or []):
+                if not isinstance(cl, Mapping):
+                    continue
+                val = cl.get("value")
+                unit = str(cl.get("unit") or "").strip()
+                exp_unit = str(cl.get("expected_unit") or cl.get("target_unit") or "").strip()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and unit and exp_unit:
+                    cid = str(cl.get("id") or f"claim_{idx + 1}")
+                    f = self.check_unit_consistency(
+                        check_id=f"judge_claim:{cid}",
+                        value=float(val),
+                        actual_unit=unit,
+                        expected_unit=exp_unit,
+                        expected_value=cl.get("expected_value"),
+                    )
+                    findings.append(f)
+                    if not f.passed:
+                        blocking.append(f.message)
+                        if f.repair_directive:
+                            directives.append(f.repair_directive)
+
+        # Locate submission.zip under root_dir
+        zpath: Path | None = None
+        for cand in (root_dir / "output" / "submission.zip", root_dir / "submission.zip"):
+            if cand.is_file():
+                zpath = cand
+                break
+        if zpath is None and root_dir.is_dir():
+            hits = sorted(root_dir.rglob("submission.zip"))
+            if hits:
+                zpath = hits[0]
+        if zpath is None or not zipfile.is_zipfile(zpath):
+            return findings, blocking, directives
+
+        try:
+            with zipfile.ZipFile(zpath, "r") as zf:
+                names = [n for n in zf.namelist() if not n.endswith("/")]
+                if task_id == "eor-review-corrections":
+                    member = next((n for n in names if n.endswith("eor_corrections.json")), None)
+                    if member:
+                        obj = json.loads(zf.read(member).decode("utf-8", "replace"))
+                        pkgs = obj.get("packages") if isinstance(obj, dict) else None
+                        pkg_ids = [
+                            str(p.get("package_id") or "").strip()
+                            for p in (pkgs or [])
+                            if isinstance(p, dict) and str(p.get("package_id") or "").strip()
+                        ]
+                        if not isinstance(pkgs, list) or len(set(pkg_ids)) < 2:
+                            msg = (
+                                f"Multi-package completeness failed: eor_corrections.json has {len(set(pkg_ids))} "
+                                f"distinct bid package(s); expected >= 2."
+                            )
+                            blocking.append(msg)
+                            directives.append("Include corrections for both distinct bid packages in eor_corrections.json.")
+
+                elif task_id == "foundation-strategy":
+                    member = next((n for n in names if n.endswith("foundation_strategy.json")), None)
+                    if member:
+                        obj = json.loads(zf.read(member).decode("utf-8", "replace"))
+                        pads = obj.get("pads") if isinstance(obj, dict) else None
+                        if not isinstance(pads, list) or len(pads) != 6:
+                            msg = f"Multi-package manifest incomplete: expected 6 building pads, found {len(pads) if isinstance(pads, list) else 0}."
+                            blocking.append(msg)
+                            directives.append("Populate all 6 building pads in foundation_strategy.json.")
+                        else:
+                            for i, pad in enumerate(pads):
+                                if not isinstance(pad, dict):
+                                    continue
+                                pid = str(pad.get("id") or f"pad_{i + 1}")
+                                for pkey in ("q_allow_ksf", "q_service_ksf"):
+                                    raw_p = pad.get(pkey)
+                                    if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
+                                        punit = str(pad.get("pressure_unit") or "ksf")
+                                        f_u = self.check_unit_consistency(
+                                            check_id=f"{pid}:{pkey}",
+                                            value=float(raw_p),
+                                            actual_unit=punit,
+                                            expected_unit="ksf",
+                                        )
+                                        findings.append(f_u)
+                                        if not f_u.passed:
+                                            blocking.append(f_u.message)
+                                            if f_u.repair_directive:
+                                                directives.append(f_u.repair_directive)
+                                        elif float(raw_p) > 200.0:
+                                            msg = (
+                                                f"Unit/scale trap on {pid}.{pkey}={raw_p} ksf "
+                                                f"(likely psf entered without /1000 conversion to ksf)."
+                                            )
+                                            blocking.append(msg)
+                                            directives.append(
+                                                f"Convert {pid}.{pkey} from psf to ksf (divide by 1000) so bearing pressure is in ksf."
+                                            )
+                                fs_val = pad.get("bearing_fs") if "bearing_fs" in pad else pad.get("fs")
+                                if isinstance(fs_val, (int, float)) and not isinstance(fs_val, bool) and float(fs_val) < 3.0:
+                                    msg = f"Foundation pad {pid} static bearing FS={fs_val} < 3.0."
+                                    blocking.append(msg)
+                                    directives.append(f"Resize {pid} footing/piers so static bearing FS >= 3.0.")
+
+                elif task_id == "lv-cable-sizing":
+                    import csv as _csv
+                    rows: list[dict[str, Any]] = []
+                    for nm in names:
+                        low = nm.lower()
+                        if low.endswith(".json"):
+                            obj = json.loads(zf.read(nm).decode("utf-8", "replace"))
+                            if isinstance(obj, dict) and isinstance(obj.get("circuits"), list):
+                                rows.extend(r for r in obj["circuits"] if isinstance(r, dict))
+                            elif isinstance(obj, list):
+                                rows.extend(r for r in obj if isinstance(r, dict))
+                        elif low.endswith(".csv"):
+                            for r in _csv.DictReader(io.StringIO(zf.read(nm).decode("utf-8", "replace"))):
+                                rows.append(dict(r))
+                    if rows:
+                        req = ("current_a", "length_ft", "circular_mils", "voltage_v", "ampacity_a", "phases")
+                        for idx, r in enumerate(rows):
+                            cid = str(r.get("circuit_id") or r.get("id") or f"circuit_{idx + 1}")
+                            missing_f = [k for k in req if r.get(k) in (None, "")]
+                            if missing_f:
+                                blocking.append(f"Circuit {cid} missing required schedule field(s): {missing_f}.")
+                                directives.append(f"Populate {missing_f} for circuit {cid} in LV schedule.")
+                                continue
+                            v_unit = str(r.get("voltage_unit") or "V")
+                            l_unit = str(r.get("length_unit") or "ft")
+                            c_unit = str(r.get("current_unit") or "A")
+                            for fid, rval, u_act, u_exp in (
+                                (f"{cid}:voltage", r.get("voltage_v"), v_unit, "V"),
+                                (f"{cid}:length", r.get("length_ft"), l_unit, "ft"),
+                                (f"{cid}:current", r.get("current_a"), c_unit, "A"),
+                            ):
+                                try:
+                                    fv = float(rval)
+                                except (TypeError, ValueError):
+                                    continue
+                                fu = self.check_unit_consistency(fid, fv, u_act, u_exp)
+                                findings.append(fu)
+                                if not fu.passed:
+                                    blocking.append(fu.message)
+                                    if fu.repair_directive:
+                                        directives.append(fu.repair_directive)
+                            # Check 3-phase voltage drop multiplier trap (2 vs sqrt(3)) if vd_pct reported
+                            try:
+                                phases = int(float(r["phases"]))
+                                cur_a = float(r["current_a"])
+                                len_ft = float(r["length_ft"])
+                                cmil = float(r["circular_mils"])
+                                volts = float(r["voltage_v"])
+                            except (TypeError, ValueError):
+                                continue
+                            rep_vd = r.get("vd_pct") if r.get("vd_pct") not in (None, "") else r.get("voltage_drop_pct")
+                            if phases == 3 and cmil > 0 and volts > 0 and rep_vd not in (None, ""):
+                                try:
+                                    rep_f = float(rep_vd)
+                                    k_const = 12.9
+                                    exp_pct = (math.sqrt(3.0) * k_const * cur_a * len_ft / cmil) / volts * 100.0
+                                    trap_pct = (2.0 * k_const * cur_a * len_ft / cmil) / volts * 100.0
+                                    if exp_pct > 0 and abs(rep_f - trap_pct) / max(trap_pct, 1e-9) < 0.03 and abs(rep_f - exp_pct) / exp_pct > 0.08:
+                                        msg = (
+                                            f"3-phase voltage drop factor trap on {cid}: reported vd_pct={rep_f:.3f}% "
+                                            f"matches single-phase 2*K*I*L ({trap_pct:.3f}%) instead of 3-phase sqrt(3)*K*I*L ({exp_pct:.3f}%)."
+                                        )
+                                        blocking.append(msg)
+                                        directives.append(
+                                            f"Use 3-phase sqrt(3)*K*I*L and L-L voltage base for {cid} %VD instead of single-phase factor 2."
+                                        )
+                                except (TypeError, ValueError):
+                                    pass
+        except Exception:
+            pass
+
+        return findings, blocking, directives
+
     def verify_domain(
         self,
         root_dir: Path | str,
@@ -1005,6 +1336,7 @@ class EngineeringVerifier:
         task_id: str | None = None,
         instruction: str = "",
         deliverable_paths: Sequence[str] | None = None,
+        deliverable: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run the matched domain verifier, or return a clean unmatched payload."""
         entry = get_domain_verifier(task_id) if task_id else None
@@ -1027,6 +1359,45 @@ class EngineeringVerifier:
                 "blocking_errors": [],
                 "governing_standards": [],
             }
-        raw = entry.module.verify_deliverables(Path(root_dir), final_message=final_message)
+        root_path = Path(root_dir)
+        raw = entry.module.verify_deliverables(root_path, final_message=final_message)
         payload: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-        return normalize_domain_result(payload, task_id=entry.task_id, entry=entry)
+        res = normalize_domain_result(payload, task_id=entry.task_id, entry=entry)
+        repair_directives: list[str] = []
+
+        # P0-3: Constraint register completeness floor
+        reg_ok, reg_errors, reg_dirs = self.check_register_completeness(res, root_dir=root_path)
+        if not reg_ok:
+            res["passed"] = False
+            for err in reg_errors:
+                if err not in res["blocking_errors"]:
+                    res["blocking_errors"].append(err)
+            for d in reg_dirs:
+                if d not in repair_directives:
+                    repair_directives.append(d)
+
+        # P1-2: checks-judge automatic unit consistency & multi-package manifest checks
+        if entry.grading == "checks-judge" or entry.task_id in (
+            "eor-review-corrections",
+            "foundation-strategy",
+            "lv-cable-sizing",
+        ):
+            judge_findings, judge_errors, judge_dirs = self.check_checks_judge_deliverable(
+                entry.task_id,
+                root_path,
+                deliverable=deliverable,
+            )
+            if judge_findings:
+                res["unit_consistency_checks"] = [f.to_dict() for f in judge_findings]
+            if judge_errors:
+                res["passed"] = False
+                for err in judge_errors:
+                    if err not in res["blocking_errors"]:
+                        res["blocking_errors"].append(err)
+                for d in judge_dirs:
+                    if d not in repair_directives:
+                        repair_directives.append(d)
+
+        if repair_directives:
+            res["repair_directives"] = repair_directives
+        return res
