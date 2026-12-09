@@ -21,6 +21,7 @@ from harness.domain_verifiers import (
     match_domain_verifiers,
     normalize_domain_result,
 )
+from harness.xlsx_utils import extract_xlsx_sheets
 
 VerdictType = Literal["SURVIVED", "WEAKENED", "FALSIFIED"]
 ConstraintOp = Literal["<=", "<", ">=", ">", "==", "!="]
@@ -1063,19 +1064,14 @@ class EngineeringVerifier:
                         for mname in zf.namelist():
                             low = mname.lower()
                             if "constraint_register" in low and low.endswith(".xlsx"):
-                                import openpyxl
-                                wb = openpyxl.load_workbook(io.BytesIO(zf.read(mname)), read_only=True, data_only=True)
+                                reg_sheets, _ = extract_xlsx_sheets(zf.read(mname), mname)
                                 best_rows = 0
-                                for sname in wb.sheetnames:
-                                    ws = wb[sname]
+                                for rows in reg_sheets.values():
                                     cnt = 0
-                                    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
-                                        if r_idx == 1:
-                                            continue
+                                    for row in rows[1:]:
                                         if sum(1 for c in row if c is not None and str(c).strip() != "") >= 2:
                                             cnt += 1
                                     best_rows = max(best_rows, cnt)
-                                wb.close()
                                 rows_filed = best_rows
                                 break
                             if "constraint_register" in low and low.endswith(".json"):

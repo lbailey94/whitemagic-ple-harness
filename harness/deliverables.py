@@ -1725,6 +1725,17 @@ def check_xlsx_bytes(raw_bytes, label):
             scen_cols = [idx for idx, h in enumerate(headers) if any(k in h for k in ('scenario', 'loadcase', 'load_case', 'case_id'))]
             cost_cols = [idx for idx, h in enumerate(headers) if any(k in h for k in ('cost', 'capex', 'npv', 'price')) and 'unit' not in h]
             ratio_cols = [idx for idx, h in enumerate(headers) if any(k in h for k in ('ratio', 'util', 'dc_', 'demand_capacity', 'drift', 'defl'))]
+            phys_cols = [
+                idx for idx, h in enumerate(headers)
+                if any(k in h for k in ('line_load', 'unit_shear', 'shear', 'reaction', 'force', 'moment', 'drift', 'deflection', 'defl', 'pressure', 'qz', 'qh', 'demand', 'stress', 'velocity', 'flow_rate', 'flow_gpm', 'flow_cfs', 'head_loss', 'headloss', 'settlement'))
+                and not any(ex in h for ex in ('station', 'ratio', 'limit', 'allowable', 'capacity', 'factor', 'coord', 'offset'))
+            ]
+            phys_counts = {pc: [0, 0] for pc in phys_cols}
+            is_reg_sheet = any(kw in sheet_l for kw in ('register', 'constraint'))
+            reg_val_idx = next((idx for idx, h in enumerate(headers) if h in ('value', 'val')), None)
+            reg_superseded_rows = []
+            reg_zero_phys_rows = []
+            reg_phys_kws = ('ke', 'qh', 'qz', 'shear', 'drift', 'deflection', 'line_load', 'line load', 'chord', 'reaction')
             for r_idx, row in enumerate(ws_v.iter_rows(values_only=True), start=1):
                 for c_idx, v in enumerate(row, start=1):
                     if isinstance(v, str) and any(tok in v for tok in ERROR_TOKENS):
@@ -1768,11 +1779,36 @@ def check_xlsx_bytes(raw_bytes, label):
                             sv = str(row[rc] or '').strip().lower()
                             if sv in ('tbd', 'todo', 'n/a', '--'):
                                 bound_hits.append(f'{sname}!R{r_idx}C{rc + 1}={sv}')
+                    for pc in phys_cols:
+                        if pc < len(row):
+                            fv = _as_finite_float(row[pc])
+                            if fv is not None:
+                                phys_counts[pc][0] += 1
+                                if abs(fv) > 0.0:
+                                    phys_counts[pc][1] += 1
+                    if is_reg_sheet:
+                        row_txt = ' '.join(str(c) for c in row if c is not None).lower()
+                        if 'superseded' in row_txt and len(reg_superseded_rows) < 5:
+                            reg_superseded_rows.append(f'R{r_idx}')
+                        if reg_val_idx is not None and reg_val_idx < len(row):
+                            rv_f = _as_finite_float(row[reg_val_idx])
+                            if rv_f is not None and abs(rv_f) <= 1e-3 and any(pk in row_txt for pk in reg_phys_kws) and len(reg_zero_phys_rows) < 5:
+                                reg_zero_phys_rows.append(f'R{r_idx}={row[reg_val_idx]}')
                 if r_idx >= 5000:
                     break
             data_rows = max(0, non_empty_rows - 1) if non_empty_rows > 0 else 0
             total_data_rows += data_rows
-            sheet_info[sname] = {'non_empty_rows': non_empty_rows, 'data_rows': data_rows}
+            sheet_info[sname] = {'non_empty_rows': non_empty_rows, 'data_rows': data_rows, 'headers': headers}
+            for pc, (num_cnt, nz_cnt) in phys_counts.items():
+                if num_cnt >= 1 and nz_cnt == 0:
+                    issues.append(
+                        f'{label} sheet {sname}: all-zero physics column "{headers[pc]}" ({num_cnt} numeric row(s) all == 0); '
+                        f'verify load/elevation/stiffness inputs (e.g. Ke/Kz/pressure)'
+                    )
+            if reg_superseded_rows:
+                issues.append(f'{label} sheet {sname}: register row(s) cite SUPERSEDED document: {reg_superseded_rows}')
+            if reg_zero_phys_rows:
+                issues.append(f'{label} sheet {sname}: register row(s) cite near-zero physics value: {reg_zero_phys_rows}')
             if data_rows == 0:
                 empty_sheets.append(sname)
             if data_rows <= 1:
@@ -2052,6 +2088,8 @@ def check_zip(p, label):
             if zero_bytes:
                 issues.append(f'{label}: 0-byte zip member(s): {zero_bytes[:5]}')
             present_exts = set()
+            xlsx_headers_by_member = {}
+            dxf_texts_by_member = {}
             for info in infos[:40]:
                 members_meta[info.filename] = info.file_size
                 low = info.filename.lower()
@@ -2068,6 +2106,8 @@ def check_zip(p, label):
                         sub_meta, sub_iss = check_xlsx_bytes(zf.read(info.filename), f'{label}!{info.filename}')
                         issues.extend(sub_iss)
                         all_seen_scenarios.update(sub_meta.get('seen_scenarios') or ())
+                        if isinstance(sub_meta.get('sheets'), dict):
+                            xlsx_headers_by_member[base_low] = sub_meta['sheets']
                         if sub_meta.get('scalars'):
                             scalars_by_ext.setdefault('.xlsx', {}).update(sub_meta['scalars'])
                     elif low.endswith('.json'):
@@ -2080,8 +2120,10 @@ def check_zip(p, label):
                         _, sub_iss = check_csv_text(zf.read(info.filename).decode('utf-8', 'replace'), f'{label}!{info.filename}', '\t' if low.endswith('.tsv') else ',')
                         issues.extend(sub_iss)
                     elif low.endswith('.dxf'):
-                        sub_meta, sub_iss = check_dxf_bytes(zf.read(info.filename), f'{label}!{info.filename}')
+                        dxf_raw = zf.read(info.filename)
+                        sub_meta, sub_iss = check_dxf_bytes(dxf_raw, f'{label}!{info.filename}')
                         issues.extend(sub_iss)
+                        dxf_texts_by_member[base_low] = dxf_raw.decode('latin-1', errors='ignore')
                         if sub_meta.get('scalars'):
                             scalars_by_ext.setdefault('.dxf', {}).update(sub_meta['scalars'])
                     elif low.endswith('.pdf'):
@@ -2121,6 +2163,49 @@ def check_zip(p, label):
                                 f'{label}: [CROSS-ARTIFACT-PARITY] scalar "{sk}" disagrees between '
                                 f'{ref_ext}={ref_val} and {oth_ext}={oth_val}'
                             )
+            for td in (p.parent.parent / 'templates', p.parent / 'templates'):
+                if not td.is_dir():
+                    continue
+                for tp in sorted(td.iterdir()):
+                    tname_low = tp.name.lower()
+                    if 'template' not in tname_low:
+                        continue
+                    stem_norm = re.sub(r'[_-]?template$', '', tp.stem, flags=re.I).lower()
+                    if tp.suffix.lower() in ('.xlsx', '.xlsm'):
+                        matched_member = next(
+                            (m for m in xlsx_headers_by_member if m.rsplit('.', 1)[0] == stem_norm),
+                            None,
+                        )
+                        if matched_member is not None:
+                            t_meta, _ = check_xlsx_bytes(tp.read_bytes(), tp.name)
+                            t_sheets = t_meta.get('sheets') or {}
+                            sub_sheets = xlsx_headers_by_member[matched_member]
+                            for t_sname, t_info in t_sheets.items():
+                                if t_sname not in sub_sheets:
+                                    issues.append(f'{label}!{matched_member}: missing template sheet "{t_sname}" from {tp.name}')
+                                    continue
+                                t_hdrs = [h for h in (t_info.get('headers') or []) if h]
+                                s_hdrs = set(sub_sheets[t_sname].get('headers') or [])
+                                miss_cols = [h for h in t_hdrs if h not in s_hdrs]
+                                if miss_cols:
+                                    issues.append(f'{label}!{matched_member} sheet {t_sname}: missing template column(s) {miss_cols[:6]}')
+                    elif tp.suffix.lower() == '.dxf' and dxf_texts_by_member:
+                        t_txt = tp.read_text('utf-8', 'replace')
+                        req_layers = sorted({
+                            m.strip()
+                            for m in re.findall(r'AcDbLayerTableRecord\s*\r?\n\s*2\s*\r?\n([^\r\n]+)', t_txt)
+                            if m.strip() and m.strip().lower() not in ('0', 'defpoints')
+                        })
+                        if req_layers:
+                            matched_dxf = next(
+                                (m for m in dxf_texts_by_member if m.rsplit('.', 1)[0] == stem_norm),
+                                next(iter(dxf_texts_by_member)),
+                            )
+                            sub_dxf_txt = dxf_texts_by_member[matched_dxf]
+                            miss_layers = [ly for ly in req_layers if ly not in sub_dxf_txt]
+                            if miss_layers:
+                                issues.append(f'{label}!{matched_dxf}: missing template DXF layer(s) {miss_layers[:6]}')
+                break
             return {
                 'kind': 'zip',
                 'file_count': len(infos),

@@ -14,7 +14,7 @@ import pytest
 
 from scripts import eval_pareto, run_v27_benchmark
 
-REAL_PLE_REPO = Path("/home/lucas/Desktop/front burner/repos/google-research-ple")
+REAL_PLE_REPO = Path.home() / "Desktop" / "front burner" / "repos" / "google-research-ple"
 REAL_COLAB_RUN = REAL_PLE_REPO / "runs" / "colab-gemma4-v25-checks-01"
 
 

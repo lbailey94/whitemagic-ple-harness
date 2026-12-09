@@ -24,6 +24,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -33,7 +34,8 @@ from typing import Any
 
 API_KEY = os.environ.get("MODEL_API_KEY", "wm-local-ple-smoke")
 PORT = int(os.environ.get("SHIM_PORT", "4010"))
-CURSOR_AGENT = os.environ.get("CURSOR_AGENT_BIN", "/home/lucas/.local/bin/cursor-agent")
+TIMEOUT_SEC = int(os.environ.get("SHIM_TIMEOUT_SEC", "300"))
+CURSOR_AGENT = os.environ.get("CURSOR_AGENT_BIN") or shutil.which("cursor-agent") or str(Path.home() / ".local" / "bin" / "cursor-agent")
 EMPTY_WS = os.environ.get("SHIM_WORKSPACE", "/tmp/empty_ws")
 DEFAULT_MODEL = os.environ.get("SHIM_MODEL", "grok-4.7-low")
 
@@ -251,7 +253,48 @@ def _format_prompt(
         parts.append("If any `[image_url path=...]` workspace file is attached, inspect that file in your workspace before answering.")
 
     parts.extend(formatted_rows)
+    if tools:
+        parts.append(
+            'REMINDER: Reply with ONLY a single raw JSON object: '
+            '{"tool_calls": [{"name": "<tool_name>", "arguments": {<args>}}]} '
+            'or {"content": "<final text>"}.'
+        )
     return "\n\n".join(parts)
+
+
+def _normalize_tool_calls(parsed: Any) -> list[dict[str, Any]]:
+    """Extract normalized tool calls from standard or single-call JSON shapes."""
+    raw_list: list[Any] = []
+    if isinstance(parsed, list):
+        raw_list = parsed
+    elif isinstance(parsed, dict):
+        tc_val = parsed.get("tool_calls")
+        if isinstance(tc_val, list):
+            raw_list = tc_val
+        elif isinstance(tc_val, dict):
+            raw_list = [tc_val]
+        elif isinstance(parsed.get("name"), str) and ("arguments" in parsed or "args" in parsed):
+            raw_list = [parsed]
+        elif isinstance(parsed.get("function"), dict) and parsed["function"].get("name"):
+            raw_list = [parsed["function"]]
+    out: list[dict[str, Any]] = []
+    for idx, tc in enumerate(raw_list):
+        if not isinstance(tc, dict):
+            continue
+        fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn_obj.get("name") or "").strip()
+        if not name:
+            continue
+        args_val = fn_obj.get("arguments") if "arguments" in fn_obj else fn_obj.get("args", {})
+        if not isinstance(args_val, str):
+            args_val = json.dumps(args_val if args_val is not None else {})
+        out.append({
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {"name": name, "arguments": args_val},
+            "index": idx,
+        })
+    return out
 
 
 def _call_grok(
@@ -278,7 +321,13 @@ def _call_grok(
     ]
     last_err = ""
     for attempt in range(1, max(1, max_attempts) + 1):
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            last_err = f"cursor-agent timed out after {TIMEOUT_SEC}s (attempt {attempt}/{max(1, max_attempts)})"
+            if attempt < max_attempts:
+                time.sleep(2.0)
+            continue
         if proc.returncode == 0:
             raw = proc.stdout.strip()
             data = json.loads(raw)
@@ -349,18 +398,29 @@ class Handler(BaseHTTPRequestHandler):
         tool_calls: list[dict[str, Any]] = []
         if tools:
             parsed = _extract_json_obj(raw_text)
-            if parsed and isinstance(parsed.get("tool_calls"), list) and parsed["tool_calls"]:
+            tool_calls = _normalize_tool_calls(parsed)
+            if not tool_calls and not (parsed and "content" in parsed):
+                repair_prompt = (
+                    prompt
+                    + "\n\nYour previous reply was not valid tool-call JSON. "
+                    + 'Respond ONLY with {"tool_calls": [{"name": "<tool_name>", "arguments": {<args>}}]} '
+                    + 'or {"content": "<final text>"}.\n'
+                    + f"Previous reply:\n{_truncate_text(raw_text, 1200)}"
+                )
+                try:
+                    retry_raw, retry_usage = _call_grok(repair_prompt, model, workspace_dir=EMPTY_WS, max_attempts=1)
+                    retry_parsed = _extract_json_obj(retry_raw)
+                    retry_tcs = _normalize_tool_calls(retry_parsed)
+                    if retry_tcs or (retry_parsed and "content" in retry_parsed):
+                        raw_text = retry_raw
+                        parsed = retry_parsed
+                        tool_calls = retry_tcs
+                        for uk in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                            usage[uk] = int(usage.get(uk, 0)) + int(retry_usage.get(uk, 0))
+                except Exception:
+                    pass
+            if tool_calls:
                 content = ""
-                for idx, tc in enumerate(parsed["tool_calls"]):
-                    args_val = tc.get("arguments", {})
-                    if not isinstance(args_val, str):
-                        args_val = json.dumps(args_val)
-                    tool_calls.append({
-                        "id": f"call_{uuid.uuid4().hex[:12]}",
-                        "type": "function",
-                        "function": {"name": str(tc.get("name", "")), "arguments": args_val},
-                        "index": idx,
-                    })
             elif parsed and "content" in parsed:
                 content = str(parsed["content"])
 

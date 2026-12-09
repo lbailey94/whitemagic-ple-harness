@@ -72,5 +72,5 @@ Both `v2.6` (empty-IFC `check_ifc` runnable gate + `verify_domain()` wiring) and
 
 ## 4. Next Milestones Toward Submission (Jan 5 Deadline)
 1. Re-validate `kit validate ../whitemagic-ple-harness` on `v2.7` (`b3b12bd`) and execute the `v2.7` 3-check local Harbor gate (`0.00 CU`) to confirm lift on `data-hall-mep-routing` (`ERR_CONNECTIVITY`) and `wind-diaphragm-shear`.
-2. Execute the `v2.8` hillclimb plan ([PLE_V28_HILLCLIMB_PLAN.md](file:///home/lucas/Desktop/front%20burner/repos/whitemagic-ple-harness/docs/PLE_V28_HILLCLIMB_PLAN.md)) via the staged 29-task benchmark runner (`scripts/run_v27_benchmark.py` / `scripts/run_dev29.py`) on `google-cloud/gemini-4-hydrogen` to push `G=0 -> G=1` and optimize $O'$ under safe rollback.
+2. Execute the `v2.8` hillclimb plan ([PLE_V28_HILLCLIMB_PLAN.md](PLE_V28_HILLCLIMB_PLAN.md)) via the staged 29-task benchmark runner (`scripts/run_v27_benchmark.py` / `scripts/run_dev29.py`) on `google-cloud/gemini-4-hydrogen` to push `G=0 -> G=1` and optimize $O'$ under safe rollback.
 3. Verify `artifacts/` and submission readiness with `kit artifacts` and `kit check --cancel-test`, then finalize Stage 1 write-up (`<=2,000` words) from full 29-task dev metrics.

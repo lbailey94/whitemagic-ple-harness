@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import io
+
+from harness.xlsx_utils import extract_xlsx_sheets as _shared_extract_xlsx_sheets
 import math
 import posixpath
 import re
@@ -344,50 +346,7 @@ def _extract_xlsx_sheets(
     raw_bytes: bytes,
     label: str,
 ) -> tuple[dict[str, list[list[Any]]], list[str]]:
-    import openpyxl
-
-    issues: list[str] = []
-    sheets: dict[str, list[list[Any]]] = {}
-    wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
-    wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-    try:
-        for sname in wb_f.sheetnames:
-            ws_f = wb_f[sname]
-            ws_v = wb_v[sname]
-            rows_f = [list(r) for r in ws_f.iter_rows(values_only=True)]
-            rows_v = [list(r) for r in ws_v.iter_rows(values_only=True)]
-            non_empty_rows: list[list[Any]] = []
-            max_rows = max(len(rows_f), len(rows_v))
-            for r_idx in range(min(max_rows, 5000)):
-                rf = rows_f[r_idx] if r_idx < len(rows_f) else []
-                rv = rows_v[r_idx] if r_idx < len(rows_v) else []
-                merged: list[Any] = []
-                for c_idx in range(max(len(rf), len(rv))):
-                    vf = rf[c_idx] if c_idx < len(rf) else None
-                    vv = rv[c_idx] if c_idx < len(rv) else None
-                    for candidate in (vf, vv):
-                        if isinstance(candidate, str) and any(tok in candidate for tok in _XLSX_ERROR_TOKENS):
-                            issues.append(f"{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: error token {candidate}")
-                        elif _is_nonfinite_cell(candidate):
-                            issues.append(f"{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: non-finite value {candidate}")
-                    merged.append(vv if vv is not None else vf)
-                if any(v is not None and str(v).strip() != "" for v in merged):
-                    non_empty_rows.append(merged)
-            sheets[sname] = non_empty_rows
-    finally:
-        wb_f.close()
-        wb_v.close()
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-            for wf in zf.namelist():
-                if wf.startswith("xl/worksheets/") and wf.endswith(".xml"):
-                    xml = zf.read(wf).decode("utf-8", "replace")
-                    if re.search(r">\s*[+-]?(?:inf(?:inity)?|nan)\s*<", xml, re.I):
-                        issues.append(f"{label} {wf}: non-finite value in worksheet XML")
-                        break
-    except Exception:
-        pass
-    return sheets, issues
+    return _shared_extract_xlsx_sheets(raw_bytes, label)
 
 
 def _nontrivial_register_rows(rows: list[list[Any]]) -> int:

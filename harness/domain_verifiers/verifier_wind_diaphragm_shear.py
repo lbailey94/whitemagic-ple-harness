@@ -36,6 +36,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from harness.xlsx_utils import extract_xlsx_sheets as _shared_extract_xlsx_sheets
+
 # International definitions: 1 ft = 0.3048 m exactly; 1 lbf = 4.4482216152605 N.
 FOOT_TO_METRE = 0.3048
 LBF_TO_NEWTON = 4.4482216152605
@@ -635,51 +637,7 @@ def _extract_xlsx_sheets(
     raw_bytes: bytes,
     label: str,
 ) -> tuple[dict[str, list[list[Any]]], list[str]]:
-    import openpyxl
-
-    issues: list[str] = []
-    sheets: dict[str, list[list[Any]]] = {}
-    wb_f = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=False)
-    wb_v = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-    try:
-        for sname in wb_f.sheetnames:
-            ws_f = wb_f[sname]
-            ws_v = wb_v[sname]
-            rows_f = [list(r) for r in ws_f.iter_rows(values_only=True)]
-            rows_v = [list(r) for r in ws_v.iter_rows(values_only=True)]
-            non_empty_rows: list[list[Any]] = []
-            max_rows = max(len(rows_f), len(rows_v))
-            for r_idx in range(min(max_rows, 5000)):
-                rf = rows_f[r_idx] if r_idx < len(rows_f) else []
-                rv = rows_v[r_idx] if r_idx < len(rows_v) else []
-                merged: list[Any] = []
-                max_cols = max(len(rf), len(rv))
-                for c_idx in range(max_cols):
-                    vf = rf[c_idx] if c_idx < len(rf) else None
-                    vv = rv[c_idx] if c_idx < len(rv) else None
-                    for candidate in (vf, vv):
-                        if isinstance(candidate, str) and any(tok in candidate for tok in _XLSX_ERROR_TOKENS):
-                            issues.append(f'{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: error token {candidate}')
-                        elif _is_nonfinite_cell(candidate):
-                            issues.append(f'{label} sheet {sname} R{r_idx + 1}C{c_idx + 1}: non-finite value {candidate}')
-                    merged.append(vv if vv is not None else vf)
-                if any(v is not None and str(v).strip() != '' for v in merged):
-                    non_empty_rows.append(merged)
-            sheets[sname] = non_empty_rows
-    finally:
-        wb_f.close()
-        wb_v.close()
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), 'r') as zf:
-            for wf in zf.namelist():
-                if wf.startswith('xl/worksheets/') and wf.endswith('.xml'):
-                    xml = zf.read(wf).decode('utf-8', 'replace')
-                    if re.search(r'>\s*[+-]?(?:inf(?:inity)?|nan)\s*<', xml, re.I):
-                        issues.append(f'{label} {wf}: non-finite value in worksheet XML')
-                        break
-    except Exception:
-        pass
-    return sheets, issues
+    return _shared_extract_xlsx_sheets(raw_bytes, label)
 
 
 def _nontrivial_register_rows(rows: list[list[Any]]) -> int:
@@ -737,7 +695,81 @@ def _check_numeric_sheet_bounds(
     return True, f'{sheet_name} values are finite and bounded ({len(positive_vals)} positive entries).'
 
 
-def _verify_ple_bundle(archive: zipfile.ZipFile, names: list[str], checks: list[CheckResult]) -> dict[str, Any]:
+def _check_register_hygiene(reg_sheets: dict[str, list[list[Any]]]) -> list[str]:
+    """Flag superseded citations or zeroed physics values in constraint_register.xlsx."""
+    issues: list[str] = []
+    phys_kw = ('ke', 'qh', 'qz', 'shear', 'drift', 'deflection', 'line_load', 'line load', 'chord', 'reaction')
+    for sname, rows in reg_sheets.items():
+        if len(rows) <= 1:
+            continue
+        headers = [str(h or '').strip().lower() for h in rows[0]]
+        val_idx = next((i for i, h in enumerate(headers) if h in ('value', 'val')), None)
+        for r_idx, row in enumerate(rows[1:], start=2):
+            row_txt = ' '.join(str(c) for c in row if c is not None).lower()
+            if 'superseded' in row_txt:
+                issues.append(f'{sname} R{r_idx} cites a SUPERSEDED document')
+            if val_idx is not None and val_idx < len(row):
+                raw_v = row[val_idx]
+                fval = float(raw_v) if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) else None
+                if fval is None and isinstance(raw_v, str):
+                    try:
+                        fval = float(raw_v.strip())
+                    except ValueError:
+                        fval = None
+                if fval is not None and abs(fval) <= 1e-3 and any(k in row_txt for k in phys_kw):
+                    issues.append(f'{sname} R{r_idx} records near-zero physics value ({raw_v})')
+    return issues
+
+
+def _check_template_parity(
+    root: Path,
+    lat_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]] | None,
+    dxf_bytes: bytes | None,
+) -> list[str]:
+    """Verify workbook sheets/headers and DXF layers against sibling templates/ if present."""
+    tmpl_dir = root / 'templates'
+    if not tmpl_dir.is_dir():
+        return []
+    issues: list[str] = []
+    for tmpl_path in sorted(tmpl_dir.glob('*template*.xlsx')) + sorted(tmpl_dir.glob('*TEMPLATE*.xlsx')):
+        stem = re.sub(r'[_-]?template$', '', tmpl_path.stem, flags=re.I).lower()
+        target_sheets = lat_sheets if 'lateral' in stem else (reg_sheets if 'register' in stem else None)
+        if not target_sheets:
+            continue
+        t_sheets, _ = _extract_xlsx_sheets(tmpl_path.read_bytes(), tmpl_path.name)
+        for sname, t_rows in t_sheets.items():
+            if sname not in target_sheets:
+                issues.append(f'missing template sheet {sname} from {tmpl_path.name}')
+                continue
+            if t_rows and target_sheets[sname]:
+                exp_hdrs = [str(h or '').strip() for h in t_rows[0] if h is not None and str(h).strip()]
+                got_hdrs = {str(h or '').strip() for h in target_sheets[sname][0] if h is not None and str(h).strip()}
+                missing_cols = [h for h in exp_hdrs if h not in got_hdrs]
+                if missing_cols:
+                    issues.append(f'sheet {sname} missing template column(s): {missing_cols[:6]}')
+    if dxf_bytes is not None:
+        for dxf_tmpl in sorted(tmpl_dir.glob('*template*.dxf')) + sorted(tmpl_dir.glob('*TEMPLATE*.dxf')):
+            t_txt = dxf_tmpl.read_text(encoding='latin-1', errors='ignore')
+            req_layers = sorted({
+                m.strip()
+                for m in re.findall(r'AcDbLayerTableRecord\s*\r?\n\s*2\s*\r?\n([^\r\n]+)', t_txt)
+                if m.strip() and m.strip().lower() not in ('0', 'defpoints')
+            })
+            if req_layers:
+                sub_txt = dxf_bytes.decode('latin-1', errors='ignore')
+                missing_layers = [ly for ly in req_layers if ly not in sub_txt]
+                if missing_layers:
+                    issues.append(f'diaphragm_plan.dxf missing template layer(s): {missing_layers}')
+    return issues
+
+
+def _verify_ple_bundle(
+    archive: zipfile.ZipFile,
+    names: list[str],
+    checks: list[CheckResult],
+    root: Path | None = None,
+) -> dict[str, Any]:
     lat_member = _find_zip_member(names, 'lateral_schedule.xlsx')
     assert lat_member is not None
     try:
@@ -801,18 +833,39 @@ def _verify_ple_bundle(archive: zipfile.ZipFile, names: list[str], checks: list[
         )
         checks.append(_ok('lateral_cost_bounds', cost_msg) if cost_ok else _fail('lateral_cost_bounds', 'blocking', cost_msg))
 
+    for sheet_key, col_kws, max_b in (
+        ('ShearWalls', ('line_load', 'load_plf', 'reaction'), 1e7),
+        ('Diaphragm', ('unit_shear', 'shear'), 1e6),
+        ('Chords', ('force', 'chord'), 1e7),
+        ('Convergence', ('max_unit_shear', 'key_reaction', 'shear', 'reaction'), 1e7),
+        ('DeckZones', ('g_prime', 'capacity', 'area', 'cost'), 1e9),
+        ('ChordSchedule', ('length', 'cost'), 1e9),
+        ('Piers', ('width', 'thickness', 'top_z', 'k_kip'), 1e7),
+    ):
+        if sheet_key in lat_sheets:
+            ok_s, msg_s = _check_numeric_sheet_bounds(lat_sheets[sheet_key], sheet_key, col_kws, max_b)
+            checks.append(_ok(f'lateral_{sheet_key.lower()}_bounds', msg_s) if ok_s else _fail(f'lateral_{sheet_key.lower()}_bounds', 'blocking', msg_s))
+
+    reg_sheets: dict[str, list[list[Any]]] | None = None
     reg_member = _find_zip_member(names, 'constraint_register.xlsx')
     if reg_member is None:
         checks.append(_fail('constraint_register', 'blocking', 'ZIP is missing constraint_register.xlsx.'))
     else:
         try:
             reg_sheets, reg_issues = _extract_xlsx_sheets(archive.read(reg_member), 'constraint_register.xlsx')
+            reg_hygiene = _check_register_hygiene(reg_sheets)
             max_rows = max((_nontrivial_register_rows(rows) for rows in reg_sheets.values()), default=0)
             if reg_issues:
                 checks.append(_fail(
                     'constraint_register',
                     'blocking',
                     'constraint_register.xlsx errors: ' + '; '.join(reg_issues[:5]),
+                ))
+            elif reg_hygiene:
+                checks.append(_fail(
+                    'constraint_register',
+                    'blocking',
+                    'constraint_register.xlsx hygiene error(s): ' + '; '.join(reg_hygiene[:5]),
                 ))
             elif max_rows < _MIN_REGISTER_ROWS:
                 checks.append(_fail(
@@ -832,6 +885,7 @@ def _verify_ple_bundle(archive: zipfile.ZipFile, names: list[str], checks: list[
         except Exception as exc:
             checks.append(_fail('constraint_register', 'blocking', f'Could not parse constraint_register.xlsx: {exc}'))
 
+    dxf_bytes: bytes | None = None
     dxf_member = _find_zip_member(names, 'diaphragm_plan.dxf')
     if dxf_member is None:
         checks.append(_fail('diaphragm_plan_dxf', 'blocking', 'ZIP is missing diaphragm_plan.dxf.'))
@@ -842,6 +896,17 @@ def _verify_ple_bundle(archive: zipfile.ZipFile, names: list[str], checks: list[
             checks.append(_fail('diaphragm_plan_dxf', 'blocking', f'diaphragm_plan.dxf is missing or a stub ({len(dxf_bytes)} bytes).'))
         else:
             checks.append(_ok('diaphragm_plan_dxf', 'diaphragm_plan.dxf is present and non-stub.', measured=float(len(dxf_bytes))))
+
+    if root is not None:
+        parity_issues = _check_template_parity(root, lat_sheets, reg_sheets, dxf_bytes)
+        if parity_issues:
+            checks.append(_fail(
+                'template_schema_parity',
+                'blocking',
+                'Template schema/layer parity failure(s): ' + '; '.join(parity_issues[:5]),
+            ))
+        elif (root / 'templates').is_dir():
+            checks.append(_ok('template_schema_parity', 'Submitted bundle matches templates/ sheets, headings, and DXF layers.'))
 
     pdf_member = _find_zip_member(names, 'calculations.pdf')
     if pdf_member is None:
@@ -916,7 +981,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
                             expected=1.0,
                         )
                     )
-                    return _verify_ple_bundle(archive, names, checks)
+                    return _verify_ple_bundle(archive, names, checks, root=root)
                 checks.append(
                     _fail(
                         'archive_readable',

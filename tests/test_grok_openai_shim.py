@@ -201,3 +201,132 @@ def test_call_grok_retries_transient_failure_and_blocks_claude(
     assert "claude" not in model_arg
     assert result == '{"content": "ok"}'
     assert usage["total_tokens"] == 15
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_names", "expected_args"),
+    [
+        (
+            [{"name": "bash", "arguments": {"cmd": "ls"}}, {"name": "read_file", "args": {"path": "a.txt"}}],
+            ["bash", "read_file"],
+            ['{"cmd": "ls"}', '{"path": "a.txt"}'],
+        ),
+        (
+            {"tool_calls": {"name": "bash", "arguments": {"cmd": "pwd"}}},
+            ["bash"],
+            ['{"cmd": "pwd"}'],
+        ),
+        (
+            {"name": "pin_invariant", "args": {"key": "qz", "value": "30"}},
+            ["pin_invariant"],
+            ['{"key": "qz", "value": "30"}'],
+        ),
+        (
+            {"function": {"name": "bash", "arguments": '{"cmd": "date"}'}},
+            ["bash"],
+            ['{"cmd": "date"}'],
+        ),
+        (
+            {"tool_calls": [{"function": {"name": "verify", "args": {"ok": True}}}]},
+            ["verify"],
+            ['{"ok": true}'],
+        ),
+        (
+            {"content": "done"},
+            [],
+            [],
+        ),
+    ],
+)
+def test_rc_e_normalize_tool_calls_shapes(
+    payload: Any,
+    expected_names: list[str],
+    expected_args: list[str],
+) -> None:
+    tcs = shim._normalize_tool_calls(payload)
+    assert [tc["function"]["name"] for tc in tcs] == expected_names
+    assert [tc["function"]["arguments"] for tc in tcs] == expected_args
+    assert [tc["index"] for tc in tcs] == list(range(len(expected_names)))
+    for tc in tcs:
+        assert tc["id"].startswith("call_")
+        assert tc["type"] == "function"
+
+
+def test_rc_e_handler_one_shot_json_repair_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def _fake_call_grok(
+        prompt: str,
+        model: str,
+        workspace_dir: Any = tmp_path,
+        max_attempts: int = 2,
+    ) -> tuple[str, dict[str, int]]:
+        calls.append({"prompt": prompt, "model": model, "max_attempts": max_attempts})
+        if len(calls) == 1:
+            return (
+                "I will inspect the files using bash now.",
+                {"prompt_tokens": 100, "completion_tokens": 12, "total_tokens": 112},
+            )
+        return (
+            '{"name": "bash", "args": {"cmd": "ls -la"}}',
+            {"prompt_tokens": 140, "completion_tokens": 18, "total_tokens": 158},
+        )
+
+    monkeypatch.setattr(shim, "EMPTY_WS", str(tmp_path))
+    monkeypatch.setattr(shim, "API_KEY", "test-key")
+    monkeypatch.setattr(shim, "_call_grok", _fake_call_grok)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), shim.Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        payload = {
+            "model": "grok-4.7-low",
+            "stream": False,
+            "tools": [{"type": "function", "function": {"name": "bash", "description": "Run cmd", "parameters": {}}}],
+            "messages": [{"role": "user", "content": "List workspace files."}],
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": "Bearer test-key", "Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+
+        assert len(calls) == 2
+        assert calls[1]["max_attempts"] == 1
+        assert "not valid tool-call JSON" in calls[1]["prompt"]
+        assert "I will inspect the files using bash now." in calls[1]["prompt"]
+        assert body["choices"][0]["finish_reason"] == "tool_calls"
+        assert body["choices"][0]["message"]["content"] == ""
+        tc = body["choices"][0]["message"]["tool_calls"][0]
+        assert tc["function"]["name"] == "bash"
+        assert json.loads(tc["function"]["arguments"]) == {"cmd": "ls -la"}
+        assert body["usage"]["prompt_tokens"] == 240
+        assert body["usage"]["completion_tokens"] == 30
+        assert body["usage"]["total_tokens"] == 270
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_call_grok_timeout_error_is_concise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess as sp
+
+    def _raise_timeout(*args: Any, **kwargs: Any) -> Any:
+        raise sp.TimeoutExpired(cmd=["cursor-agent", "-p", "SECRET_HUGE_PROMPT"], timeout=300)
+
+    monkeypatch.setattr(shim, "TIMEOUT_SEC", 300)
+    monkeypatch.setattr(shim.subprocess, "run", _raise_timeout)
+    monkeypatch.setattr(shim.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="cursor-agent timed out after 300s") as exc_info:
+        shim._call_grok("hello", "grok-4.7-low", workspace_dir=tmp_path, max_attempts=2)
+    assert "SECRET_HUGE_PROMPT" not in str(exc_info.value)
