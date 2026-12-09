@@ -58,7 +58,25 @@ From `docs/PLE_V28_HILLCLIMB_PLAN.md` (`google-research-ple/runs/colab-gemma4-*`
 
 ---
 
-## 4. Medal-Tier Iteration Roadmap (Toward Jan 5 Submission)
+## 4. Gate 1 Verification (`MAX_TURNS=16`, `grok-4.7-low`, `scripts/grok_openai_shim.py`)
+
+**Date:** 2026-12-09 (UTC `2026-12-09T19:05Z` – `19:10Z`)  
+**Staged Entry:** `/tmp/ple-local-entry` (`scripts/prep_local_entry.py --model grok-4.7-low --max-turns 16`)  
+**Shim Fix:** Versioned [`scripts/grok_openai_shim.py`](../scripts/grok_openai_shim.py) + [`tests/test_grok_openai_shim.py`](../tests/test_grok_openai_shim.py): preserves `image_url` / `input_image` multimodal content parts by decoding base64 attachments into `<workspace>/_shim_images/` and emitting explicit `[image_url path=...]` inspection markers, retains `system` + initial `user` task prompt across `>14`-message turns, clarifies remote container tool-bridge semantics (`--mode ask` never blocks JSON `tool_calls`), and retries transient `cursor-agent` disconnects.
+
+### 4.1 Harbor Gate 1 Runs (`$0.00 CU`, Rootless Podman Shim)
+
+| Run / Task | `score` | `status` | Wall Time | Turns | Tokens (`in` / `cache` / `out`) | Submission & Verifier Diagnostics |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `wave4-ple-v28-g1-wind-roof` / `wind-diaphragm-shear` | `0.000` | `ok` | `1347 s` | `16/16` | `321,391` / `368,256` / `60,686` | `parse_ok=True`, `parse_errors=[]`; full `submission.zip` (`33,488 B`) with `lateral_schedule.xlsx` + `constraint_register.xlsx` (`rows_filed=14`, `matched=['R014','R015','R016','R050']`, `recall_hard=0.0909`, `precision=0.2857` vs `v2.5` `rows_filed=0`); `mean_p=0.0`, `feasible_all_scenarios=False`. |
+| `wave4-ple-v28-g1-wind-roof` / `roof-deck-design` | **`0.057143`** | `ok` | `596 s` | `16/16` | `277,268` / `413,568` / `27,771` | **`+33%` vs `v2.5` (`0.042857`, 100 turns):** `parse_ok=True`, `parse_errors=[]`, `mean_p=0.142857`, `combined_score=0.008163`, `register_filed=7`, `register_wrong=0`, `register_precision=1.0` (`cost=inf`, `feasible_all_scenarios=False`); `submission.zip` (`~19 KB`, XLSX + DXF + register). |
+| `wave4-ple-v28-g1-mep` / `data-hall-mep-routing` | `0.000` | `ok` | `214 s` | `2/16` | `24,640` / `29,312` / `1,568` | Pre-prompt-hardening run: `tools=[]` on turns 1–2 (`cursor-agent --mode ask` refused container writes), then transient `cursor-agent rc=1` (`Connection lost` to `agentn.global.api5.cursor.sh`); `ERR_NO_SUBMISSION`. Hardened prompt + 2x retry landed in `scripts/grok_openai_shim.py`. |
+
+**2-Task Gate 1 Mean (`wind-diaphragm-shear` + `roof-deck-design`):** **`0.028571`** (`0.029`), `100%` `parse_ok=True` with zero `ERR_NO_SUBMISSION` on both structural tasks at `MAX_TURNS=16`.
+
+---
+
+## 5. Medal-Tier Iteration Roadmap (Toward Jan 5 Submission)
 
 1. **Gate 1 — Text-First & Vision-Capable Local 3-Check Gate (`$0.00 CU`):**
    - Run `wind-diaphragm-shear` and `roof-deck-design` (PDF/CSV/XLSX-heavy tasks) at `MAX_TURNS=16` via `grok-4.7-low` + `/tmp/podman-docker-shim` to measure `v2.8` (`7f469f5`) `G=0 -> G=1` lift on `DesignBasis` pinning, finite-cost validation, and register completeness.
