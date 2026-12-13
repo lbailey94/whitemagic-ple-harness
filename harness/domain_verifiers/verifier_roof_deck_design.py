@@ -59,10 +59,10 @@ TASK_SPEC = {
         "Applying composite concrete-filled floor-deck strength or diaphragm values to a bare roof deck",
         "Using an SDI diaphragm allowable shear from a fastener and sidelap pattern that is not the pattern actually specified",
         "Checking gravity bending only and omitting roof live-load deflection (L/240) and net wind-uplift attachment (0.6W versus 0.6D)",
-        "Reporting gross C&C wind uplift qh(GCp - GCpi) in CalcSummary.uplift_demand_psf (and adding dead-load counterweight 0.6*D or 0.9*D to capacity) instead of reporting NET uplift demand max(0, gross_uplift - dead_factor * (deck_sw + roofing_dl)) (excluding suspended MEP) against fastener capacity",
-        "Setting CalcSummary.governing_scenario to a gravity scenario (S01..S04) when a lateral shear (S05..S08, S10) or uplift (S09) scenario has the highest demand/capacity ratio (max(gravity_DCR, shear_DCR, uplift_DCR) across S01..S10)",
-        "Omitting resolved obstruction grid/coordinate positions (matching every location in Drifts), ground snow load (p_g), or Risk Category from design_basis.md",
-        "Omitting satisfied governing requirements from constraint_register.xlsx (every omitted satisfied requirement forfeits credit for its entire family; cover all 6 domains up to the 150-row cap while keeping 1 document/row, <=3 clauses, <=8 numbers, and zero superseded docs)",
+        "Reporting gross C&C wind uplift qh(GCp - GCpi) in CalcSummary.uplift_demand_psf (and adding dead-load counterweight 0.6*D or 0.9*D to capacity, or reporting identical raw C&C pressures across different deck gages) instead of reporting per-gage NET uplift demand max(0, gross_uplift - dead_factor * (deck_sw + roofing_dl)) (excluding suspended MEP) against fastener capacity",
+        "Setting CalcSummary.governing_scenario to a gravity scenario (S01..S04) when a lateral shear (S05..S08, S10) or uplift (S09) scenario has the highest demand/capacity ratio, or copying a non-overlapping obstruction's peak snow drift into another zone's gravity_demand_psf so gravity falsely masks shear/uplift",
+        "Omitting resolved obstruction grid/coordinate positions (including both the resolved IFC face coordinate and nominal integer grid coordinate when a Drifts face has a fractional offset), ground snow load (p_g), or Risk Category from design_basis.md",
+        "Omitting satisfied governing requirements from constraint_register.xlsx (every omitted satisfied requirement forfeits credit for its entire family; cover per-gage self-weights, net uplift counterweight math, bare-deck construction load, web crippling/bearing/bending/pull-over, catalog diaphragm Sn/G', opening framing, named drift obstructions, and precedence/superseded exclusions up to the 150-row cap while keeping 1 document/row, <=3 clauses, <=8 numbers, and zero superseded docs)",
     ],
 }
 
@@ -606,15 +606,29 @@ _COMPREHENSIVE_REGISTER_DOMAINS: tuple[tuple[str, tuple[re.Pattern[str], ...]], 
         "footprint/framing/joist-spacing/openings",
         (
             re.compile(
-                r"(?i)\b(?:26K\d+|36G\b|joist[^\n]{0,30}(?:spacing|span|schedule|o\.c\.)|girder[^\n]{0,30}(?:schedule|span)|o\.c\.|footprint|\d+\s*ft\s*[x×]\s*\d+\s*ft|framing)\b"
+                r"(?i)\b(?:26K\d+|36G\b|joist[^\n]{0,30}(?:spacing|span|schedule|o\.c\.)|girder[^\n]{0,30}(?:schedule|span)|o\.c\.)\b"
             ),
-            re.compile(r"(?i)\b(?:opening|penetration|cutout|RO-\d+|curb)\b"),
+            re.compile(r"(?i)\b(?:footprint|\d+\s*ft\s*[x×]\s*\d+\s*ft)\b"),
+            re.compile(r"(?i)\b(?:RO-\d+|OP-\d+|no\s+deck\s+over\s+openings|opening\s+(?:framing|coord\w*|dimension\w*|schedule))\b"),
         ),
     ),
     (
-        "gravity/live/dead loads",
+        "document precedence & superseded rev exclusions",
         (
-            re.compile(r"(?i)\b(?:dead\s+load|collateral|roofing|self-?weight)\b"),
+            re.compile(r"(?i)\b(?:precedence|governs\s+over|replacing\s+earlier)\b"),
+            re.compile(r"(?i)\b(?:superseded|prior\s+rev\w*|obsolete|withdrawn)\b"),
+        ),
+    ),
+    (
+        "gravity/live/dead loads & per-gage deck self-weights",
+        (
+            re.compile(r"(?i)\b(?:dead\s+load|collateral|roofing)\b"),
+            re.compile(
+                r"(?i)(?!.*\bexcluding\s+deck\s+self-?weight\b)"
+                r"(?=.*\b(?:self-?weight|deck\s+(?:dead\s+)?weight)\b)"
+                r"(?=.*\d+(?:\.\d+)?\s*psf)"
+                r"(?=.*(?:\b\d+\s*(?:ga|gage|gauge)\b|\bgages?\b))"
+            ),
             re.compile(r"(?i)\b(?:live\s+load|\bLr\b|\bLo\b|gravity)\b"),
         ),
     ),
@@ -623,13 +637,16 @@ _COMPREHENSIVE_REGISTER_DOMAINS: tuple[tuple[str, tuple[re.Pattern[str], ...]], 
         (
             re.compile(r"(?i)\b(?:ground\s+snow|\bp_?g\b|\bp_?f\b|flat\s+roof\s+snow)\b"),
             re.compile(r"(?i)\b(?:drift|surcharge|parapet|fetch|clear\s+height|obstruction)\b"),
+            re.compile(
+                r"(?i)(?:\b(?:MEP-PH-\d+|SCR-[NSEW]|RTU-\d+)\b|\bobstruction\b[^\n]{0,50}(?:x\s*=|y\s*=|\.\.|rect|coord|band|width|length))"
+            ),
         ),
     ),
     (
         "wind C&C uplift & net dead counterweight",
         (
             re.compile(r"(?i)\b(?:uplift|c\s*&\s*c|component\w*|qh|q_h|gcp|gcpi|edge\s+zone)\b"),
-            re.compile(r"(?i)\b(?:counterweight|dead\s+load\s+resistance|excluded\s+from\s+uplift|0\.[69])\b"),
+            re.compile(r"(?i)\b(?:counterweight|minus\s+0\.[69]|subtract\w*[^\n]{0,30}(?:0\.[69]|dead)|net[^\n]{0,25}(?:minus|-)\s*0\.[69])\b"),
         ),
     ),
     (
@@ -642,8 +659,10 @@ _COMPREHENSIVE_REGISTER_DOMAINS: tuple[tuple[str, tuple[re.Pattern[str], ...]], 
     (
         "diaphragm shear/stiffness/deflection/classification",
         (
-            re.compile(r"(?i)\b(?:diaphragm|shear|sn\b|plf)\b"),
-            re.compile(r"(?i)\b(?:stiffness|g_prime|semi-?rigid|flexible|classification|deflection)\b|g'"),
+            re.compile(r"(?i)\b(?:diaphragm\s+(?:shear|strength|allowable|nominal)|\bs_?n\b|ddm04)\b"),
+            re.compile(r"(?i)\b(?:plf|lb/ft)\b"),
+            re.compile(r"(?i)(?:\bg_?prime\b|\bg'|diaphragm\s+stiffness)"),
+            re.compile(r"(?i)\b(?:semi-?rigid|flexible|classification|diaphragm\s+deflection)\b"),
         ),
     ),
     (
@@ -656,7 +675,10 @@ _COMPREHENSIVE_REGISTER_DOMAINS: tuple[tuple[str, tuple[re.Pattern[str], ...]], 
     (
         "deck catalog bending/web-crippling/bearing/pull-over",
         (
-            re.compile(r"(?i)\b(?:bearing|end\s+reaction|web\s+crippling|pull-?over|bending|flexur\w*|allowable.*load)\b"),
+            re.compile(r"(?i)\b(?:web\s+crippling|crippling)\b"),
+            re.compile(r"(?i)\b(?:bearing|end\s+reaction)\b"),
+            re.compile(r"(?i)\b(?:bending|flexur\w*|moment|section\s+modulus|allowable.*gravity)\b"),
+            re.compile(r"(?i)\b(?:pull-?over|p_?nov|fastener.*strength)\b"),
         ),
     ),
     (
@@ -667,10 +689,10 @@ _COMPREHENSIVE_REGISTER_DOMAINS: tuple[tuple[str, tuple[re.Pattern[str], ...]], 
         ),
     ),
     (
-        "deflection limits L/240 & construction",
+        "deflection limits L/240 & bare-deck construction load",
         (
             re.compile(r"(?i)\b(?:l\s*/\s*240|span\s*/\s*240|deflect\w*)\b"),
-            re.compile(r"(?i)\b(?:construction|bare\s+deck|0\.75\s*in)\b"),
+            re.compile(r"(?i)\b(?:construction|bare[\s-]+deck|concentrated\s+(?:point\s+)?load|point\s+load)\b"),
         ),
     ),
     (
@@ -709,7 +731,87 @@ def _parse_finite_float(value: Any) -> float | None:
     return None
 
 
-def _calc_summary_dcr_checks(deck_sheets: dict[str, list[list[Any]]]) -> tuple[list[CheckResult], list[str]]:
+def _extract_gage_self_weights(
+    deck_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]] | None,
+    md_text: str | None,
+) -> dict[int, float]:
+    """Extract per-gage deck self-weight (psf) from design_basis.md and constraint_register.xlsx."""
+    gage_sw: dict[int, float] = {}
+    par_re = re.compile(
+        r"(?i)(\d+(?:\.\d+)?(?:\s*,\s*(?:or\s+|and\s+)?\d+(?:\.\d+)?)+)\s*psf\s+(?:for|on)\s+(\d+(?:\s*,\s*(?:or\s+|and\s+)?\d+)+)\s*(?:ga|gage|gauge)\b"
+    )
+    pair_re = re.compile(
+        r"(?i)(?<![,\d])\b(\d+(?:\.\d+)?)\s*psf\s+(?:for|on)\s+(\d+)\s*(?:ga|gage|gauge)\b"
+    )
+
+    def _scan_text(text: str) -> None:
+        for m_par in par_re.finditer(text):
+            weights = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", m_par.group(1))]
+            gages = [int(x) for x in re.findall(r"\d+", m_par.group(2))]
+            if len(weights) == len(gages) and all(0.5 <= wt <= 10.0 for wt in weights):
+                for ga, wt in zip(gages, weights):
+                    gage_sw.setdefault(ga, wt)
+        for m_sw in pair_re.finditer(text):
+            wt = float(m_sw.group(1))
+            if 0.5 <= wt <= 10.0:
+                gage_sw.setdefault(int(m_sw.group(2)), wt)
+
+    if md_text:
+        md_plain = md_text.replace("`", "").replace("**", "")
+        for sent in re.split(r"\n|(?<!\d)\.(?!\d)\s+", md_plain):
+            if not re.search(r"(?i)(?:self-?weight|deck\s+(?:dead\s+)?weight|deck_sw|dead\s+load)", sent):
+                continue
+            if re.search(r"(?i)\b(?:capacit\w*|allowable|uplift|gravity\s+limit)\b", sent):
+                continue
+            _scan_text(sent)
+    if reg_sheets:
+        for rows in reg_sheets.values():
+            for row in rows[1:]:
+                txt = " ".join(str(c) for c in row if c is not None)
+                if not txt or not re.search(r"(?i)(?:self-?weight|deck\s+(?:dead\s+)?weight|deck_sw)", txt):
+                    continue
+                if re.search(r"(?i)\bexcluding\s+deck\s+self-?weight\b", txt):
+                    continue
+                _scan_text(txt)
+    return gage_sw
+
+
+def _extract_zone_gages(deck_sheets: dict[str, list[list[Any]]]) -> dict[str, set[int]]:
+    """Map each zone_id from Zones sheet to its declared deck gage(s)."""
+    zone_gages: dict[str, set[int]] = {}
+    zones_rows = deck_sheets.get("Zones") or []
+    if len(zones_rows) < 2:
+        return zone_gages
+    headers = [_norm_header(h) for h in zones_rows[0]]
+    col_idx = {h: i for i, h in enumerate(headers) if h}
+    zid_col = col_idx.get("zone_id", col_idx.get("zone"))
+    gage_col = col_idx.get("gage", col_idx.get("gauge"))
+    type_col = col_idx.get("deck_type", col_idx.get("type"))
+    if zid_col is None:
+        return zone_gages
+    for row in zones_rows[1:]:
+        if zid_col >= len(row) or row[zid_col] in (None, ""):
+            continue
+        zid = str(row[zid_col]).strip()
+        g_int: int | None = None
+        if gage_col is not None and gage_col < len(row):
+            gv = _parse_finite_float(row[gage_col])
+            if gv is not None:
+                g_int = int(round(gv))
+        if g_int is None and type_col is not None and type_col < len(row) and row[type_col] is not None:
+            m_ga = re.search(r"(?:[A-Za-z])(\d{2})\b", str(row[type_col]))
+            if m_ga:
+                g_int = int(m_ga.group(1))
+        if g_int is not None:
+            zone_gages.setdefault(zid, set()).add(g_int)
+    return zone_gages
+
+
+def _calc_summary_dcr_checks(
+    deck_sheets: dict[str, list[list[Any]]],
+    reachable_grav_by_zone: dict[str, float] | None = None,
+) -> tuple[list[CheckResult], list[str]]:
     """Verify CalcSummary zone DCRs <= 1.0 and governing_scenario matches max mode DCR."""
     rows = deck_sheets.get("CalcSummary")
     if not rows or len(rows) < 2:
@@ -741,6 +843,7 @@ def _calc_summary_dcr_checks(deck_sheets: dict[str, list[list[Any]]]) -> tuple[l
             else f"R{r_idx}"
         )
         mode_dcrs: dict[str, float] = {}
+        mode_vals: dict[str, tuple[float, float]] = {}
         for mode, d_col, c_col in mode_cols:
             d_val = _parse_finite_float(row[d_col]) if d_col < len(row) else None
             c_val = _parse_finite_float(row[c_col]) if c_col < len(row) else None
@@ -752,6 +855,7 @@ def _calc_summary_dcr_checks(deck_sheets: dict[str, list[list[Any]]]) -> tuple[l
                 continue
             dcr = d_val / c_val
             mode_dcrs[mode] = dcr
+            mode_vals[mode] = (d_val, c_val)
             if dcr > 1.0 + 1e-4:
                 overstress_hits.append(
                     f"{zone_label} {mode} DCR={dcr:.3f} > 1.0 (demand={d_val:g}, capacity={c_val:g})"
@@ -764,13 +868,29 @@ def _calc_summary_dcr_checks(deck_sheets: dict[str, list[list[Any]]]) -> tuple[l
                 scen_code = f"S{int(match.group(1)):02d}"
                 declared_mode = _SCENARIO_MODE.get(scen_code)
                 if declared_mode in mode_dcrs:
-                    best_mode, best_dcr = max(mode_dcrs.items(), key=lambda kv: kv[1])
-                    declared_dcr = mode_dcrs[declared_mode]
+                    effective_dcrs = dict(mode_dcrs)
+                    reach_note = ""
+                    if (
+                        declared_mode == "gravity"
+                        and reachable_grav_by_zone is not None
+                        and zone_label in reachable_grav_by_zone
+                        and "gravity" in mode_vals
+                    ):
+                        g_dem, g_cap = mode_vals["gravity"]
+                        g_reach = reachable_grav_by_zone[zone_label]
+                        if g_dem > g_reach + 2.0 and g_cap > 0.0:
+                            reach_dcr = g_reach / g_cap
+                            if reach_dcr < effective_dcrs["gravity"]:
+                                effective_dcrs["gravity"] = reach_dcr
+                                reach_note = f" (reachable gravity <= {g_reach:.2f} psf -> DCR <= {reach_dcr:.3f})"
+                    best_mode, best_dcr = max(effective_dcrs.items(), key=lambda kv: kv[1])
+                    declared_dcr = effective_dcrs[declared_mode]
                     if best_mode != declared_mode and best_dcr > declared_dcr + 0.02:
-                        dcr_summary = ", ".join(f"{m}_dcr={v:.3f}" for m, v in sorted(mode_dcrs.items()))
+                        dcr_summary = ", ".join(f"{m}_dcr={v:.3f}" for m, v in sorted(effective_dcrs.items()))
                         gov_hits.append(
                             f"{zone_label} declares governing_scenario={scen_code} "
-                            f"({declared_mode}_dcr={declared_dcr:.3f}) but {best_mode} governs ({dcr_summary})"
+                            f"({declared_mode}_dcr={mode_dcrs[declared_mode]:.3f}{reach_note}) "
+                            f"but {best_mode} governs ({dcr_summary})"
                         )
 
     checks: list[CheckResult] = []
@@ -812,40 +932,59 @@ def _calc_summary_dcr_checks(deck_sheets: dict[str, list[list[Any]]]) -> tuple[l
 def _net_uplift_convention_issues(
     deck_sheets: dict[str, list[list[Any]]],
     md_text: str | None,
+    reg_sheets: dict[str, list[list[Any]]] | None = None,
 ) -> list[str]:
-    """Detect gross-uplift-as-demand and dead-load-added-to-capacity anti-patterns."""
+    """Detect gross-uplift-as-demand, per-gage counterweight omission, and capacity anti-patterns."""
     issues: list[str] = []
-    uplift_demands: list[float] = []
+    zone_uplifts: list[tuple[str, float]] = []
     calc_rows = deck_sheets.get("CalcSummary") or []
     if len(calc_rows) >= 2:
         headers = [_norm_header(h) for h in calc_rows[0]]
         if "uplift_demand_psf" in headers:
             u_col = headers.index("uplift_demand_psf")
-            for row in calc_rows[1:]:
+            z_col = headers.index("zone_id") if "zone_id" in headers else (headers.index("zone") if "zone" in headers else None)
+            for r_idx, row in enumerate(calc_rows[1:], start=2):
                 if u_col < len(row):
                     val = _parse_finite_float(row[u_col])
                     if val is not None:
-                        uplift_demands.append(val)
+                        zid = (
+                            str(row[z_col]).strip()
+                            if z_col is not None and z_col < len(row) and row[z_col] not in (None, "")
+                            else f"R{r_idx}"
+                        )
+                        zone_uplifts.append((zid, val))
                         if val < 0.0 or val > _MAX_ROOF_PSF:
                             issues.append(
                                 f"CalcSummary uplift_demand_psf={val:g} outside plausible net bounds [0, {_MAX_ROOF_PSF:g}] psf"
                             )
                             break
 
-    if not md_text:
+    uplift_demands = [val for _, val in zone_uplifts]
+    if not md_text and not reg_sheets:
         return issues
 
-    sentences = re.split(r"\n|(?<!\d)\.(?!\d)\s+", md_text)
+    sentences = re.split(r"\n|(?<!\d)\.(?!\d)\s+", md_text or "")
     gross_vals: set[float] = set()
+    raw_cc_vals: set[float] = set()
     net_vals: set[float] = set()
     has_positive_dead = False
+    qh_val: float | None = None
 
     basis_rows = deck_sheets.get("DesignBasis") or []
     for row in basis_rows:
-        if len(row) >= 2 and any(tok in str(row[0] or "").upper() for tok in ("DECK_SW", "ROOFING_DL", "DEAD")):
+        if len(row) >= 2 and row[0] is not None:
+            key_u = str(row[0]).strip().upper()
             d_val = _parse_finite_float(row[1])
-            if d_val is not None and d_val > 0.0:
-                has_positive_dead = True
+            if d_val is not None:
+                if d_val > 0.0 and any(tok in key_u for tok in ("DECK_SW", "ROOFING_DL", "DEAD")):
+                    has_positive_dead = True
+                if key_u in ("QH_PSF", "QH") and d_val > 0.0:
+                    qh_val = d_val
+
+    if qh_val is None and md_text:
+        m_qh = re.search(r"(?i)\bq_?h\s*(?:=|:|is)?\s*(\d+(?:\.\d+)?)\s*psf\b", md_text)
+        if m_qh:
+            qh_val = float(m_qh.group(1))
 
     cap_plus_dl_re = re.compile(
         r"(?i)(?:uplift|fastener|attachment|effective|allowable)[^\n.;]{0,60}capacity[^\n.;]{0,60}(?:\+|plus|with|add(?:s|ed|ing)?)\s*(?:0\.[69]\s*\*?\s*(?:D\b|DL\b|dead)|dead\s+load|counterweight)"
@@ -872,8 +1011,10 @@ def _net_uplift_convention_issues(
         r"(?i)net\s+(?:wind\s+)?uplift[^\n.;=]{0,30}(?:of|=|:)\s*[-−]?(\d+(?:\.\d+)?)\s*(?:psf)?"
     )
     dead_cw_re = re.compile(
-        r"(?i)(?:0\.[69]\s*\*?\s*(?:D\b|DL\b|dead(?:\s+load)?)|dead\s+(?:load|counterweight))\s*(?:=|is|:)?\s*(\d+(?:\.\d+)?)"
+        r"(?i)(?:0\.[69]\s*\*?\s*(?:D\b|DL\b|dead(?:\s+load)?|\([^)\n;]{1,40}\))|dead\s+(?:load|counterweight))\s*(?:=|is|:)?\s*(\d+(?:\.\d+)?)"
     )
+    roof_dl_re = re.compile(r"(?i)(\d+(?:\.\d+)?)\s*psf\s*(?:roofing|membrane)")
+    gcp_hdr_re = re.compile(r"(?i)(?:GC_?p\s*[-−]\s*GC_?pi|table\s*6-?2|c\s*&\s*c\s+(?:design\s+)?uplift)")
 
     cap_anti_flagged = False
     raw_anti_flagged = False
@@ -908,18 +1049,96 @@ def _net_uplift_convention_issues(
             g_num = round(float(m_g.group(1)), 4)
             if g_num not in net_vals:
                 gross_vals.add(g_num)
+                raw_cc_vals.add(g_num)
         for m_d in dead_cw_re.finditer(sent):
             if float(m_d.group(1)) > 0.0:
                 has_positive_dead = True
+        for m_r in roof_dl_re.finditer(sent):
+            if float(m_r.group(1)) > 0.0:
+                has_positive_dead = True
 
-    if gross_vals and uplift_demands and (has_positive_dead or (net_vals and min(net_vals) < max(gross_vals))):
-        for u_val in uplift_demands:
-            if u_val > 0.0 and any(abs(u_val - g_val) <= 0.05 for g_val in gross_vals) and not any(
-                abs(u_val - n_val) <= 0.05 for n_val in net_vals
-            ):
+        m_gcp = gcp_hdr_re.search(sent)
+        if m_gcp:
+            tail = sent[m_gcp.start():]
+            if qh_val is not None:
+                for m_c in re.finditer(r"(?<![A-Za-z0-9_.])[-−]?(\d+\.\d{1,3})(?!\s*psf\b)", tail):
+                    coeff = float(m_c.group(1))
+                    if 0.5 <= coeff <= 6.0:
+                        raw_cc_vals.add(round(qh_val * coeff, 4))
+            for m_p in re.finditer(r"(?<![A-Za-z0-9_.])[-−]?(\d+(?:\.\d+)?)\s*psf\b", tail):
+                prefix = tail[max(0, m_p.start() - 30) : m_p.start()]
+                if re.search(r"(?i)net\s+(?:wind\s+)?uplift\s*(?:=|is|of|:)\s*$", prefix):
+                    continue
+                p_val = round(float(m_p.group(1)), 4)
+                if p_val > 5.0:
+                    raw_cc_vals.add(p_val)
+
+    if reg_sheets:
+        for rows in reg_sheets.values():
+            for row in rows[1:]:
+                txt = " ".join(str(c).strip() for c in row if c is not None and str(c).strip() != "")
+                if not txt:
+                    continue
+                if re.search(r"(?i)(?:dead\s+load\s+factor|roofing\s+membrane|collateral\s+dead)", txt):
+                    if re.search(r"\b(?:0\.[69]|[1-9]\d*(?:\.\d+)?\s*psf)\b", txt):
+                        has_positive_dead = True
+                if gcp_hdr_re.search(txt) and not re.search(r"(?i)\b(?:minus|subtract|counterweight)\b", txt):
+                    if qh_val is not None:
+                        for m_c in re.finditer(r"(?<![A-Za-z0-9_.])[-−]?(\d+\.\d{1,3})(?!\s*psf\b)", txt):
+                            coeff = float(m_c.group(1))
+                            if 0.5 <= coeff <= 6.0:
+                                raw_cc_vals.add(round(qh_val * coeff, 4))
+                    for m_p in re.finditer(r"(?<![A-Za-z0-9_.])[-−]?(\d+(?:\.\d+)?)\s*psf\b", txt):
+                        p_val = round(float(m_p.group(1)), 4)
+                        if p_val > 5.0:
+                            raw_cc_vals.add(p_val)
+
+    gage_sw = _extract_gage_self_weights(deck_sheets, reg_sheets, md_text)
+    if any(wt > 0.0 for wt in gage_sw.values()):
+        has_positive_dead = True
+
+    distinct_net_vals = {
+        nv for nv in net_vals if not any(abs(nv - rv) <= 0.25 for rv in raw_cc_vals)
+    }
+
+    if raw_cc_vals and zone_uplifts and (has_positive_dead or (distinct_net_vals and min(distinct_net_vals) < max(raw_cc_vals))):
+        bad_zones: list[str] = []
+        for zid, u_val in zone_uplifts:
+            if u_val <= 0.0:
+                continue
+            matched_raw = next((rv for rv in sorted(raw_cc_vals) if abs(u_val - rv) <= 0.25), None)
+            if matched_raw is not None and not any(abs(u_val - nv) <= 0.05 for nv in distinct_net_vals):
+                bad_zones.append(f"{zid}={u_val:g} psf (matches raw {matched_raw:g} psf)")
+        if bad_zones:
+            issues.append(
+                "CalcSummary.uplift_demand_psf matches unreduced qh*|GCp-GCpi| / raw C&C wind pressure "
+                "instead of net uplift demand (gross - dead counterweight): " + ", ".join(bad_zones[:5])
+            )
+
+    zone_gages = _extract_zone_gages(deck_sheets)
+    single_gage_zones = [
+        (zid, next(iter(zone_gages[zid])), u_val)
+        for zid, u_val in zone_uplifts
+        if u_val > 0.0 and len(zone_gages.get(zid, set())) == 1
+    ]
+    reported_dup_pairs = False
+    for i in range(len(single_gage_zones)):
+        if reported_dup_pairs:
+            break
+        z1, g1, u1 = single_gage_zones[i]
+        for j in range(i + 1, len(single_gage_zones)):
+            z2, g2, u2 = single_gage_zones[j]
+            if g1 == g2 or abs(u1 - u2) > 0.05:
+                continue
+            matches_raw = any(abs(u1 - rv) <= 0.25 for rv in raw_cc_vals)
+            diff_sw = g1 in gage_sw and g2 in gage_sw and abs(gage_sw[g1] - gage_sw[g2]) > 0.05
+            if matches_raw or diff_sw:
                 issues.append(
-                    f"CalcSummary.uplift_demand_psf ({u_val:g} psf) matches unreduced gross uplift instead of net uplift demand (gross - dead counterweight)"
+                    f"Zones {z1} ({g1} ga) and {z2} ({g2} ga) have different deck gages/self-weights "
+                    f"yet report identical CalcSummary.uplift_demand_psf={u1:g} psf "
+                    "(omitting per-gage 0.9*D / 0.6*D counterweight subtraction)"
                 )
+                reported_dup_pairs = True
                 break
     return issues
 
@@ -928,14 +1147,22 @@ def _narrative_completeness_issues(
     deck_sheets: dict[str, list[list[Any]]],
     md_text: str,
 ) -> list[str]:
-    """Verify design_basis.md documents Drifts obstruction positions, ground snow p_g, and Risk Category."""
+    """Verify design_basis.md documents Drifts obstruction positions (and nominal grid for fractional faces), ground snow p_g, and Risk Category."""
     issues: list[str] = []
     drift_rows = deck_sheets.get("Drifts") or []
+    footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text)
+    edge_vals: set[float] = {0.0}
+    if footprint is not None:
+        edge_vals.add(footprint[0])
+        edge_vals.add(footprint[1])
+
     if len(drift_rows) >= 2:
         headers = [_norm_header(h) for h in drift_rows[0]]
         loc_col = next((i for i, h in enumerate(headers) if h in ("location", "location_id")), None)
+        bf_col = next((i for i, h in enumerate(headers) if h == "band_from_ft"), None)
         if loc_col is not None:
             seen_locs: list[str] = []
+            loc_frac_pairs: dict[str, list[tuple[float, int]]] = {}
             for row in drift_rows[1:]:
                 if loc_col >= len(row) or row[loc_col] is None:
                     continue
@@ -944,6 +1171,21 @@ def _narrative_completeness_issues(
                     continue
                 if loc not in seen_locs:
                     seen_locs.append(loc)
+                if bf_col is not None and bf_col < len(row):
+                    bf = _parse_finite_float(row[bf_col])
+                    if bf is not None:
+                        nom_int = int(round(bf))
+                        frac = abs(bf - nom_int)
+                        if 0.05 <= frac <= 0.50:
+                            if loc.upper() == "PARAPET" and any(
+                                abs(bf - ev) <= 1.0
+                                and re.search(rf"(?<![\d.]){int(round(ev))}(?:\.0+)?(?![\d])", md_text)
+                                for ev in edge_vals
+                            ):
+                                continue
+                            pair = (bf, nom_int)
+                            if pair not in loc_frac_pairs.setdefault(loc, []):
+                                loc_frac_pairs[loc].append(pair)
             other_loc_pats = {
                 loc: [
                     re.compile(rf"(?<![A-Za-z0-9_]){re.escape(other)}(?![A-Za-z0-9_])", re.IGNORECASE)
@@ -954,6 +1196,7 @@ def _narrative_completeness_issues(
             }
             missing_locs: list[str] = []
             unpositioned_locs: list[str] = []
+            missing_grid_locs: list[str] = []
             for loc in seen_locs:
                 pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(loc)}(?![A-Za-z0-9_])", re.IGNORECASE)
                 matches = list(pat.finditer(md_text))
@@ -961,9 +1204,11 @@ def _narrative_completeness_issues(
                     missing_locs.append(loc)
                     continue
                 has_pos = False
+                req_pairs = loc_frac_pairs.get(loc, [])
+                has_resolved_and_nominal = not req_pairs
                 for m in matches:
                     w_start = max(0, m.start() - 100)
-                    w_end = min(len(md_text), m.end() + 180)
+                    w_end = min(len(md_text), m.end() + 220)
                     # Stop at blank lines or table/list/heading boundaries to avoid borrowing a neighbor's coordinates.
                     line_start = md_text.rfind("\n", 0, m.start()) + 1
                     line_end_idx = md_text.find("\n", m.end())
@@ -991,9 +1236,25 @@ def _narrative_completeness_issues(
                     window = md_text[w_start:w_end]
                     if _POS_COORD_RE.search(window):
                         has_pos = True
-                        break
+                        if req_pairs:
+                            win_nums = [float(x) for x in re.findall(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_])", window)]
+                            all_pairs_ok = True
+                            for bf, nom_int in req_pairs:
+                                has_bf = any(abs(vn - bf) <= 0.02 for vn in win_nums)
+                                has_nom = bool(re.search(rf"(?<![\d.]){nom_int}(?:\.0+)?(?![\d])", window))
+                                if not (has_bf and has_nom):
+                                    all_pairs_ok = False
+                                    break
+                            if all_pairs_ok:
+                                has_resolved_and_nominal = True
+                                break
+                        else:
+                            break
                 if not has_pos:
                     unpositioned_locs.append(loc)
+                elif not has_resolved_and_nominal:
+                    pair_desc = ", ".join(f"{bf:g} ft / grid {nom_int} ft" for bf, nom_int in req_pairs)
+                    missing_grid_locs.append(f"{loc} ({pair_desc})")
             if missing_locs:
                 issues.append(
                     "design_basis.md omits Drifts location(s): " + ", ".join(missing_locs)
@@ -1002,6 +1263,11 @@ def _narrative_completeness_issues(
                 issues.append(
                     "design_basis.md lacks resolved grid/coordinate/ft position near Drifts location(s): "
                     + ", ".join(unpositioned_locs)
+                )
+            if missing_grid_locs:
+                issues.append(
+                    "design_basis.md must document both resolved fractional face coordinate and nominal integer grid/line ft coordinate near Drifts location(s): "
+                    + "; ".join(missing_grid_locs)
                 )
 
     basis_rows = deck_sheets.get("DesignBasis") or []
@@ -1462,18 +1728,18 @@ def _parse_obstruction_bounds(
     return None
 
 
-def _zones_vs_drifts_gravity_issues(
+def _zones_vs_drifts_gravity_analysis(
     deck_sheets: dict[str, list[list[Any]]],
     reg_sheets: dict[str, list[list[Any]]],
     md_text: str | None,
-) -> list[str]:
-    """Cross-reference Drifts bands, DesignBasis PF_PSF, Zones rects, and CalcSummary gravity_capacity_psf."""
+) -> tuple[list[str], dict[str, float]]:
+    """Cross-reference Drifts bands, DesignBasis PF_PSF, Zones rects, and CalcSummary gravity_demand/capacity."""
     rects, _ = _parse_zone_rects(deck_sheets)
     drift_rows = deck_sheets.get("Drifts") or []
     calc_rows = deck_sheets.get("CalcSummary") or []
     basis_rows = deck_sheets.get("DesignBasis") or []
     if not rects or len(drift_rows) < 2 or len(calc_rows) < 2 or not basis_rows:
-        return []
+        return [], {}
 
     basis_map: dict[str, float] = {}
     for row in basis_rows:
@@ -1483,30 +1749,23 @@ def _zones_vs_drifts_gravity_issues(
                 basis_map[str(row[0]).strip().upper()] = v
     pf_psf = basis_map.get("PF_PSF")
     if pf_psf is None:
-        return []
+        return [], {}
 
     # Determine collateral dead load and per-gage self-weight
     collateral_dl = basis_map.get("COLLATERAL_DL_PSF") or basis_map.get("DEAD_LOAD_PSF")
     if collateral_dl is None and "ROOFING_DL_PSF" in basis_map:
         collateral_dl = basis_map["ROOFING_DL_PSF"] + basis_map.get("MEP_DL_PSF", 0.0)
     if collateral_dl is None and md_text:
-        m_col = re.search(r"(?i)collateral\s+dead\s+load\s*(?:=|is|of|:)?\s*(\d+(?:\.\d+)?)\s*psf", md_text)
+        md_plain = md_text.replace("`", "").replace("**", "")
+        m_col = re.search(r"(?i)collateral\s+dead\s+load\s*(?:=|is|of|:)?\s*(\d+(?:\.\d+)?)\s*psf", md_plain)
         if m_col:
             collateral_dl = float(m_col.group(1))
     if collateral_dl is None:
         collateral_dl = 0.0
 
-    gage_sw: dict[int, float] = {}
-    if md_text:
-        for m_sw in re.finditer(r"(?i)(\d+(?:\.\d+)?)\s*psf\s+for\s+(\d+)\s*(?:ga|gage|gauge)", md_text):
-            gage_sw[int(m_sw.group(2))] = float(m_sw.group(1))
-    for rows in reg_sheets.values():
-        for row in rows[1:]:
-            txt = " ".join(str(c) for c in row if c is not None)
-            m_rsw = re.search(r"(?i)(\d+(?:\.\d+)?)\s*psf[^\n]{0,40}(\d+)\s*(?:ga|gage|gauge)\s+self-?weight", txt)
-            if m_rsw:
-                gage_sw.setdefault(int(m_rsw.group(2)), float(m_rsw.group(1)))
+    gage_sw = _extract_gage_self_weights(deck_sheets, reg_sheets, md_text)
     default_sw = basis_map.get("DECK_SW_PSF", 0.0)
+    lr_psf = basis_map.get("LR_PSF", 20.0)
 
     # Parse CalcSummary gravity capacities and demands per zone_id
     c_headers = [_norm_header(h) for h in calc_rows[0]]
@@ -1515,7 +1774,7 @@ def _zones_vs_drifts_gravity_issues(
     cap_col = c_idx.get("gravity_capacity_psf")
     dem_col = c_idx.get("gravity_demand_psf")
     if cz_col is None or cap_col is None:
-        return []
+        return [], {}
     calc_by_zone: dict[str, tuple[float, float | None]] = {}
     for row in calc_rows[1:]:
         if cz_col >= len(row) or row[cz_col] in (None, ""):
@@ -1534,13 +1793,24 @@ def _zones_vs_drifts_gravity_issues(
     bf_col = d_idx.get("band_from_ft")
     bt_col = d_idx.get("band_to_ft")
     if None in (loc_col, face_col, peak_col, bf_col, bt_col):
-        return []
+        return [], {}
 
     footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text)
     max_zx = footprint[0] if footprint else max(r["x1"] for r in rects)
     max_zy = footprint[1] if footprint else max(r["y1"] for r in rects)
     min_zx = 0.0 if footprint else min(r["x0"] for r in rects)
     min_zy = 0.0 if footprint else min(r["y0"] for r in rects)
+
+    max_surcharge_by_zone: dict[str, float] = {zid: 0.0 for zid in calc_by_zone}
+    max_dl_by_zone: dict[str, float] = {}
+    for r in rects:
+        zid = r["zone_id"]
+        if zid in calc_by_zone:
+            sw = gage_sw.get(r["gage"], default_sw) if r["gage"] is not None else default_sw
+            if sw == 0.0 and not gage_sw and "DECK_SW_PSF" not in basis_map:
+                sw = 3.0
+            dl = collateral_dl + sw
+            max_dl_by_zone[zid] = max(max_dl_by_zone.get(zid, dl), dl)
 
     issues: list[str] = []
     for row in drift_rows[1:]:
@@ -1561,19 +1831,42 @@ def _zones_vs_drifts_gravity_issues(
             obs_bounds = _parse_obstruction_bounds(md_text, loc)
         else:
             obs_bounds = None
-        if obs_bounds is None:
-            continue
-        ox0_b, oy0_b, ox1_b, oy1_b = obs_bounds
-        if face in ("W", "E"):
-            dx0, dx1 = min(bf, bt), max(bf, bt)
-            dy0, dy1 = oy0_b, oy1_b
-        else:
-            dx0, dx1 = ox0_b, ox1_b
-            dy0, dy1 = min(bf, bt), max(bf, bt)
 
+        if obs_bounds is not None:
+            ox0_b, oy0_b, ox1_b, oy1_b = obs_bounds
+            if face in ("W", "E"):
+                dx0, dx1 = min(bf, bt), max(bf, bt)
+                dy0, dy1 = oy0_b, oy1_b
+            else:
+                dx0, dx1 = ox0_b, ox1_b
+                dy0, dy1 = min(bf, bt), max(bf, bt)
+            ub_dx0, ub_dx1, ub_dy0, ub_dy1 = dx0, dx1, dy0, dy1
+        else:
+            if face in ("W", "E"):
+                ub_dx0, ub_dx1, ub_dy0, ub_dy1 = min(bf, bt), max(bf, bt), min_zy, max_zy
+            else:
+                ub_dx0, ub_dx1, ub_dy0, ub_dy1 = min_zx, max_zx, min(bf, bt), max(bf, bt)
+
+        denom = bf - bt
         for r in rects:
             zid = r["zone_id"]
             if zid not in calc_by_zone:
+                continue
+            # Conservative upper bound on reachable drift surcharge for this zone
+            uox0 = max(r["x0"], ub_dx0)
+            uox1 = min(r["x1"], ub_dx1)
+            uoy0 = max(r["y0"], ub_dy0)
+            uoy1 = min(r["y1"], ub_dy1)
+            if uox0 < uox1 - 1e-6 and uoy0 < uoy1 - 1e-6:
+                if abs(denom) <= 1e-9:
+                    ut_max = 1.0
+                elif face in ("W", "E"):
+                    ut_max = max(0.0, min(1.0, max((uox0 - bt) / denom, (uox1 - bt) / denom)))
+                else:
+                    ut_max = max(0.0, min(1.0, max((uoy0 - bt) / denom, (uoy1 - bt) / denom)))
+                max_surcharge_by_zone[zid] = max(max_surcharge_by_zone[zid], peak * ut_max)
+
+            if obs_bounds is None:
                 continue
             ox0 = max(r["x0"], dx0)
             ox1 = min(r["x1"], dx1)
@@ -1581,7 +1874,6 @@ def _zones_vs_drifts_gravity_issues(
             oy1 = min(r["y1"], dy1)
             if ox0 >= ox1 - 1e-6 or oy0 >= oy1 - 1e-6:
                 continue
-            denom = bf - bt
             if abs(denom) <= 1e-9:
                 t_max = 1.0
             elif face in ("W", "E"):
@@ -1602,8 +1894,28 @@ def _zones_vs_drifts_gravity_issues(
                     f"Zone {zid} overlaps {loc} ({face}) drift band with local PF+DL+drift={local_demand:.2f} psf "
                     f"> CalcSummary.gravity_demand_psf={grav_dem:g} psf"
                 )
-            if len(issues) >= 5:
-                return issues
+
+    reachable_grav_by_zone: dict[str, float] = {}
+    for zid, (grav_cap, grav_dem) in calc_by_zone.items():
+        if zid not in max_dl_by_zone:
+            continue
+        max_reach = max_dl_by_zone[zid] + max(lr_psf, pf_psf + max_surcharge_by_zone[zid])
+        reachable_grav_by_zone[zid] = max_reach
+        if grav_dem is not None and grav_dem > max_reach + 2.0:
+            issues.append(
+                f"Zone {zid} CalcSummary.gravity_demand_psf={grav_dem:g} psf exceeds its spatially reachable "
+                f"gravity demand <= {max_reach:.2f} psf (likely copied from non-overlapping drift obstruction)"
+            )
+
+    return issues[:5], reachable_grav_by_zone
+
+
+def _zones_vs_drifts_gravity_issues(
+    deck_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]],
+    md_text: str | None,
+) -> list[str]:
+    issues, _ = _zones_vs_drifts_gravity_analysis(deck_sheets, reg_sheets, md_text)
     return issues
 
 
@@ -2048,10 +2360,6 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     else:
         checks.append(CheckResult("deck_design_finite", True, "info", "deck_design.xlsx values are finite with zero formula errors.", 1.0, 1.0))
 
-    dcr_checks, dcr_errors = _calc_summary_dcr_checks(deck_sheets)
-    checks.extend(dcr_checks)
-    errors.extend(dcr_errors)
-
     if "Drifts" in deck_sheets and len(deck_sheets["Drifts"]) >= 3:
         drift_rows = deck_sheets["Drifts"][1:]
         norm_rows = {
@@ -2146,7 +2454,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             checks.append(_fail("constraint_register", "critical", f"Could not parse constraint_register.xlsx: {exc}", 0.0, 1.0))
             errors.append("invalid_constraint_register")
 
-    uplift_issues = _net_uplift_convention_issues(deck_sheets, md_text)
+    uplift_issues = _net_uplift_convention_issues(deck_sheets, md_text, reg_sheets=reg_sheets_parsed)
     calc_summary_rows = deck_sheets.get("CalcSummary") or []
     calc_summary_headers = [_norm_header(h) for h in calc_summary_rows[0]] if calc_summary_rows else []
     if uplift_issues:
@@ -2209,7 +2517,9 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
 
-    drift_grav_issues = _zones_vs_drifts_gravity_issues(deck_sheets, reg_sheets_parsed, md_text)
+    drift_grav_issues, reachable_grav_by_zone = _zones_vs_drifts_gravity_analysis(
+        deck_sheets, reg_sheets_parsed, md_text
+    )
     if drift_grav_issues:
         checks.append(_fail(
             "zones_vs_drifts_gravity",
@@ -2219,6 +2529,12 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
         errors.append("zones_drift_gravity_overload")
+
+    dcr_checks, dcr_errors = _calc_summary_dcr_checks(
+        deck_sheets, reachable_grav_by_zone=reachable_grav_by_zone
+    )
+    checks.extend(dcr_checks)
+    errors.extend(dcr_errors)
 
     reg_zone_issues = _register_and_zones_consistency_issues(reg_sheets_parsed, deck_sheets, md_text)
     if reg_zone_issues:

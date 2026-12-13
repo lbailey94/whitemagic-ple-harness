@@ -44,6 +44,9 @@ TASK_SPEC: dict[str, Any] = {
         "Letting CHW velocity leave the 2–8 ft/s band or feeder drop exceed the stated percent limit while still accepting the route",
         "Accepting IfcFlowSegment or IfcFlowFitting geometry whose routed length is zero, or a named CRAH consumer the route never reaches",
         "Accepting a non-finite clearance, tray width, voltage, circular-mil area, airflow, or velocity band",
+        "Leaving same-service tee or elbow segments untrimmed at centerline intersections so their 3D solids overlap (> 2 mm) in a hard clash",
+        "Routing overhead MEP segments or sprinklers below the TIA-942 clear_height minimum (< 2600 mm above finished floor; under-floor z_max <= 0 is exempt)",
+        "Stacking overhead MEP runs with overlapping XY footprints and < 300 mm vertical access headroom (ANSI/TIA-569-B / TIA-942 tray_stack_headroom)",
     ],
 }
 
@@ -370,18 +373,31 @@ def check_chw_pipe_velocity(
     )
 
 
-_ROUTED_TYPES = {
+_SEGMENT_TYPES = {
     "IFCFLOWSEGMENT",
     "IFCPIPESEGMENT",
     "IFCDUCTSEGMENT",
     "IFCCABLECARRIERSEGMENT",
+    "IFCCABLESEGMENT",
+}
+_ROUTED_TYPES = _SEGMENT_TYPES | {
     "IFCFLOWFITTING",
     "IFCPIPEFITTING",
     "IFCDUCTFITTING",
     "IFCCABLECARRIERFITTING",
 }
+_SPRINKLER_TYPES = {"IFCFIRESUPPRESSIONTERMINAL"}
 _CONSUMER_TYPES = {"IFCFLOWTERMINAL", "IFCENERGYCONVERSIONDEVICE"}
 _PROXIMITY_MM = 1500.0
+_IDENTITY_ROT: tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+] = (
+    (1.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0),
+    (0.0, 0.0, 1.0),
+)
 
 
 def _split_top_args(body: str) -> list[str]:
@@ -436,6 +452,48 @@ def _surface_unreached(ids: list[str]) -> list[str]:
     return sorted(ids, key=lambda s: (0 if s.upper().startswith("CRAH") else 1, s))
 
 
+def _parse_ifc_length_scale_mm(raw: str) -> float:
+    if re.search(
+        r"IFCSIUNIT\s*\([^)]*(?:'LENGTHUNIT'|\.LENGTHUNIT\.)\s*,\s*\$\s*,\s*\.METRE\.",
+        raw,
+        re.I,
+    ):
+        return 1000.0
+    if re.search(
+        r"IFCSIUNIT\s*\([^)]*(?:'LENGTHUNIT'|\.LENGTHUNIT\.)\s*,\s*\.CENTI\.",
+        raw,
+        re.I,
+    ):
+        return 10.0
+    return 1.0
+
+
+def _parse_ifc_entities(raw: str) -> dict[int, tuple[str, str]]:
+    entities: dict[int, tuple[str, str]] = {}
+    for match in re.finditer(
+        r"#(\d+)\s*=\s*(IFC[A-Z0-9_]+)\s*\(([^;]*?)\)\s*;", raw, re.I | re.S
+    ):
+        entities[int(match.group(1))] = (match.group(2).upper(), match.group(3))
+    return entities
+
+
+def _ifc_ref(token: str) -> int | None:
+    s = token.strip()
+    if s.startswith("#") and s[1:].isdigit():
+        return int(s[1:])
+    return None
+
+
+def _ifc_name(args: list[str], eid: int) -> str:
+    if len(args) >= 3:
+        raw_name = args[2].strip()
+        if raw_name.startswith("'") and raw_name.endswith("'") and len(raw_name) >= 2:
+            cleaned = raw_name[1:-1].strip()
+            if cleaned:
+                return cleaned
+    return f"#{eid}"
+
+
 def check_routed_ifc_text(text: str) -> CheckResult:
     """Require IfcFlowSegment/IfcFlowFitting length > 0 and reached consumers.
 
@@ -443,17 +501,8 @@ def check_routed_ifc_text(text: str) -> CheckResult:
     and does not propose coordinates, a target length, or a route.
     """
     raw = text or ""
-    scale = 1.0
-    if re.search(r"IFCSIUNIT\s*\([^)]*'LENGTHUNIT'\s*,\s*\$\s*,\s*\.METRE\.", raw, re.I):
-        scale = 1000.0
-    elif re.search(r"IFCSIUNIT\s*\([^)]*'LENGTHUNIT'\s*,\s*\.CENTI\.", raw, re.I):
-        scale = 10.0
-
-    entities: dict[int, tuple[str, str]] = {}
-    for match in re.finditer(
-        r"#(\d+)\s*=\s*(IFC[A-Z0-9_]+)\s*\(([^;]*?)\)\s*;", raw, re.I | re.S
-    ):
-        entities[int(match.group(1))] = (match.group(2).upper(), match.group(3))
+    scale = _parse_ifc_length_scale_mm(raw)
+    entities = _parse_ifc_entities(raw)
 
     def _point(pid: int) -> tuple[float, float, float] | None:
         ent = entities.get(pid)
@@ -615,6 +664,514 @@ def check_routed_ifc_text(text: str) -> CheckResult:
     )
 
 
+@dataclass(frozen=True)
+class _IfcElementAABB:
+    eid: int
+    ifc_type: str
+    name: str
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    z_min: float
+    z_max: float
+
+
+_Vec3 = tuple[float, float, float]
+_Mat3 = tuple[_Vec3, _Vec3, _Vec3]
+_AABB6 = tuple[float, float, float, float, float, float]
+
+
+def _vec_dot(a: _Vec3, b: _Vec3) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _vec_cross(a: _Vec3, b: _Vec3) -> _Vec3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _vec_norm(v: _Vec3) -> _Vec3 | None:
+    mag = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if mag <= 1e-12:
+        return None
+    return (v[0] / mag, v[1] / mag, v[2] / mag)
+
+
+def _mat_mul_vec(m: _Mat3, v: _Vec3) -> _Vec3:
+    return (_vec_dot(m[0], v), _vec_dot(m[1], v), _vec_dot(m[2], v))
+
+
+def _mat_mul(a: _Mat3, b: _Mat3) -> _Mat3:
+    b_cols = (
+        (b[0][0], b[1][0], b[2][0]),
+        (b[0][1], b[1][1], b[2][1]),
+        (b[0][2], b[1][2], b[2][2]),
+    )
+    return (
+        (_vec_dot(a[0], b_cols[0]), _vec_dot(a[0], b_cols[1]), _vec_dot(a[0], b_cols[2])),
+        (_vec_dot(a[1], b_cols[0]), _vec_dot(a[1], b_cols[1]), _vec_dot(a[1], b_cols[2])),
+        (_vec_dot(a[2], b_cols[0]), _vec_dot(a[2], b_cols[1]), _vec_dot(a[2], b_cols[2])),
+    )
+
+
+def _basis_from_axes(z_dir: _Vec3 | None, x_ref: _Vec3 | None) -> _Mat3:
+    z = (_vec_norm(z_dir) if z_dir is not None else None) or (0.0, 0.0, 1.0)
+    ref = x_ref
+    if ref is None:
+        ref = (0.0, 1.0, 0.0) if abs(_vec_dot((1.0, 0.0, 0.0), z)) > 0.999 else (1.0, 0.0, 0.0)
+    proj = _vec_dot(ref, z)
+    x = _vec_norm((ref[0] - proj * z[0], ref[1] - proj * z[1], ref[2] - proj * z[2]))
+    if x is None:
+        fallback = (0.0, 1.0, 0.0) if abs(z[0]) > 0.9 else (1.0, 0.0, 0.0)
+        proj_fb = _vec_dot(fallback, z)
+        x = _vec_norm(
+            (fallback[0] - proj_fb * z[0], fallback[1] - proj_fb * z[1], fallback[2] - proj_fb * z[2])
+        ) or (1.0, 0.0, 0.0)
+    y = _vec_norm(_vec_cross(z, x)) or (0.0, 1.0, 0.0)
+    return (
+        (x[0], y[0], z[0]),
+        (x[1], y[1], z[1]),
+        (x[2], y[2], z[2]),
+    )
+
+
+def _aabb_union(a: _AABB6 | None, b: _AABB6 | None) -> _AABB6 | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return (
+        min(a[0], b[0]),
+        max(a[1], b[1]),
+        min(a[2], b[2]),
+        max(a[3], b[3]),
+        min(a[4], b[4]),
+        max(a[5], b[5]),
+    )
+
+
+def _aabb_from_points(pts: list[_Vec3]) -> _AABB6 | None:
+    if not pts:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    zs = [p[2] for p in pts]
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+
+def _extract_ifc_3d_aabbs(
+    text: str,
+) -> tuple[list[_IfcElementAABB], list[_IfcElementAABB]]:
+    """Parse world-space 3D AABBs (mm) for routed MEP segments and sprinklers."""
+    raw = text or ""
+    scale = _parse_ifc_length_scale_mm(raw)
+    entities = _parse_ifc_entities(raw)
+
+    def _point(pid: int | None) -> _Vec3 | None:
+        if pid is None:
+            return None
+        ent = entities.get(pid)
+        if not ent or ent[0] != "IFCCARTESIANPOINT":
+            return None
+        nums = [n * scale for n in _finite_floats(ent[1])]
+        if len(nums) >= 2:
+            return (nums[0], nums[1], nums[2] if len(nums) > 2 else 0.0)
+        return None
+
+    def _direction(did: int | None) -> _Vec3 | None:
+        if did is None:
+            return None
+        ent = entities.get(did)
+        if not ent or ent[0] != "IFCDIRECTION":
+            return None
+        nums = _finite_floats(ent[1])
+        if len(nums) >= 2:
+            return (nums[0], nums[1], nums[2] if len(nums) > 2 else 0.0)
+        return None
+
+    def _axis2_3d(aid: int | None) -> tuple[_Vec3, _Mat3]:
+        if aid is None:
+            return ((0.0, 0.0, 0.0), _IDENTITY_ROT)
+        ent = entities.get(aid)
+        if not ent or not ent[0].startswith("IFCAXIS2PLACEMENT"):
+            return ((0.0, 0.0, 0.0), _IDENTITY_ROT)
+        args = _split_top_args(ent[1])
+        loc = (_point(_ifc_ref(args[0])) if args else None) or (0.0, 0.0, 0.0)
+        if ent[0] == "IFCAXIS2PLACEMENT2D":
+            ref2 = _direction(_ifc_ref(args[1])) if len(args) >= 2 else None
+            if ref2 is not None:
+                norm2 = math.hypot(ref2[0], ref2[1])
+                if norm2 > 1e-12:
+                    ux, uy = ref2[0] / norm2, ref2[1] / norm2
+                    return (loc, ((ux, -uy, 0.0), (uy, ux, 0.0), (0.0, 0.0, 1.0)))
+            return (loc, _IDENTITY_ROT)
+        z_dir = _direction(_ifc_ref(args[1])) if len(args) >= 2 else None
+        x_ref = _direction(_ifc_ref(args[2])) if len(args) >= 3 else None
+        return (loc, _basis_from_axes(z_dir, x_ref))
+
+    def _axis2_2d(aid: int | None) -> tuple[float, float, float, float]:
+        if aid is None:
+            return (0.0, 0.0, 1.0, 0.0)
+        ent = entities.get(aid)
+        if not ent or ent[0] != "IFCAXIS2PLACEMENT2D":
+            return (0.0, 0.0, 1.0, 0.0)
+        args = _split_top_args(ent[1])
+        pt = (_point(_ifc_ref(args[0])) if args else None) or (0.0, 0.0, 0.0)
+        ref = _direction(_ifc_ref(args[1])) if len(args) >= 2 else None
+        if ref is not None:
+            norm = math.hypot(ref[0], ref[1])
+            if norm > 1e-12:
+                return (pt[0], pt[1], ref[0] / norm, ref[1] / norm)
+        return (pt[0], pt[1], 1.0, 0.0)
+
+    def _local_placement(pid: int | None, depth: int = 0) -> tuple[_Vec3, _Mat3]:
+        if pid is None or depth > 16 or pid not in entities:
+            return ((0.0, 0.0, 0.0), _IDENTITY_ROT)
+        tp, body = entities[pid]
+        if tp != "IFCLOCALPLACEMENT":
+            return ((0.0, 0.0, 0.0), _IDENTITY_ROT)
+        args = _split_top_args(body)
+        parent_o, parent_r = (
+            _local_placement(_ifc_ref(args[0]), depth + 1)
+            if args
+            else ((0.0, 0.0, 0.0), _IDENTITY_ROT)
+        )
+        rel_o, rel_r = _axis2_3d(_ifc_ref(args[1])) if len(args) >= 2 else ((0.0, 0.0, 0.0), _IDENTITY_ROT)
+        return (_add_pts(parent_o, _mat_mul_vec(parent_r, rel_o)), _mat_mul(parent_r, rel_r))
+
+    def _apply_2d(pos2d: tuple[float, float, float, float], x: float, y: float) -> _Vec3:
+        cx, cy, ux, uy = pos2d
+        return (cx + x * ux - y * uy, cy + x * uy + y * ux, 0.0)
+
+    def _item_aabb(iid: int | None, elem_o: _Vec3, elem_r: _Mat3, depth: int = 0) -> _AABB6 | None:
+        if iid is None or depth > 8 or iid not in entities:
+            return None
+        tp, body = entities[iid]
+        args = _split_top_args(body)
+        if tp == "IFCEXTRUDEDAREASOLID" and len(args) >= 4:
+            depth_vals = _finite_floats(args[3])
+            if not depth_vals or depth_vals[0] <= 0.0:
+                return None
+            ext_depth = depth_vals[0] * scale
+            prof_id = _ifc_ref(args[0])
+            if prof_id is None or prof_id not in entities:
+                return None
+            prof_tp, prof_body = entities[prof_id]
+            prof_args = _split_top_args(prof_body)
+            solid_o, solid_r = _axis2_3d(_ifc_ref(args[1]))
+            total_o = _add_pts(elem_o, _mat_mul_vec(elem_r, solid_o))
+            total_r = _mat_mul(elem_r, solid_r)
+            ed_raw = _direction(_ifc_ref(args[2]))
+            ed = (_vec_norm(ed_raw) if ed_raw is not None else None) or (0.0, 0.0, 1.0)
+            ext_vec: _Vec3 = (ed[0] * ext_depth, ed[1] * ext_depth, ed[2] * ext_depth)
+
+            if prof_tp in {"IFCRECTANGLEPROFILEDEF", "IFCRECTANGLEHOLLOWPROFILEDEF"} and len(prof_args) >= 5:
+                x_vals = _finite_floats(prof_args[3])
+                y_vals = _finite_floats(prof_args[4])
+                if not x_vals or not y_vals or x_vals[0] <= 0.0 or y_vals[0] <= 0.0:
+                    return None
+                hx = 0.5 * x_vals[0] * scale
+                hy = 0.5 * y_vals[0] * scale
+                pos2d = _axis2_2d(_ifc_ref(prof_args[2]))
+                base_pts = [
+                    _apply_2d(pos2d, -hx, -hy),
+                    _apply_2d(pos2d, hx, -hy),
+                    _apply_2d(pos2d, hx, hy),
+                    _apply_2d(pos2d, -hx, hy),
+                ]
+                world_pts = [
+                    _add_pts(total_o, _mat_mul_vec(total_r, pt))
+                    for bpt in base_pts
+                    for pt in (bpt, _add_pts(bpt, ext_vec))
+                ]
+                return _aabb_from_points(world_pts)
+
+            if prof_tp in {"IFCCIRCLEPROFILEDEF", "IFCCIRCLEHOLLOWPROFILEDEF"} and len(prof_args) >= 4:
+                r_vals = _finite_floats(prof_args[3])
+                if not r_vals or r_vals[0] <= 0.0:
+                    return None
+                radius = r_vals[0] * scale
+                pos2d = _axis2_2d(_ifc_ref(prof_args[2]))
+                c0 = _apply_2d(pos2d, 0.0, 0.0)
+                p0 = _add_pts(total_o, _mat_mul_vec(total_r, c0))
+                p1 = _add_pts(total_o, _mat_mul_vec(total_r, _add_pts(c0, ext_vec)))
+                normal = _mat_mul_vec(total_r, (0.0, 0.0, 1.0))
+                ext_x = radius * math.sqrt(max(0.0, 1.0 - normal[0] * normal[0]))
+                ext_y = radius * math.sqrt(max(0.0, 1.0 - normal[1] * normal[1]))
+                ext_z = radius * math.sqrt(max(0.0, 1.0 - normal[2] * normal[2]))
+                return (
+                    min(p0[0], p1[0]) - ext_x,
+                    max(p0[0], p1[0]) + ext_x,
+                    min(p0[1], p1[1]) - ext_y,
+                    max(p0[1], p1[1]) + ext_y,
+                    min(p0[2], p1[2]) - ext_z,
+                    max(p0[2], p1[2]) + ext_z,
+                )
+
+            if prof_tp == "IFCARBITRARYCLOSEDPROFILEDEF" and len(prof_args) >= 3:
+                curve_id = _ifc_ref(prof_args[2])
+                if curve_id is not None and curve_id in entities and entities[curve_id][0] == "IFCPOLYLINE":
+                    poly_pts = [
+                        pt
+                        for pid_str in re.findall(r"#(\d+)", entities[curve_id][1])
+                        if (pt := _point(int(pid_str))) is not None
+                    ]
+                    if len(poly_pts) >= 3:
+                        world_pts = [
+                            _add_pts(total_o, _mat_mul_vec(total_r, pt))
+                            for bpt in poly_pts
+                            for pt in (bpt, _add_pts(bpt, ext_vec))
+                        ]
+                        return _aabb_from_points(world_pts)
+            return None
+
+        if tp == "IFCSWEPTDISKSOLID" and len(args) >= 2:
+            r_vals = _finite_floats(args[1])
+            dir_id = _ifc_ref(args[0])
+            if r_vals and r_vals[0] > 0.0 and dir_id is not None and dir_id in entities:
+                if entities[dir_id][0] == "IFCPOLYLINE":
+                    radius = r_vals[0] * scale
+                    pts = [
+                        _add_pts(elem_o, _mat_mul_vec(elem_r, pt))
+                        for pid_str in re.findall(r"#(\d+)", entities[dir_id][1])
+                        if (pt := _point(int(pid_str))) is not None
+                    ]
+                    box = _aabb_from_points(pts)
+                    if box is not None:
+                        return (
+                            box[0] - radius,
+                            box[1] + radius,
+                            box[2] - radius,
+                            box[3] + radius,
+                            box[4] - radius,
+                            box[5] + radius,
+                        )
+            return None
+
+        if tp in {"IFCBOOLEANCLIPPINGRESULT", "IFCBOOLEANRESULT"} and len(args) >= 2:
+            return _item_aabb(_ifc_ref(args[1]), elem_o, elem_r, depth + 1)
+
+        if tp == "IFCMAPPEDITEM" and len(args) >= 2:
+            src_id = _ifc_ref(args[0])
+            if src_id is not None and src_id in entities and entities[src_id][0] == "IFCREPRESENTATIONMAP":
+                src_args = _split_top_args(entities[src_id][1])
+                map_o, map_r = _axis2_3d(_ifc_ref(src_args[0])) if src_args else ((0.0, 0.0, 0.0), _IDENTITY_ROT)
+                rep_id = _ifc_ref(src_args[1]) if len(src_args) >= 2 else None
+                if rep_id is not None and rep_id in entities and entities[rep_id][0] == "IFCSHAPEREPRESENTATION":
+                    rep_args = _split_top_args(entities[rep_id][1])
+                    items = rep_args[3] if len(rep_args) >= 4 else entities[rep_id][1]
+                    combined: _AABB6 | None = None
+                    sub_o = _add_pts(elem_o, _mat_mul_vec(elem_r, map_o))
+                    sub_r = _mat_mul(elem_r, map_r)
+                    for item_str in re.findall(r"#(\d+)", items):
+                        combined = _aabb_union(combined, _item_aabb(int(item_str), sub_o, sub_r, depth + 1))
+                    return combined
+            return None
+
+        return None
+
+    segments: list[_IfcElementAABB] = []
+    sprinklers: list[_IfcElementAABB] = []
+    for eid, (tp, body) in entities.items():
+        if tp not in _SEGMENT_TYPES and tp not in _SPRINKLER_TYPES:
+            continue
+        args = _split_top_args(body)
+        if len(args) < 7:
+            continue
+        shape_id = _ifc_ref(args[6])
+        if shape_id is None or shape_id not in entities or entities[shape_id][0] != "IFCPRODUCTDEFINITIONSHAPE":
+            continue
+        elem_o, elem_r = _local_placement(_ifc_ref(args[5]))
+        box: _AABB6 | None = None
+        for rep_str in re.findall(r"#(\d+)", entities[shape_id][1]):
+            rep = entities.get(int(rep_str))
+            if not rep or rep[0] != "IFCSHAPEREPRESENTATION":
+                continue
+            rep_args = _split_top_args(rep[1])
+            items = rep_args[3] if len(rep_args) >= 4 else rep[1]
+            for item_str in re.findall(r"#(\d+)", items):
+                box = _aabb_union(box, _item_aabb(int(item_str), elem_o, elem_r))
+        if box is None:
+            continue
+        rec = _IfcElementAABB(
+            eid=eid,
+            ifc_type=tp,
+            name=_ifc_name(args, eid),
+            x_min=box[0],
+            x_max=box[1],
+            y_min=box[2],
+            y_max=box[3],
+            z_min=box[4],
+            z_max=box[5],
+        )
+        if tp in _SEGMENT_TYPES:
+            segments.append(rec)
+        else:
+            sprinklers.append(rec)
+    return segments, sprinklers
+
+
+def check_ifc_mep_z_clearances(
+    text: str,
+    min_clear_height_mm: float = 2600.0,
+    min_stack_headroom_mm: float = 300.0,
+    clash_tol_mm: float = 2.0,
+) -> list[CheckResult]:
+    """Deterministic 3D AABB hard-clash, TIA-942 clear-height, and TIA-569-B stack-headroom checks."""
+    segments, sprinklers = _extract_ifc_3d_aabbs(text)
+
+    # 1. Hard clash check across 3D routed MEP segments
+    clashes: list[dict[str, Any]] = []
+    for idx, a in enumerate(segments):
+        for b in segments[idx + 1 :]:
+            ox = min(a.x_max, b.x_max) - max(a.x_min, b.x_min)
+            if ox <= clash_tol_mm:
+                continue
+            oy = min(a.y_max, b.y_max) - max(a.y_min, b.y_min)
+            if oy <= clash_tol_mm:
+                continue
+            oz = min(a.z_max, b.z_max) - max(a.z_min, b.z_min)
+            if oz <= clash_tol_mm:
+                continue
+            clashes.append(
+                {
+                    "a": a.name,
+                    "b": b.name,
+                    "overlap_mm": [round(ox, 2), round(oy, 2), round(oz, 2)],
+                }
+            )
+    clash_ok = len(clashes) == 0
+    if not segments:
+        clash_msg = "No 3D extruded MEP segments found"
+    elif clash_ok:
+        clash_msg = f"0 hard clashes across {len(segments)} 3D MEP segments (tol={clash_tol_mm:.1f} mm)"
+    else:
+        clash_msg = f"{len(clashes)} hard clash(es) (> {clash_tol_mm:.1f} mm): " + "; ".join(
+            f"{c['a']} x {c['b']} ({c['overlap_mm'][0]:.1f}x{c['overlap_mm'][1]:.1f}x{c['overlap_mm'][2]:.1f} mm)"
+            for c in clashes[:15]
+        )
+    clash_res = CheckResult(
+        name="ifc_hard_clash_check",
+        passed=clash_ok,
+        severity="info" if clash_ok else "fatal",
+        message=clash_msg,
+        measured={
+            "segment_count": len(segments),
+            "clash_count": len(clashes),
+            "clashes": clashes[:25],
+        },
+        expected={"clash_count": 0, "clash_tol_mm": float(clash_tol_mm)},
+    )
+
+    # 2. Clear-height check (>= 2600 mm above finished floor for overhead MEP & sprinklers; z_max <= 0 exempt)
+    clear_violations: list[dict[str, Any]] = []
+    checked_count = 0
+    underfloor_exempt = 0
+    for elem in (*segments, *sprinklers):
+        if elem.z_max <= 0.0:
+            underfloor_exempt += 1
+            continue
+        checked_count += 1
+        if elem.z_min + 1e-6 < min_clear_height_mm:
+            clear_violations.append(
+                {
+                    "name": elem.name,
+                    "type": elem.ifc_type,
+                    "z_min_mm": round(elem.z_min, 2),
+                }
+            )
+    clear_ok = len(clear_violations) == 0
+    if checked_count == 0 and underfloor_exempt == 0:
+        clear_msg = "No 3D overhead MEP segments or sprinklers found"
+    elif clear_ok:
+        clear_msg = (
+            f"All {checked_count} overhead MEP segments/sprinklers meet >= {min_clear_height_mm:.1f} mm "
+            f"clear height ({underfloor_exempt} under-floor exempt)"
+        )
+    else:
+        clear_msg = (
+            f"{len(clear_violations)} clear_height violation(s) (< {min_clear_height_mm:.1f} mm): "
+            + "; ".join(
+                f"{v['name']} underside {v['z_min_mm']:.1f} mm < {min_clear_height_mm:.1f} mm"
+                for v in clear_violations[:15]
+            )
+        )
+    clear_res = CheckResult(
+        name="ifc_clear_height_check",
+        passed=clear_ok,
+        severity="info" if clear_ok else "fatal",
+        message=clear_msg,
+        measured={
+            "checked_count": checked_count,
+            "underfloor_exempt_count": underfloor_exempt,
+            "violation_count": len(clear_violations),
+            "violations": clear_violations[:25],
+        },
+        expected={"min_clear_height_mm": float(min_clear_height_mm), "violation_count": 0},
+    )
+
+    # 3. Tray / overhead stack headroom check (>= 300 mm clear vertical gap when XY footprints overlap)
+    overhead_segs = [s for s in segments if s.z_min > 0.0]
+    stack_violations: list[dict[str, Any]] = []
+    stacked_pairs = 0
+    for idx, a in enumerate(overhead_segs):
+        for b in overhead_segs[idx + 1 :]:
+            ox = min(a.x_max, b.x_max) - max(a.x_min, b.x_min)
+            if ox <= clash_tol_mm:
+                continue
+            oy = min(a.y_max, b.y_max) - max(a.y_min, b.y_min)
+            if oy <= clash_tol_mm:
+                continue
+            oz = min(a.z_max, b.z_max) - max(a.z_min, b.z_min)
+            if oz > clash_tol_mm:
+                continue
+            lower, upper = (a, b) if a.z_max <= b.z_max else (b, a)
+            stacked_pairs += 1
+            gap = upper.z_min - lower.z_max
+            if gap + 1e-6 < min_stack_headroom_mm:
+                stack_violations.append(
+                    {
+                        "lower": lower.name,
+                        "upper": upper.name,
+                        "gap_mm": round(gap, 2),
+                    }
+                )
+    stack_ok = len(stack_violations) == 0
+    if not overhead_segs:
+        stack_msg = "No 3D overhead MEP segments found"
+    elif stack_ok:
+        stack_msg = (
+            f"All {stacked_pairs} stacked overhead MEP pair(s) meet >= {min_stack_headroom_mm:.1f} mm headroom"
+        )
+    else:
+        stack_msg = (
+            f"{len(stack_violations)} tray_stack_headroom violation(s) (< {min_stack_headroom_mm:.1f} mm): "
+            + "; ".join(
+                f"{v['lower']} below {v['upper']} gap {v['gap_mm']:.1f} mm < {min_stack_headroom_mm:.1f} mm"
+                for v in stack_violations[:15]
+            )
+        )
+    stack_res = CheckResult(
+        name="ifc_tray_stack_headroom_check",
+        passed=stack_ok,
+        severity="info" if stack_ok else "fatal",
+        message=stack_msg,
+        measured={
+            "overhead_segment_count": len(overhead_segs),
+            "stacked_pair_count": stacked_pairs,
+            "violation_count": len(stack_violations),
+            "violations": stack_violations[:25],
+        },
+        expected={"min_stack_headroom_mm": float(min_stack_headroom_mm), "violation_count": 0},
+    )
+
+    return [clash_res, clear_res, stack_res]
+
+
 def _ifc_outputs(root: Path) -> list[Path]:
     out = root / _MODEL_DIR / "output"
     if not out.is_dir():
@@ -726,6 +1283,10 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         checks.append(routed.to_dict())
         if not routed.passed:
             blocking.append(f"{ifc_path.name}: {routed.message}")
+        for z_check in check_ifc_mep_z_clearances(ifc_text):
+            checks.append(z_check.to_dict())
+            if not z_check.passed:
+                blocking.append(f"{ifc_path.name}: {z_check.message}")
     if final_message.strip():
         checks.append(
             CheckResult(

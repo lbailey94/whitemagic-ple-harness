@@ -9,6 +9,7 @@ from harness.domain_verifiers.verifier_data_hall_mep_routing import (
     check_cable_tray_fill,
     check_chw_pipe_velocity,
     check_datahall_cooling_airflow,
+    check_ifc_mep_z_clearances,
     check_service_clearance,
     check_voltage_drop_3ph,
     verify_deliverables,
@@ -214,3 +215,291 @@ def test_ifc_zero_length_and_unreached_crah_negative_controls(tmp_path):
     assert "routed_mm=0.000" in joined
     assert "CRAH-03" in joined
     assert "coordinate" not in joined.lower()
+
+
+class _MiniIfc4Builder:
+    """Minimal stdlib IFC4 STEP emitter matching ifcopenshell SweptSolid layout."""
+
+    def __init__(self, parent_offset=(0.0, 0.0, 0.0)):
+        self._id = 10
+        self.lines = [
+            "ISO-10303-21;",
+            "HEADER;",
+            "FILE_SCHEMA(('IFC4'));",
+            "ENDSEC;",
+            "DATA;",
+        ]
+        self._unit = self._add("IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.)")
+        pt0 = self._add(
+            f"IFCCARTESIANPOINT(({parent_offset[0]},{parent_offset[1]},{parent_offset[2]}))"
+        )
+        ax0 = self._add(f"IFCAXIS2PLACEMENT3D({pt0},$,$)")
+        self.storey_place = self._add(f"IFCLOCALPLACEMENT($,{ax0})")
+
+    def _add(self, stmt: str) -> str:
+        eid = f"#{self._id}"
+        self._id += 1
+        self.lines.append(f"{eid}={stmt};")
+        return eid
+
+    def add_rect_segment(
+        self,
+        ifc_class: str,
+        name: str,
+        cx: float,
+        cy: float,
+        z_bot: float,
+        w_x: float,
+        d_y: float,
+        h_z: float,
+        yaw_deg: float = 0.0,
+    ) -> None:
+        rad = math.radians(yaw_deg)
+        pt2 = self._add("IFCCARTESIANPOINT((0.,0.))")
+        dir2 = self._add("IFCDIRECTION((1.,0.))")
+        pos2 = self._add(f"IFCAXIS2PLACEMENT2D({pt2},{dir2})")
+        prof = self._add(
+            f"IFCRECTANGLEPROFILEDEF(.AREA.,$,{pos2},{w_x},{d_y})"
+        )
+        pt3 = self._add("IFCCARTESIANPOINT((0.,0.,0.))")
+        dz = self._add("IFCDIRECTION((0.,0.,1.))")
+        dx = self._add("IFCDIRECTION((1.,0.,0.))")
+        pos3 = self._add(f"IFCAXIS2PLACEMENT3D({pt3},{dz},{dx})")
+        solid = self._add(
+            f"IFCEXTRUDEDAREASOLID({prof},{pos3},{dz},{h_z})"
+        )
+        rep = self._add(f"IFCSHAPEREPRESENTATION($,'Body','SweptSolid',({solid}))")
+        shape = self._add(f"IFCPRODUCTDEFINITIONSHAPE($,$,({rep}))")
+        loc_pt = self._add(f"IFCCARTESIANPOINT(({cx},{cy},{z_bot}))")
+        ref_dir = self._add(
+            f"IFCDIRECTION(({math.cos(rad):.6f},{math.sin(rad):.6f},0.))"
+        )
+        loc_ax = self._add(f"IFCAXIS2PLACEMENT3D({loc_pt},{dz},{ref_dir})")
+        lp = self._add(f"IFCLOCALPLACEMENT({self.storey_place},{loc_ax})")
+        self._add(
+            f"{ifc_class}('g',$,'{name}',$,$,{lp},{shape},$,$)"
+        )
+
+    def add_cyl_element(
+        self,
+        ifc_class: str,
+        name: str,
+        px: float,
+        py: float,
+        pz: float,
+        radius: float,
+        length: float,
+        axis: str,
+    ) -> None:
+        pt2 = self._add("IFCCARTESIANPOINT((0.,0.))")
+        dir2 = self._add("IFCDIRECTION((1.,0.))")
+        pos2 = self._add(f"IFCAXIS2PLACEMENT2D({pt2},{dir2})")
+        prof = self._add(f"IFCCIRCLEPROFILEDEF(.AREA.,$,{pos2},{radius})")
+        if axis == "X":
+            z_dir, x_dir = "(1.,0.,0.)", "(0.,0.,-1.)"
+        elif axis == "Y":
+            z_dir, x_dir = "(0.,1.,0.)", "(1.,0.,0.)"
+        else:
+            z_dir, x_dir = "(0.,0.,1.)", "(1.,0.,0.)"
+        pt3 = self._add("IFCCARTESIANPOINT((0.,0.,0.))")
+        dz = self._add(f"IFCDIRECTION({z_dir})")
+        dx = self._add(f"IFCDIRECTION({x_dir})")
+        pos3 = self._add(f"IFCAXIS2PLACEMENT3D({pt3},{dz},{dx})")
+        ext_dir = self._add("IFCDIRECTION((0.,0.,1.))")
+        solid = self._add(
+            f"IFCEXTRUDEDAREASOLID({prof},{pos3},{ext_dir},{length})"
+        )
+        rep = self._add(f"IFCSHAPEREPRESENTATION($,'Body','SweptSolid',({solid}))")
+        shape = self._add(f"IFCPRODUCTDEFINITIONSHAPE($,$,({rep}))")
+        loc_pt = self._add(f"IFCCARTESIANPOINT(({px},{py},{pz}))")
+        loc_ax = self._add(f"IFCAXIS2PLACEMENT3D({loc_pt},$,$)")
+        lp = self._add(f"IFCLOCALPLACEMENT({self.storey_place},{loc_ax})")
+        self._add(
+            f"{ifc_class}('g',$,'{name}',$,$,{lp},{shape},$,$)"
+        )
+
+    def build(self) -> str:
+        return "\n".join(self.lines + ["ENDSEC;", "END-ISO-10303-21;"])
+
+
+def test_task_spec_fatal_traps_cover_v211_mep_rules():
+    traps = "\n".join(TASK_SPEC["fatal_traps"]).lower()
+    assert "2 mm" in traps or "2mm" in traps
+    assert "2600" in traps and "clear_height" in traps
+    assert "300" in traps and "tray_stack_headroom" in traps
+
+
+def test_ifc_3d_clean_mep_layout_passes_all_checks(tmp_path):
+    ifc = _MiniIfc4Builder()
+    # Trimmed tee joint for CT-1 at Z=[2610, 2737] (gap = 0 mm, trimmed back by half-width 341.5 mm)
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-ENTRY", 329.25, 10260.0, 2610.0, 658.5, 683.0, 127.0
+    )
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-TRUNK-W-N", 1000.0, 12960.0, 2610.0, 683.0, 5400.0, 127.0
+    )
+    # Busway BW-1 (IfcCableSegment) separated horizontally from CT-1, Z=[2610, 2757]
+    ifc.add_rect_segment(
+        "IFCCABLESEGMENT", "BW-TRUNK-E-1", 18500.0, 6845.0, 2610.0, 128.0, 5390.0, 147.0
+    )
+    # Overhead CHW pipe stacked >= 300 mm above CT-1: CT top=2737 -> CHW bottom=3040 (gap=303 mm), r=84.15 -> Z_cl=3124.15
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-AISLE-CD", 1341.5, 10260.0, 3124.15, 84.15, 5000.0, "X"
+    )
+    # Under-floor CHW pipe (z_max <= 0) is legal and exempt from 2600mm clear_height
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-UNDERFLOOR", 1000.0, 4500.0, -500.0, 84.15, 4000.0, "Y"
+    )
+    # Ceiling sprinkler >= 2600 mm
+    ifc.add_cyl_element(
+        "IFCFIRESUPPRESSIONTERMINAL", "SPR-C-01", 1500.0, 1500.0, 3574.6, 25.0, 25.4, "Z"
+    )
+
+    text = ifc.build()
+    results = check_ifc_mep_z_clearances(text)
+    assert len(results) == 3
+    assert all(r.passed for r in results), [r.message for r in results]
+    clear_res = next(r for r in results if r.name == "ifc_clear_height_check")
+    assert clear_res.measured["underfloor_exempt_count"] == 1
+
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "solution.py").write_text(
+        "def route():\n    return {'segments': 5}\n", encoding="utf-8"
+    )
+    (out_dir / "model.ifc").write_text(text, encoding="utf-8")
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is True
+    assert report["blocking_errors"] == []
+
+
+def test_ifc_3d_same_service_tee_overlap_fails(tmp_path):
+    ifc = _MiniIfc4Builder()
+    # Untrimmed X-pipe [0, 1000] at Y=9900 colliding with Y-pipe [9900, 15300] at X=1000 (84.15 mm overlap)
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-ENTRY", 0.0, 9900.0, 3000.0, 84.15, 1000.0, "X"
+    )
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-TRUNK-N", 1000.0, 9900.0, 3000.0, 84.15, 5400.0, "Y"
+    )
+    # Untrimmed busway tee overlap (IfcCableSegment)
+    ifc.add_rect_segment(
+        "IFCCABLESEGMENT", "BW-AISLE-AB", 9375.0, 4150.0, 2610.0, 18250.0, 128.0, 147.0
+    )
+    ifc.add_rect_segment(
+        "IFCCABLESEGMENT", "BW-TRUNK-E-1", 18500.0, 6845.0, 2610.0, 128.0, 5390.0, 147.0
+    )
+
+    results = check_ifc_mep_z_clearances(ifc.build())
+    clash_res = next(r for r in results if r.name == "ifc_hard_clash_check")
+    assert clash_res.passed is False
+    assert clash_res.measured["clash_count"] == 2
+    assert "CHW-ENTRY" in clash_res.message and "CHW-TRUNK-N" in clash_res.message
+    assert "BW-AISLE-AB" in clash_res.message and "BW-TRUNK-E-1" in clash_res.message
+
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "solution.py").write_text(
+        "def route():\n    return {'segments': 4}\n", encoding="utf-8"
+    )
+    (out_dir / "model.ifc").write_text(ifc.build(), encoding="utf-8")
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    assert any("CHW-ENTRY" in err for err in report["blocking_errors"])
+
+
+def test_ifc_3d_clear_height_violations_and_underfloor_exempt():
+    ifc = _MiniIfc4Builder()
+    # Overhead sprinkler at 1890 mm (< 2600 mm)
+    ifc.add_cyl_element(
+        "IFCFIRESUPPRESSIONTERMINAL", "SPR-A-01", 2300.0, 7200.0, 1890.0, 25.0, 110.0, "Z"
+    )
+    # Overhead cable tray too low (z_min = 2400 < 2600 mm)
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-LOW", 5000.0, 4860.0, 2400.0, 2000.0, 683.0, 127.0
+    )
+    # Legal under-floor pipe (z_max = -415.85 <= 0)
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-UF", 1000.0, 1000.0, -500.0, 84.15, 2000.0, "X"
+    )
+
+    results = check_ifc_mep_z_clearances(ifc.build())
+    clear_res = next(r for r in results if r.name == "ifc_clear_height_check")
+    assert clear_res.passed is False
+    assert clear_res.measured["violation_count"] == 2
+    assert clear_res.measured["underfloor_exempt_count"] == 1
+    assert "SPR-A-01" in clear_res.message
+    assert "1890.0" in clear_res.message
+    assert "CT-LOW" in clear_res.message
+    assert "CHW-UF" not in clear_res.message
+
+
+def test_ifc_3d_tray_stack_headroom_violation_and_pass_cases():
+    # Violation: CT-1 top 2737mm / BW-1 top 2757mm below CHW-1 bottom 2915.85mm (178.85mm & 158.85mm < 300mm)
+    ifc_bad = _MiniIfc4Builder()
+    ifc_bad.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-AISLE-EF", 9300.0, 15660.0, 2610.0, 16600.0, 683.0, 127.0
+    )
+    ifc_bad.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-AISLE-EF", 1000.0, 15300.0, 3000.0, 84.15, 16800.0, "X"
+    )
+    ifc_bad.add_rect_segment(
+        "IFCCABLESEGMENT", "BW-AISLE-AB", 9375.0, 4150.0, 2610.0, 18250.0, 128.0, 147.0
+    )
+    ifc_bad.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-TRUNK-PERIM", 1000.0, 600.0, 3000.0, 84.15, 3900.0, "Y"
+    )
+    res_bad = check_ifc_mep_z_clearances(ifc_bad.build())
+    stack_bad = next(r for r in res_bad if r.name == "ifc_tray_stack_headroom_check")
+    assert stack_bad.passed is False
+    assert stack_bad.measured["violation_count"] == 2
+    assert "CT-AISLE-EF" in stack_bad.message and "178.8" in stack_bad.message or "178.9" in stack_bad.message
+    assert "BW-AISLE-AB" in stack_bad.message and "158.8" in stack_bad.message or "158.9" in stack_bad.message
+
+    # Pass: non-overlapping XY footprints OR >= 300 mm vertical gap
+    ifc_ok = _MiniIfc4Builder()
+    ifc_ok.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-AISLE-EF", 9300.0, 15660.0, 2610.0, 16600.0, 683.0, 127.0
+    )
+    # Non-overlapping XY (Y=4500) at 179mm gap -> PASS
+    ifc_ok.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-AISLE-AB", 1000.0, 4500.0, 3000.0, 84.15, 16800.0, "X"
+    )
+    # Overlapping XY at Y=15350 with >= 300mm gap (2737 + 300 = 3037 bottom -> Z_cl = 3121.15) -> PASS
+    ifc_ok.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-AISLE-EF", 1000.0, 15350.0, 3121.15, 84.15, 16800.0, "X"
+    )
+    res_ok = check_ifc_mep_z_clearances(ifc_ok.build())
+    stack_ok = next(r for r in res_ok if r.name == "ifc_tray_stack_headroom_check")
+    assert stack_ok.passed is True
+
+
+def test_ifc_3d_chained_local_placement_and_metre_units():
+    # Verify IFCSIUNIT(...,$,.METRE.) scaling and parent IFCLOCALPLACEMENT offset + yaw
+    ifc = (
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#10=IFCCARTESIANPOINT((1.0,2.0,0.0));\n"
+        "#11=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
+        "#12=IFCLOCALPLACEMENT($,#11);\n"
+        "#13=IFCCARTESIANPOINT((0.0,0.0,2.61));\n"
+        "#14=IFCDIRECTION((0.,0.,1.));\n"
+        "#15=IFCDIRECTION((0.,1.,0.));\n"  # 90 deg yaw: local X (2m) -> world Y, local Y (0.5m) -> world -X
+        "#16=IFCAXIS2PLACEMENT3D(#13,#14,#15);\n"
+        "#17=IFCLOCALPLACEMENT(#12,#16);\n"
+        "#20=IFCCARTESIANPOINT((0.,0.));\n"
+        "#21=IFCAXIS2PLACEMENT2D(#20,$);\n"
+        "#22=IFCRECTANGLEPROFILEDEF(.AREA.,$,#21,2.0,0.5);\n"
+        "#23=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#24=IFCAXIS2PLACEMENT3D(#23,$,$);\n"
+        "#25=IFCEXTRUDEDAREASOLID(#22,#24,#14,0.127);\n"
+        "#26=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#25));\n"
+        "#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));\n"
+        "#28=IFCCABLECARRIERSEGMENT('g',$,'CT-ROT',$,$,#17,#27,$,$);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    results = check_ifc_mep_z_clearances(ifc)
+    assert all(r.passed for r in results)
+    clear_res = next(r for r in results if r.name == "ifc_clear_height_check")
+    assert clear_res.measured["checked_count"] == 1
+
