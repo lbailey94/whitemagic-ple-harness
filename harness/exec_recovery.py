@@ -42,7 +42,8 @@ _SYNTAX_ERR_RE = re.compile(
 
 _IFC_CONTEXT_RE = re.compile(
     r"ifcopenshell|Unable to find keyword in schema|\bIfc[A-Z]\w+|"
-    r"assign_container|assign_object|assign_representation|add_unit|add_si_unit|"
+    r"assign_container|assign_object|assign_representation|assign_system|relating_system|"
+    r"PredefinedType|add_unit|add_si_unit|"
     r"edit_object_placement|createIfcSIUnit|get_enumerations|"
     r"file['\"]?\s+object has no attribute ['\"]enum['\"]|ContainsElements",
 )
@@ -52,6 +53,21 @@ _IFC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"assign_container|assign_object"),
         "v0.8 spatial.assign_container(..., products=[elem], relating_structure=storey) & "
         "aggregate.assign_object(..., products=[elem], relating_object=parent) require plural products=[...]",
+    ),
+    (
+        re.compile(r"assign_system|relating_system"),
+        'ifcopenshell.api.run("system.assign_system", model, products=[elem], system=sys_obj) '
+        "(kwarg is system=, NOT relating_system=, and plural products=[...])",
+    ),
+    (
+        re.compile(
+            r"IfcDistributionSystem|PredefinedType.*POWER|"
+            r"PredefinedType.*(?:enum|invalid|Unable to find keyword)|"
+            r"(?:invalid|unknown|bad).*PredefinedType|"
+            r"Unable to find keyword in schema:\s*['\"]?POWER['\"]?"
+        ),
+        'IfcDistributionSystem.PredefinedType valid IFC4 enums are "CHILLEDWATER", "ELECTRICAL", '
+        '"DATA", "SIGNAL", "VENTILATION", "LIGHTING", "NOTDEFINED", "USERDEFINED" (NOT "POWER")',
     ),
     (
         re.compile(r"aggregate\.assign_representation|assign_representation"),

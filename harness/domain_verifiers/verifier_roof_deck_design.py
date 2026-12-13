@@ -59,6 +59,10 @@ TASK_SPEC = {
         "Applying composite concrete-filled floor-deck strength or diaphragm values to a bare roof deck",
         "Using an SDI diaphragm allowable shear from a fastener and sidelap pattern that is not the pattern actually specified",
         "Checking gravity bending only and omitting roof live-load deflection (L/240) and net wind-uplift attachment (0.6W versus 0.6D)",
+        "Reporting gross C&C wind uplift qh(GCp - GCpi) in CalcSummary.uplift_demand_psf (and adding dead-load counterweight 0.6*D or 0.9*D to capacity) instead of reporting NET uplift demand max(0, gross_uplift - dead_factor * (deck_sw + roofing_dl)) (excluding suspended MEP) against fastener capacity",
+        "Setting CalcSummary.governing_scenario to a gravity scenario (S01..S04) when a lateral shear (S05..S08, S10) or uplift (S09) scenario has the highest demand/capacity ratio (max(gravity_DCR, shear_DCR, uplift_DCR) across S01..S10)",
+        "Omitting resolved obstruction grid/coordinate positions (matching every location in Drifts), ground snow load (p_g), or Risk Category from design_basis.md",
+        "Omitting satisfied governing requirements from constraint_register.xlsx (every omitted satisfied requirement forfeits credit for its entire family; cover all 6 domains up to the 150-row cap while keeping 1 document/row, <=3 clauses, <=8 numbers, and zero superseded docs)",
     ],
 }
 
@@ -530,6 +534,504 @@ def _nontrivial_register_rows(rows: list[list[Any]]) -> int:
     return count
 
 
+_SCENARIO_MODE: dict[str, str] = {
+    "S01": "gravity",
+    "S02": "gravity",
+    "S03": "gravity",
+    "S04": "gravity",
+    "S05": "shear",
+    "S06": "shear",
+    "S07": "shear",
+    "S08": "shear",
+    "S09": "uplift",
+    "S10": "shear",
+}
+_SCENARIO_CODE_RE = re.compile(r"\bS(0?[1-9]|10)\b", re.IGNORECASE)
+_PLAIN_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?i)\b(?:not|never|without|avoid|do\s+not|don't|instead\s+of|rather\s+than|must\s+not|should\s+not)\b"
+)
+_POS_COORD_RE = re.compile(
+    r"(?i)(?:"
+    r"\(\s*[+-]?\d+(?:\.\d+)?\s*(?:ft|'|in)?\s*,\s*[+-]?\d+(?:\.\d+)?\s*(?:ft|'|in)?\s*\)"
+    r"|\b[xy]\s*[:=]\s*[+-]?\d+(?:\.\d+)?"
+    r"|\bgrid(?:line)?s?\s*(?:#|line)?\s*[A-Z0-9]+(?:\s*[-–/,&]\s*[A-Z0-9]+)*"
+    r"|\b(?:located|positioned|centered|placed|runs?|along|extending|at)\s+(?:at|along|from|between|on|near)?[^\n.;]{0,40}\d+(?:\.\d+)?\s*(?:ft|feet|')"
+    r"|\b\d+(?:\.\d+)?\s*(?:ft|feet|')\s+(?:north|south|east|west|from\s+(?:north|south|east|west|grid|wall|edge|line))"
+    r"|\b(?:perimeter|north\s+edge|south\s+edge|east\s+edge|west\s+edge)\b[^\n.;]{0,40}\d+(?:\.\d+)?\s*(?:ft|feet|')"
+    r")"
+)
+_REGISTER_NUM_RE = re.compile(r"(?<![A-Za-z_])\d+(?:\.\d+)?")
+_REGISTER_DOMAINS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "gravity/snow/drift",
+        re.compile(
+            r"(?i)\b(?:snow|drift|p_g|pg|p_f|pf|live\s+load|lr|gravity|dead\s+load|rain|ponding|surcharge|parapet|obstruction|1607|1608)\b|chapter\s*7|ch\.?\s*7|\b7\.[0-9]"
+        ),
+    ),
+    (
+        "deck flexure/deflection/bearing/gage",
+        re.compile(
+            r"(?i)\b(?:flexur\w*|bending|moment|deflect\w*|l/240|l/360|bearing|web\s+crippling|gage|gauge|thickness|mil|section\s+modulus|s_e|i_d|omega_b|1\.67|s100|rddm|span|1604\.3|a653|fy|yielding)\b"
+        ),
+    ),
+    (
+        "diaphragm shear/stiffness/classification",
+        re.compile(
+            r"(?i)\b(?:diaphragm|shear|plf|stiffness|g_prime|flexible|rigid|semi-?rigid|ddm04|aspect\s+ratio|seismic|classification|sdpws|12\.3)\b|g'"
+        ),
+    ),
+    (
+        "chord/collector/overstrength",
+        re.compile(
+            r"(?i)\b(?:chord|collector|drag|overstrength|omega_0|omega0|axial|tension|compression|splice|reaction|strap|12\.10)\b"
+        ),
+    ),
+    (
+        "wind C&C uplift & fastener/sidelap attachment",
+        re.compile(
+            r"(?i)\b(?:uplift|c\s*&\s*c|component\w*|cladding|fastener|screw|weld|puddle|sidelap|side-?lap|button-?\s*punch|attachment|qh|q_h|gcp|gcpi|counterweight)\b|chapter\s*30|\b30\.[0-9]"
+        ),
+    ),
+    (
+        "zoning/openings/document precedence/cost/procurement",
+        re.compile(
+            r"(?i)\b(?:zone|zoning|opening|penetration|curb|cutout|precedence|addendum|rfi|spec\w*|supersed\w*|cost|budget|procurement|lead\s+time|bom|bill\s+of\s+material\w*|deliverable|risk\s+category|exposure|scope)\b"
+        ),
+    ),
+)
+
+
+def _norm_header(cell: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(cell or "").strip().lower()).strip("_")
+
+
+def _parse_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or not _PLAIN_FLOAT_RE.match(text):
+            return None
+        num = float(text)
+        return num if math.isfinite(num) else None
+    return None
+
+
+def _calc_summary_dcr_checks(deck_sheets: dict[str, list[list[Any]]]) -> tuple[list[CheckResult], list[str]]:
+    """Verify CalcSummary zone DCRs <= 1.0 and governing_scenario matches max mode DCR."""
+    rows = deck_sheets.get("CalcSummary")
+    if not rows or len(rows) < 2:
+        return [], []
+    headers = [_norm_header(h) for h in rows[0]]
+    col_idx = {h: i for i, h in enumerate(headers) if h}
+    zone_col = col_idx.get("zone_id", col_idx.get("zone"))
+    gov_col = col_idx.get("governing_scenario")
+
+    mode_cols: list[tuple[str, int, int]] = []
+    for mode, d_key, c_key in (
+        ("gravity", "gravity_demand_psf", "gravity_capacity_psf"),
+        ("shear", "shear_demand_plf", "shear_capacity_plf"),
+        ("uplift", "uplift_demand_psf", "uplift_capacity_psf"),
+    ):
+        if d_key in col_idx and c_key in col_idx:
+            mode_cols.append((mode, col_idx[d_key], col_idx[c_key]))
+    if not mode_cols:
+        return [], []
+
+    overstress_hits: list[str] = []
+    gov_hits: list[str] = []
+    for r_idx, row in enumerate(rows[1:], start=2):
+        if all(c is None or str(c).strip() == "" for c in row):
+            continue
+        zone_label = (
+            str(row[zone_col]).strip()
+            if zone_col is not None and zone_col < len(row) and row[zone_col] not in (None, "")
+            else f"R{r_idx}"
+        )
+        mode_dcrs: dict[str, float] = {}
+        for mode, d_col, c_col in mode_cols:
+            d_val = _parse_finite_float(row[d_col]) if d_col < len(row) else None
+            c_val = _parse_finite_float(row[c_col]) if c_col < len(row) else None
+            if d_val is None or c_val is None:
+                continue
+            if c_val <= 0.0:
+                if d_val > 0.0:
+                    overstress_hits.append(f"{zone_label} {mode} capacity={c_val:g} <= 0 with demand={d_val:g}")
+                continue
+            dcr = d_val / c_val
+            mode_dcrs[mode] = dcr
+            if dcr > 1.0 + 1e-4:
+                overstress_hits.append(
+                    f"{zone_label} {mode} DCR={dcr:.3f} > 1.0 (demand={d_val:g}, capacity={c_val:g})"
+                )
+
+        if gov_col is not None and gov_col < len(row) and len(mode_dcrs) >= 2:
+            gov_raw = str(row[gov_col] or "").strip()
+            match = _SCENARIO_CODE_RE.search(gov_raw)
+            if match:
+                scen_code = f"S{int(match.group(1)):02d}"
+                declared_mode = _SCENARIO_MODE.get(scen_code)
+                if declared_mode in mode_dcrs:
+                    best_mode, best_dcr = max(mode_dcrs.items(), key=lambda kv: kv[1])
+                    declared_dcr = mode_dcrs[declared_mode]
+                    if best_mode != declared_mode and best_dcr > declared_dcr + 0.02:
+                        dcr_summary = ", ".join(f"{m}_dcr={v:.3f}" for m, v in sorted(mode_dcrs.items()))
+                        gov_hits.append(
+                            f"{zone_label} declares governing_scenario={scen_code} "
+                            f"({declared_mode}_dcr={declared_dcr:.3f}) but {best_mode} governs ({dcr_summary})"
+                        )
+
+    checks: list[CheckResult] = []
+    errors: list[str] = []
+    if overstress_hits:
+        checks.append(_fail(
+            "calc_summary_capacity",
+            "critical",
+            "CalcSummary demand exceeds capacity: " + "; ".join(overstress_hits[:5]),
+            None,
+            1.0,
+        ))
+        errors.append("calc_summary_overstressed")
+    else:
+        checks.append(CheckResult("calc_summary_capacity", True, "info", "CalcSummary zone DCRs are <= 1.0.", 1.0, 1.0))
+
+    if gov_col is not None:
+        if gov_hits:
+            checks.append(_fail(
+                "calc_summary_governing_scenario",
+                "critical",
+                "CalcSummary governing_scenario DCR mismatch: " + "; ".join(gov_hits[:5]),
+                0.0,
+                1.0,
+            ))
+            errors.append("governing_scenario_dcr_mismatch")
+        else:
+            checks.append(CheckResult(
+                "calc_summary_governing_scenario",
+                True,
+                "info",
+                "CalcSummary governing_scenario matches highest mode DCR across zones.",
+                1.0,
+                1.0,
+            ))
+    return checks, errors
+
+
+def _net_uplift_convention_issues(
+    deck_sheets: dict[str, list[list[Any]]],
+    md_text: str | None,
+) -> list[str]:
+    """Detect gross-uplift-as-demand and dead-load-added-to-capacity anti-patterns."""
+    issues: list[str] = []
+    uplift_demands: list[float] = []
+    calc_rows = deck_sheets.get("CalcSummary") or []
+    if len(calc_rows) >= 2:
+        headers = [_norm_header(h) for h in calc_rows[0]]
+        if "uplift_demand_psf" in headers:
+            u_col = headers.index("uplift_demand_psf")
+            for row in calc_rows[1:]:
+                if u_col < len(row):
+                    val = _parse_finite_float(row[u_col])
+                    if val is not None:
+                        uplift_demands.append(val)
+                        if val < 0.0 or val > _MAX_ROOF_PSF:
+                            issues.append(
+                                f"CalcSummary uplift_demand_psf={val:g} outside plausible net bounds [0, {_MAX_ROOF_PSF:g}] psf"
+                            )
+                            break
+
+    if not md_text:
+        return issues
+
+    sentences = re.split(r"\n|(?<!\d)\.(?!\d)\s+", md_text)
+    gross_vals: set[float] = set()
+    net_vals: set[float] = set()
+    has_positive_dead = False
+
+    basis_rows = deck_sheets.get("DesignBasis") or []
+    for row in basis_rows:
+        if len(row) >= 2 and any(tok in str(row[0] or "").upper() for tok in ("DECK_SW", "ROOFING_DL", "DEAD")):
+            d_val = _parse_finite_float(row[1])
+            if d_val is not None and d_val > 0.0:
+                has_positive_dead = True
+
+    cap_plus_dl_re = re.compile(
+        r"(?i)(?:uplift|fastener|attachment|effective|allowable)[^\n.;]{0,60}capacity[^\n.;]{0,60}(?:\+|plus|with|add(?:s|ed|ing)?)\s*(?:0\.[69]\s*\*?\s*(?:D\b|DL\b|dead)|dead\s+load|counterweight)"
+    )
+    dl_to_cap_re = re.compile(
+        r"(?i)(?:0\.[69]\s*\*?\s*(?:D\b|DL\b|dead)|dead\s+load(?:\s+counterweight)?)[^\n.;]{0,60}(?:added\s+to|included\s+in|credited\s+to)[^\n.;]{0,40}capacity"
+    )
+    gross_vs_cap_re = re.compile(
+        r"(?i)gross\s+uplift[^\n.;]{0,80}(?:compared|checked|versus|vs\.?|against)[^\n.;]{0,60}capacity[^\n.;]{0,40}(?:\+|plus|with)\s*(?:0\.[69]|dead)"
+    )
+    raw_demand_re = re.compile(
+        r"(?i)\buplift_demand_psf\b[^\n.;]{0,60}(?:=|is|reports?|equals?|:)[^\n.;]{0,50}(?:gross\s+(?:wind\s+)?uplift|q_?h\s*\(\s*GC_?p\s*[-−]\s*GC_?pi\s*\))"
+    )
+    gross_val_re = re.compile(
+        r"(?i)(?:gross\s+(?:wind\s+)?uplift|q_?h\s*\(\s*GC_?p\s*[-−]\s*GC_?pi\s*\))\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:psf)?"
+    )
+    net_val_re = re.compile(
+        r"(?i)net\s+(?:wind\s+)?uplift[^\n.;=]{0,30}(?:of|=|:)\s*(\d+(?:\.\d+)?)\s*(?:psf)?"
+    )
+    dead_cw_re = re.compile(
+        r"(?i)(?:0\.[69]\s*\*?\s*(?:D\b|DL\b|dead(?:\s+load)?)|dead\s+(?:load|counterweight))\s*(?:=|is|:)?\s*(\d+(?:\.\d+)?)"
+    )
+
+    cap_anti_flagged = False
+    raw_anti_flagged = False
+    for sent in sentences:
+        if not sent.strip():
+            continue
+        if not cap_anti_flagged:
+            for pat in (cap_plus_dl_re, dl_to_cap_re, gross_vs_cap_re):
+                m = pat.search(sent)
+                if m and not _NEGATION_PREFIX_RE.search(sent[max(0, m.start() - 60) : m.start()]):
+                    issues.append(
+                        "design_basis.md adds dead-load counterweight to uplift capacity instead of subtracting it from gross uplift to report net uplift_demand_psf"
+                    )
+                    cap_anti_flagged = True
+                    break
+        if not raw_anti_flagged:
+            m_raw = raw_demand_re.search(sent)
+            if (
+                m_raw
+                and not re.search(r"(?i)(?:\bnet\b|-\s*(?:0\.[69]|c_?d\b|dead)|minus\s+dead)", sent)
+                and not _NEGATION_PREFIX_RE.search(sent[max(0, m_raw.start() - 60) : m_raw.start()])
+            ):
+                issues.append(
+                    "design_basis.md defines CalcSummary.uplift_demand_psf as raw gross qh(GCp-GCpi) uplift instead of net uplift demand"
+                )
+                raw_anti_flagged = True
+
+        for m_n in net_val_re.finditer(sent):
+            net_vals.add(round(float(m_n.group(1)), 4))
+        for m_g in gross_val_re.finditer(sent):
+            g_num = round(float(m_g.group(1)), 4)
+            if g_num not in net_vals:
+                gross_vals.add(g_num)
+        for m_d in dead_cw_re.finditer(sent):
+            if float(m_d.group(1)) > 0.0:
+                has_positive_dead = True
+
+    if gross_vals and uplift_demands and (has_positive_dead or (net_vals and min(net_vals) < max(gross_vals))):
+        for u_val in uplift_demands:
+            if u_val > 0.0 and any(abs(u_val - g_val) <= 0.05 for g_val in gross_vals) and not any(
+                abs(u_val - n_val) <= 0.05 for n_val in net_vals
+            ):
+                issues.append(
+                    f"CalcSummary.uplift_demand_psf ({u_val:g} psf) matches unreduced gross uplift instead of net uplift demand (gross - dead counterweight)"
+                )
+                break
+    return issues
+
+
+def _narrative_completeness_issues(
+    deck_sheets: dict[str, list[list[Any]]],
+    md_text: str,
+) -> list[str]:
+    """Verify design_basis.md documents Drifts obstruction positions, ground snow p_g, and Risk Category."""
+    issues: list[str] = []
+    drift_rows = deck_sheets.get("Drifts") or []
+    if len(drift_rows) >= 2:
+        headers = [_norm_header(h) for h in drift_rows[0]]
+        loc_col = next((i for i, h in enumerate(headers) if h in ("location", "location_id")), None)
+        if loc_col is not None:
+            seen_locs: list[str] = []
+            for row in drift_rows[1:]:
+                if loc_col >= len(row) or row[loc_col] is None:
+                    continue
+                loc = str(row[loc_col]).strip()
+                if not loc or loc.lower() in ("-", "n/a", "na", "none"):
+                    continue
+                if loc not in seen_locs:
+                    seen_locs.append(loc)
+            other_loc_pats = {
+                loc: [
+                    re.compile(rf"(?<![A-Za-z0-9_]){re.escape(other)}(?![A-Za-z0-9_])", re.IGNORECASE)
+                    for other in seen_locs
+                    if other != loc
+                ]
+                for loc in seen_locs
+            }
+            missing_locs: list[str] = []
+            unpositioned_locs: list[str] = []
+            for loc in seen_locs:
+                pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(loc)}(?![A-Za-z0-9_])", re.IGNORECASE)
+                matches = list(pat.finditer(md_text))
+                if not matches:
+                    missing_locs.append(loc)
+                    continue
+                has_pos = False
+                for m in matches:
+                    w_start = max(0, m.start() - 100)
+                    w_end = min(len(md_text), m.end() + 180)
+                    # Stop at blank lines or table/list/heading boundaries to avoid borrowing a neighbor's coordinates.
+                    line_start = md_text.rfind("\n", 0, m.start()) + 1
+                    line_end_idx = md_text.find("\n", m.end())
+                    line_end = len(md_text) if line_end_idx == -1 else line_end_idx
+                    cur_line = md_text[line_start:line_end]
+                    if "|" in cur_line:
+                        w_start = max(w_start, line_start)
+                        w_end = min(w_end, line_end)
+                    else:
+                        before = md_text[w_start:m.start()]
+                        blank_before = before.rfind("\n\n")
+                        if blank_before != -1:
+                            w_start = w_start + blank_before + 2
+                        after = md_text[m.end():w_end]
+                        boundary_after = re.search(r"\n\s*(?:\n|[-*#|])", after)
+                        if boundary_after:
+                            w_end = m.end() + boundary_after.start()
+                        for o_pat in other_loc_pats[loc]:
+                            om_before = list(o_pat.finditer(md_text[w_start:m.start()]))
+                            if om_before:
+                                w_start = max(w_start, w_start + om_before[-1].end())
+                            om_after = o_pat.search(md_text[m.end():w_end])
+                            if om_after:
+                                w_end = min(w_end, m.end() + om_after.start())
+                    window = md_text[w_start:w_end]
+                    if _POS_COORD_RE.search(window):
+                        has_pos = True
+                        break
+                if not has_pos:
+                    unpositioned_locs.append(loc)
+            if missing_locs:
+                issues.append(
+                    "design_basis.md omits Drifts location(s): " + ", ".join(missing_locs)
+                )
+            if unpositioned_locs:
+                issues.append(
+                    "design_basis.md lacks resolved grid/coordinate/ft position near Drifts location(s): "
+                    + ", ".join(unpositioned_locs)
+                )
+
+    basis_rows = deck_sheets.get("DesignBasis") or []
+    basis_tokens = {
+        str(cell).strip().upper()
+        for row in basis_rows
+        for cell in row
+        if cell is not None and str(cell).strip() != ""
+    }
+    if basis_tokens & {"PG_PSF", "IS", "IE"}:
+        has_pg = bool(
+            re.search(
+                r"(?i)(?:ground\s+snow(?:\s+load)?|\bp_?g\b)[^\n.;]{0,40}\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:psf|kpa)[^\n.;]{0,30}(?:ground\s+snow|\bp_?g\b)",
+                md_text,
+            )
+        )
+        has_risk_cat = bool(
+            re.search(r"(?i)\brisk\s+category\s*(?:[:=]|is)?\s*(?:I{1,3}V?|IV|[1-4])\b", md_text)
+        )
+        if not has_pg:
+            issues.append("design_basis.md must explicitly state the ground snow load (p_g)")
+        if not has_risk_cat:
+            issues.append("design_basis.md must explicitly state the Risk Category (I/II/III/IV)")
+
+    return issues
+
+
+def _constraint_register_hygiene_and_coverage(
+    reg_sheets: dict[str, list[list[Any]]],
+    deck_sheets: dict[str, list[list[Any]]],
+    max_rows: int,
+) -> tuple[list[CheckResult], list[str]]:
+    """Audit constraint_register.xlsx row numeric hygiene and 6-domain thematic coverage."""
+    checks: list[CheckResult] = []
+    errors: list[str] = []
+
+    has_standard_cols = False
+    hygiene_hits: list[str] = []
+    all_row_texts: list[str] = []
+
+    for sname, rows in reg_sheets.items():
+        if len(rows) < 2:
+            continue
+        headers = {_norm_header(h) for h in rows[0] if h is not None and str(h).strip() != ""}
+        sheet_is_standard = len(headers & {"document", "clause", "value", "applies_to"}) >= 3
+        if sheet_is_standard:
+            has_standard_cols = True
+        for r_idx, row in enumerate(rows[1:], start=2):
+            cells = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
+            if not cells:
+                continue
+            row_text = " ".join(cells)
+            all_row_texts.append(row_text)
+            if sheet_is_standard:
+                num_count = len(_REGISTER_NUM_RE.findall(row_text))
+                if num_count > 8:
+                    hygiene_hits.append(f"{sname} R{r_idx} has {num_count} numeric literals (> 8 max)")
+
+    if has_standard_cols:
+        if hygiene_hits:
+            checks.append(_fail(
+                "constraint_register_hygiene",
+                "critical",
+                "constraint_register.xlsx row(s) exceed 8 numeric literals: " + "; ".join(hygiene_hits[:5]),
+                0.0,
+                8.0,
+            ))
+            errors.append("register_row_too_many_numbers")
+        else:
+            checks.append(CheckResult(
+                "constraint_register_hygiene",
+                True,
+                "info",
+                "All constraint_register.xlsx rows obey <= 8 numeric literals.",
+                1.0,
+                1.0,
+            ))
+
+    calc_rows = deck_sheets.get("CalcSummary") or []
+    calc_headers = {_norm_header(h) for h in calc_rows[0]} if calc_rows else set()
+    basis_rows = deck_sheets.get("DesignBasis") or []
+    basis_tokens = {
+        str(cell).strip().upper()
+        for row in basis_rows
+        for cell in row
+        if cell is not None and str(cell).strip() != ""
+    }
+    is_real_bundle = (
+        max_rows >= _MIN_REGISTER_ROWS
+        and len(
+            calc_headers
+            & {"zone_id", "governing_scenario", "shear_demand_plf", "gravity_demand_psf", "uplift_demand_psf"}
+        )
+        >= 3
+        and bool(basis_tokens & {"PG_PSF", "WIND_V_MPH", "RISK_CAT", "RISK_CATEGORY", "IS", "IE"})
+    )
+    if is_real_bundle:
+        missing_domains: list[str] = []
+        for label, pat in _REGISTER_DOMAINS:
+            if not any(pat.search(text) for text in all_row_texts):
+                missing_domains.append(label)
+        if missing_domains:
+            checks.append(_fail(
+                "constraint_register_coverage",
+                "critical",
+                "constraint_register.xlsx is missing satisfied governing requirements in domain(s): "
+                + "; ".join(missing_domains)
+                + ". Register all satisfied governing requirements across all 6 domains (up to 150 rows, 1 doc/row, <=3 clauses, <=8 numbers).",
+                float(len(_REGISTER_DOMAINS) - len(missing_domains)),
+                float(len(_REGISTER_DOMAINS)),
+            ))
+            errors.append("incomplete_constraint_register_coverage")
+        else:
+            checks.append(CheckResult(
+                "constraint_register_coverage",
+                True,
+                "info",
+                "constraint_register.xlsx covers all 6 essential structural constraint domains.",
+                float(len(_REGISTER_DOMAINS)),
+                float(len(_REGISTER_DOMAINS)),
+            ))
+
+    return checks, errors
+
+
 def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[CheckResult], list[str]]:
     checks: list[CheckResult] = []
     errors: list[str] = []
@@ -586,6 +1088,10 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     else:
         checks.append(CheckResult("deck_design_finite", True, "info", "deck_design.xlsx values are finite with zero formula errors.", 1.0, 1.0))
 
+    dcr_checks, dcr_errors = _calc_summary_dcr_checks(deck_sheets)
+    checks.extend(dcr_checks)
+    errors.extend(dcr_errors)
+
     if "Drifts" in deck_sheets and len(deck_sheets["Drifts"]) >= 3:
         drift_rows = deck_sheets["Drifts"][1:]
         norm_rows = {
@@ -638,6 +1144,9 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
                 errors.append("sparse_constraint_register")
             else:
                 checks.append(CheckResult("constraint_register", True, "info", f"constraint_register.xlsx has {max_rows} clause rows.", float(max_rows), float(_MIN_REGISTER_ROWS)))
+                reg_checks, reg_errors = _constraint_register_hygiene_and_coverage(reg_sheets, deck_sheets, max_rows)
+                checks.extend(reg_checks)
+                errors.extend(reg_errors)
         except Exception as exc:
             checks.append(_fail("constraint_register", "critical", f"Could not parse constraint_register.xlsx: {exc}", 0.0, 1.0))
             errors.append("invalid_constraint_register")
@@ -656,6 +1165,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             checks.append(CheckResult("roof_deck_plan_dxf", True, "info", "roof_deck_plan.dxf is present and non-stub.", float(len(dxf_bytes)), float(_MIN_DXF_BYTES)))
 
     md_member = _find_zip_member(names, "design_basis.md")
+    md_text: str | None = None
     if md_member is None:
         checks.append(_fail("design_basis_md", "critical", "ZIP is missing design_basis.md.", 0.0, 1.0))
         errors.append("missing_design_basis_md")
@@ -671,6 +1181,49 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             errors.extend(md_basis_issues)
         else:
             checks.append(CheckResult("design_basis_md", True, "info", "design_basis.md is present and non-stub.", float(len(md_bytes)), float(_MIN_MD_BYTES)))
+
+    uplift_issues = _net_uplift_convention_issues(deck_sheets, md_text)
+    calc_summary_rows = deck_sheets.get("CalcSummary") or []
+    calc_summary_headers = [_norm_header(h) for h in calc_summary_rows[0]] if calc_summary_rows else []
+    if uplift_issues:
+        checks.append(_fail(
+            "calc_summary_net_uplift",
+            "critical",
+            "Net uplift convention violation: " + "; ".join(uplift_issues[:5]),
+            0.0,
+            1.0,
+        ))
+        errors.append("gross_uplift_convention_error")
+    elif "uplift_demand_psf" in calc_summary_headers:
+        checks.append(CheckResult(
+            "calc_summary_net_uplift",
+            True,
+            "info",
+            "CalcSummary.uplift_demand_psf and design_basis.md follow net uplift convention.",
+            1.0,
+            1.0,
+        ))
+
+    if md_text is not None:
+        narrative_issues = _narrative_completeness_issues(deck_sheets, md_text)
+        if narrative_issues:
+            checks.append(_fail(
+                "design_basis_completeness",
+                "critical",
+                "design_basis.md cross-sheet completeness check failed: " + "; ".join(narrative_issues[:5]),
+                0.0,
+                1.0,
+            ))
+            errors.append("design_basis_incomplete")
+        else:
+            checks.append(CheckResult(
+                "design_basis_completeness",
+                True,
+                "info",
+                "design_basis.md covers Drifts locations/positions, snow load, and Risk Category.",
+                1.0,
+                1.0,
+            ))
 
     return checks, errors
 

@@ -783,6 +783,7 @@ def format_turn0_api_reminders(
             f"[API-QUICKREF ifcopenshell{ver_tag}]\n"
             '- Units: `ifcopenshell.api.run("unit.add_si_unit", m, unit_type="LENGTHUNIT", prefix="MILLI")` (NOT `unit_type="LENGTH"`, `name="MILLIMETRE"`).\n'
             '- Hierarchy & containment: `aggregate.assign_object(m, products=[child], relating_object=parent)` for Project->Site->Building->Storey; `spatial.assign_container(m, products=[elem], relating_structure=storey)` (plural `products=[...]`, never assign elements to `IfcProject`).\n'
+            '- Systems: `ifcopenshell.api.run("system.assign_system", m, products=[elem], system=sys_obj)` (`system=`, NOT `relating_system=`); `IfcDistributionSystem.PredefinedType` valid IFC4 enums are `"CHILLEDWATER"`, `"ELECTRICAL"`, `"DATA"`, `"VENTILATION"`, `"NOTDEFINED"` (NOT `"POWER"`).\n'
             '- Geometry: `geometry.assign_representation(m, product=elem, representation=rep)` (NOT `aggregate.assign_representation`). Use float tuples for `IfcCartesianPoint((0.0,0.0,0.0))` / `IfcDirection((0.0,0.0,1.0))` and `createIfcRectangleProfileDef("AREA", None, pos2d, w, d)`.\n'
             '- Schema introspection: never call `m.by_type()` on enum types (e.g. `IfcProfileType`) or `.get_enumerations()` on entity methods; use `ifcopenshell.ifcopenshell_wrapper.schema_by_name("IFC4").declaration_by_name(...)`.'
         )

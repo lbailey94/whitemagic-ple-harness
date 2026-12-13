@@ -979,6 +979,9 @@ class Agent:
         self.has_deliverable_write = False
         self.has_bash_exec = False
         self.consecutive_image_turns = 0
+        self.total_image_turns = 0
+        self.consecutive_any_image_turns = 0
+        self._last_image_budget_cap_turn = -10
         self._early_pacing_sent = False
         self._pacing_20_sent = False
         self._pacing_25_sent = False
@@ -987,6 +990,7 @@ class Agent:
         self._pacing_65_sent = False
         self._pacing_80_sent = False
         self._wrapup_pacing_sent = False
+        self._late_turn_edit_guard_sent = False
         self._runnable_gate_turns_sent: set[int] = set()
         self.project_roots: list[str] = extract_project_roots(
             self.session.instruction, self.session.workdir
@@ -1571,20 +1575,41 @@ class Agent:
 
         py_targets = self._expected_py_deliverables()
         if py_targets and not self._last_runnable_py and self.max_turns >= 20:
-            for gate_turn in (75, 55, 30, 15):
+            gate_turns = (15, 30, 55, 65, 75, 85)
+            for gate_turn in reversed(gate_turns):
                 if self.turn_counter >= gate_turn and gate_turn not in self._runnable_gate_turns_sent:
-                    for t_mark in (15, 30, 55, 75):
+                    for t_mark in gate_turns:
                         if t_mark <= gate_turn:
                             self._runnable_gate_turns_sent.add(t_mark)
                     targets_str = ", ".join(py_targets[:3])
+                    stop_visual = (
+                        " STOP visual/image exploration NOW and write + run `output/solution.py` "
+                        "NOW to lock a runnable baseline before turn 80."
+                        if gate_turn >= 65
+                        else ""
+                    )
                     self._append_user_steering(
                         f"[RUNNABLE-BASELINE-GATE] Turn {self.turn_counter}/{self.max_turns}: "
                         f"NO modified `{targets_str}` has passed an exit-0 execution via `bash` yet "
                         "(rollback snapshot is still empty). STOP experimental edits and IMMEDIATELY "
                         f"write + run via `bash` a minimal valid exit-0 baseline script for `{targets_str}` "
-                        "so a rollback-safe runnable snapshot is locked in."
+                        f"so a rollback-safe runnable snapshot is locked in.{stop_visual}"
                     )
                     break
+
+        if (
+            py_targets
+            and not self._late_turn_edit_guard_sent
+            and self.turn_counter >= max(2, self.max_turns - 3)
+        ):
+            self._late_turn_edit_guard_sent = True
+            targets_str = ", ".join(py_targets[:3])
+            self._append_user_steering(
+                f"[LATE-TURN-EDIT-GUARD] Turn {self.turn_counter}/{self.max_turns}: "
+                f"NEVER leave an unverified `edit_file`/`write_file` on `{targets_str}` — "
+                f"always run `python3 {py_targets[0]}` via `bash` immediately after editing to verify exit 0. "
+                "Any failing or unverified late edit will roll back to `_last_runnable_py`."
+            )
 
         if (
             self.turn_counter >= 15
@@ -1634,6 +1659,8 @@ class Agent:
         has_load_factors = False
         has_scenarios = False
         for p in pins:
+            if p.key == "api_quickref":
+                continue
             blob = f"{p.key} {p.value} {p.source_clause}".lower()
             if p.source_clause.strip() or any(
                 kw in blob
@@ -1682,6 +1709,25 @@ class Agent:
                 "without a non-image action. Pause image inspection now: inspect structured/machine-readable "
                 "workspace files (JSON, CSV, YAML, Python, DXF, IFC, PDF text, stubs/checkers) via bash, and "
                 "write/test a G=1 candidate deliverable immediately."
+            )
+        py_targets = self._expected_py_deliverables()
+        if (
+            py_targets
+            and not self._last_runnable_py
+            and (
+                self.consecutive_any_image_turns >= 6
+                or (self.total_image_turns >= 12 and self.turn_counter >= 50)
+            )
+            and (self.turn_counter - self._last_image_budget_cap_turn) >= 4
+        ):
+            self._last_image_budget_cap_turn = self.turn_counter
+            targets_str = ", ".join(py_targets[:3])
+            self._append_user_steering(
+                f"[IMAGE-BUDGET-CAP] Turn {self.turn_counter}/{self.max_turns}: "
+                f"You have spent {self.total_image_turns} image turn(s) "
+                f"({self.consecutive_any_image_turns} consecutive turns calling `view_image`, "
+                "including mixed `[view_image, bash]` cropping loops) with NO runnable baseline yet. "
+                f"STOP image cropping/viewing NOW and immediately synthesize + smoke-run `{targets_str}` via `bash`!"
             )
 
     def _flush_pending_images(self) -> None:
@@ -1771,6 +1817,7 @@ class Agent:
             )
             if api_reminders:
                 user_prompt = f"{user_prompt}\n\n{api_reminders}"
+                self.waterfall.pin("api_quickref", api_reminders, pinned_at="turn:0")
 
             matched_domains = match_domain_verifiers(
                 instruction=self.session.instruction,
@@ -1935,6 +1982,13 @@ class Agent:
                     self.consecutive_image_turns += 1
                 elif tool_names:
                     self.consecutive_image_turns = 0
+                if tool_names and "view_image" in tool_names:
+                    self.total_image_turns += 1
+                    self.consecutive_any_image_turns += 1
+                elif tool_names:
+                    self.consecutive_any_image_turns = 0
+                if self.turn_counter >= self.max_turns and self._dirty_py_deliverables:
+                    await self._smoke_check_dirty_py(rollback_on_fail=True)
                 self._emit_turn_telemetry(reply, tool_names)
                 await self._maybe_compact_proactively()
         finally:
@@ -2527,6 +2581,7 @@ class Agent:
         self, path: str, cpath: str, content: str, size: int, append: bool = False
     ) -> str:
         """Track deliverable write hashes, mid-run self-check targets, and dirty `.py` deliverables."""
+        cpath = posixpath.normpath(cpath)
         if not self._is_deliverable_path(path, cpath):
             return ""
         self.has_deliverable_write = True

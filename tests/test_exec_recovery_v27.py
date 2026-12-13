@@ -175,6 +175,21 @@ def test_exec_recovery_missing_packages(
             "RuntimeError: Unable to find keyword in schema: LENGTH",
             ("LENGTHUNIT",),
         ),
+        (
+            "python3 route.py",
+            "TypeError: assign_system() got an unexpected keyword argument 'relating_system'",
+            ("system.assign_system", "products=[elem]", "system="),
+        ),
+        (
+            "python3 route.py",
+            "Traceback:\n  sys_bw.PredefinedType = 'POWER'\nRuntimeError: Unable to find keyword in schema: POWER",
+            ("IfcDistributionSystem.PredefinedType", "CHILLEDWATER", "ELECTRICAL", "NOTDEFINED", "POWER"),
+        ),
+        (
+            "python3 route.py",
+            "ValueError: Invalid PredefinedType on IfcDistributionSystem",
+            ("CHILLEDWATER", "ELECTRICAL", "DATA", "SIGNAL", "VENTILATION", "LIGHTING", "NOTDEFINED", "USERDEFINED"),
+        ),
     ],
 )
 def test_exec_recovery_ifcopenshell_v08_and_ifc4(
@@ -533,6 +548,8 @@ def test_complementary_exec_recovery_cannot_import_generic_runtime_and_sandbox(
         extensions=[".ifc", ".dxf"],
     )
     assert "[API-QUICKREF ifcopenshell (0.8.4)]" in ifc_ref
+    assert "system.assign_system" in ifc_ref
+    assert "IfcDistributionSystem.PredefinedType" in ifc_ref
     assert "[API-QUICKREF ezdxf]" not in ifc_ref
 
 

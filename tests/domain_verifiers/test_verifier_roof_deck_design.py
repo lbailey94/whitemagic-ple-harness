@@ -287,3 +287,263 @@ def test_ple_bundle_cannot_be_bypassed_by_calc_txt(tmp_path: Path):
     res = verify_deliverables(tmp_path)
     assert res["passed"] is False
     assert "stub_deck_sheets" in res["blocking_errors"]
+
+
+def _full_ple_deck_bytes(
+    *,
+    z2_gov: str = "S08",
+    z2_shear_demand: float = 410.0,
+    z1_uplift_demand: float = 67.92,
+) -> bytes:
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    return _make_minimal_xlsx_bytes({
+        "Zones": [
+            ["zone_id", "span_ft", "deck_type", "area_sf"],
+            ["Z1", 8.0, "1.5B20", 4000.0],
+            ["Z2", 8.0, "1.5B18", 2400.0],
+        ],
+        "DesignBasis": [
+            ["Param", "Value", "Units"],
+            ["PG_PSF", 35.0, "psf"],
+            ["IS", 1.0, "factor"],
+            ["DECK_SW_PSF", 2.1, "psf"],
+            ["ROOFING_DL_PSF", 4.88, "psf"],
+            ["Omega_b", 1.67, "ASD"],
+        ],
+        "Drifts": [
+            ["zone_id", "location", "drift_height_ft", "surcharge_psf"],
+            ["Z1", "SCR-N", 2.4, 38.5],
+            ["Z2", "PARAPET", 1.8, 24.0],
+        ],
+        "CalcSummary": [
+            [
+                "zone_id",
+                "governing_scenario",
+                "gravity_demand_psf",
+                "gravity_capacity_psf",
+                "shear_demand_plf",
+                "shear_capacity_plf",
+                "uplift_demand_psf",
+                "uplift_capacity_psf",
+            ],
+            ["Z1", "S09", 45.0, 90.0, 210.0, 500.0, z1_uplift_demand, 80.0],
+            ["Z2", z2_gov, 45.0, 90.0, z2_shear_demand, 500.0, 41.8, 80.0],
+        ],
+        "Diaphragm": [
+            ["zone_id", "shear_plf", "chord_lb"],
+            ["Z1", 210.0, 4200.0],
+            ["Z2", z2_shear_demand, 8200.0],
+        ],
+        "BOM": [
+            ["Mark", "DeckType", "Qty"],
+            ["D1", "1.5B20", 40],
+            ["D2", "1.5B18", 24],
+        ],
+    })
+
+
+def _full_ple_register_bytes(*, extra_rows: list[list[object]] | None = None, omit_domains: bool = False) -> bytes:
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    rows: list[list[object]] = [
+        ["document", "clause", "value", "applies_to"],
+        ["ASCE 7-22", "7.3", "Ground snow load pg = 35 psf", "All zones"],
+        ["ASCE 7-22", "7.7", "Parapet snow drift surcharge", "PARAPET, SCR-N"],
+        ["AISI S100-16", "F1.1", "ASD flexure Omega_b = 1.67", "Z1, Z2"],
+        ["IBC 2021", "Table 1604.3", "Live load deflection L/240", "Z1, Z2"],
+        ["SDI DDM04", "4.2", "Diaphragm allowable shear 500 plf", "Z1, Z2"],
+    ]
+    if not omit_domains:
+        rows.extend([
+            ["ASCE 7-22", "12.10", "Chord and collector axial force check", "Perimeter"],
+            ["ASCE 7-22", "30.3", "Net C&C wind uplift and fastener sidelap", "Z1, Z2"],
+            ["Project Spec", "01 10 00", "Zone layout, openings, BOM cost basis", "All zones"],
+        ])
+    else:
+        rows.extend([
+            ["ASCE 7-22", "7.4", "Flat roof snow slope factor Cs = 1.0", "All zones"],
+            ["AISI S100-16", "G5", "Web crippling bearing check", "Supports"],
+            ["SDI DDM04", "4.3", "Diaphragm stiffness G' check", "All zones"],
+        ])
+    if extra_rows:
+        rows.extend(extra_rows)
+    return _make_minimal_xlsx_bytes({"Register": rows})
+
+
+def _full_ple_md_bytes(
+    *,
+    include_scr_n: bool = True,
+    include_scr_n_pos: bool = True,
+    include_pg: bool = True,
+    include_risk_cat: bool = True,
+    uplift_note: str | None = None,
+) -> bytes:
+    parts = ["# Roof Deck Design Basis\n"]
+    if include_risk_cat:
+        parts.append("Building Classification: Risk Category II per ASCE 7-22 Table 1.5-1.\n")
+    if include_pg:
+        parts.append("Snow Loads: Ground snow load p_g = 35 psf, Importance Factor I_s = 1.0.\n")
+    if include_scr_n:
+        if include_scr_n_pos:
+            parts.append("Obstruction SCR-N: screen wall located at Grid B-4 (x = 40 ft, y = 164 ft).\n")
+        else:
+            parts.append("Obstruction SCR-N: drift height 2.4 ft and surcharge 38.5 psf.\n")
+    parts.append("Obstruction PARAPET: perimeter wall along roof edge (x = 0..240 ft, y = 0..164 ft).\n")
+    if uplift_note is not None:
+        parts.append(uplift_note + "\n")
+    else:
+        parts.append(
+            "Wind C&C Uplift: Zone 1 gross uplift qh(GCp - GCpi) = 74.2 psf; "
+            "subtracting 0.9*D = 6.28 psf (excluding suspended MEP, without adding dead load to capacity) "
+            "yields net uplift = 67.92 psf compared against 80.0 psf fastener capacity.\n"
+        )
+    parts.append("Governing scenarios S01..S10 evaluated for gravity, lateral diaphragm shear, and uplift.\n")
+    return "".join(parts).encode("utf-8")
+
+
+def _write_ple_zip(
+    tmp_path: Path,
+    *,
+    deck_bytes: bytes,
+    reg_bytes: bytes,
+    md_bytes: bytes,
+) -> Path:
+    from tests.test_v26_scoring_lift import _good_dxf_bytes
+
+    target = _zip_path(tmp_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("deck_design.xlsx", deck_bytes)
+        archive.writestr("constraint_register.xlsx", reg_bytes)
+        archive.writestr("roof_deck_plan.dxf", _good_dxf_bytes())
+        archive.writestr("design_basis.md", md_bytes)
+    return tmp_path
+
+
+def test_task_spec_fatal_traps_cover_ple_failure_modes():
+    traps_blob = " ".join(TASK_SPEC["fatal_traps"]).lower()
+    assert "uplift_demand_psf" in traps_blob
+    assert "governing_scenario" in traps_blob
+    assert "risk category" in traps_blob
+    assert "constraint_register.xlsx" in traps_blob
+
+
+def test_ple_bundle_full_clean_submission_passes(tmp_path: Path):
+    root = _write_ple_zip(
+        tmp_path,
+        deck_bytes=_full_ple_deck_bytes(),
+        reg_bytes=_full_ple_register_bytes(),
+        md_bytes=_full_ple_md_bytes(),
+    )
+    res = verify_deliverables(root)
+    assert res["passed"] is True
+    assert res["blocking_errors"] == []
+
+
+def test_ple_calc_summary_governing_scenario_and_overstress(tmp_path: Path):
+    root_mismatch = _write_ple_zip(
+        tmp_path / "mismatch",
+        deck_bytes=_full_ple_deck_bytes(z2_gov="S02", z2_shear_demand=410.0),
+        reg_bytes=_full_ple_register_bytes(),
+        md_bytes=_full_ple_md_bytes(),
+    )
+    res_mismatch = verify_deliverables(root_mismatch)
+    assert res_mismatch["passed"] is False
+    assert "governing_scenario_dcr_mismatch" in res_mismatch["blocking_errors"]
+    failed_msgs = " ".join(c["message"] for c in res_mismatch["checks"] if not c["passed"])
+    assert "Z2" in failed_msgs and "S02" in failed_msgs
+
+    root_over = _write_ple_zip(
+        tmp_path / "over",
+        deck_bytes=_full_ple_deck_bytes(z2_gov="S08", z2_shear_demand=540.0),
+        reg_bytes=_full_ple_register_bytes(),
+        md_bytes=_full_ple_md_bytes(),
+    )
+    res_over = verify_deliverables(root_over)
+    assert res_over["passed"] is False
+    assert "calc_summary_overstressed" in res_over["blocking_errors"]
+
+
+def test_ple_net_uplift_convention_checks(tmp_path: Path):
+    root_cap_add = _write_ple_zip(
+        tmp_path / "cap_add",
+        deck_bytes=_full_ple_deck_bytes(),
+        reg_bytes=_full_ple_register_bytes(),
+        md_bytes=_full_ple_md_bytes(
+            uplift_note="Gross uplift is checked against effective fastener capacity + 0.9*D counterweight."
+        ),
+    )
+    res_cap_add = verify_deliverables(root_cap_add)
+    assert res_cap_add["passed"] is False
+    assert "gross_uplift_convention_error" in res_cap_add["blocking_errors"]
+
+    root_gross_num = _write_ple_zip(
+        tmp_path / "gross_num",
+        deck_bytes=_full_ple_deck_bytes(z1_uplift_demand=74.2),
+        reg_bytes=_full_ple_register_bytes(),
+        md_bytes=_full_ple_md_bytes(
+            uplift_note="Zone 1 gross uplift qh(GCp - GCpi) = 74.2 psf; 0.9*D = 6.28 psf."
+        ),
+    )
+    res_gross_num = verify_deliverables(root_gross_num)
+    assert res_gross_num["passed"] is False
+    assert "gross_uplift_convention_error" in res_gross_num["blocking_errors"]
+
+    root_raw_def = _write_ple_zip(
+        tmp_path / "raw_def",
+        deck_bytes=_full_ple_deck_bytes(),
+        reg_bytes=_full_ple_register_bytes(),
+        md_bytes=_full_ple_md_bytes(
+            uplift_note="In CalcSummary, uplift_demand_psf = qh(GCp - GCpi) for all zones."
+        ),
+    )
+    res_raw_def = verify_deliverables(root_raw_def)
+    assert res_raw_def["passed"] is False
+    assert "gross_uplift_convention_error" in res_raw_def["blocking_errors"]
+
+
+def test_ple_design_basis_narrative_completeness(tmp_path: Path):
+    cases = [
+        ("missing_loc", dict(include_scr_n=False)),
+        ("unpositioned_loc", dict(include_scr_n_pos=False)),
+        ("missing_pg", dict(include_pg=False)),
+        ("missing_risk_cat", dict(include_risk_cat=False)),
+    ]
+    for name, kwargs in cases:
+        root = _write_ple_zip(
+            tmp_path / name,
+            deck_bytes=_full_ple_deck_bytes(),
+            reg_bytes=_full_ple_register_bytes(),
+            md_bytes=_full_ple_md_bytes(**kwargs),
+        )
+        res = verify_deliverables(root)
+        assert res["passed"] is False, name
+        assert "design_basis_incomplete" in res["blocking_errors"], name
+
+
+def test_ple_constraint_register_hygiene_and_coverage(tmp_path: Path):
+    root_nums = _write_ple_zip(
+        tmp_path / "too_many_nums",
+        deck_bytes=_full_ple_deck_bytes(),
+        reg_bytes=_full_ple_register_bytes(
+            extra_rows=[["ASCE 7-22", "1.2", "10, 20, 30, 40, 50, 60, 70, 80, 90", "All"]]
+        ),
+        md_bytes=_full_ple_md_bytes(),
+    )
+    res_nums = verify_deliverables(root_nums)
+    assert res_nums["passed"] is False
+    assert "register_row_too_many_numbers" in res_nums["blocking_errors"]
+
+    root_cov = _write_ple_zip(
+        tmp_path / "missing_domains",
+        deck_bytes=_full_ple_deck_bytes(),
+        reg_bytes=_full_ple_register_bytes(omit_domains=True),
+        md_bytes=_full_ple_md_bytes(),
+    )
+    res_cov = verify_deliverables(root_cov)
+    assert res_cov["passed"] is False
+    assert "incomplete_constraint_register_coverage" in res_cov["blocking_errors"]
+    cov_msgs = " ".join(c["message"] for c in res_cov["checks"] if not c["passed"])
+    assert "chord/collector/overstrength" in cov_msgs
+    assert "150" in cov_msgs
