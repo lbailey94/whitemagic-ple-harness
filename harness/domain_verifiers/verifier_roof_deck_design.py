@@ -349,6 +349,27 @@ def _extract_xlsx_sheets(
     return _shared_extract_xlsx_sheets(raw_bytes, label)
 
 
+_GUARDED_SCALAR_HEADERS = ("cost", "defl", "drift", "ratio", "util")
+
+
+def _finite_scalar_column_issues(sheets: dict[str, list[list[Any]]]) -> list[str]:
+    """Flag non-finite cost and deflection/ratio cells. No expected-answer compare."""
+    hits: list[str] = []
+    for sname, rows in sheets.items():
+        if not rows:
+            continue
+        headers = [str(h or "").strip().lower() for h in rows[0]]
+        cols = [i for i, h in enumerate(headers) if any(tok in h for tok in _GUARDED_SCALAR_HEADERS)]
+        for r_idx, row in enumerate(rows[1:], start=2):
+            for col in cols:
+                if col < len(row) and _is_nonfinite_cell(row[col]):
+                    kind = "cost" if "cost" in headers[col] else "deflection/ratio"
+                    hits.append(f"{sname} R{r_idx} {headers[col]}={row[col]} non-finite {kind}")
+                    if len(hits) >= 5:
+                        return hits
+    return hits
+
+
 def _nontrivial_register_rows(rows: list[list[Any]]) -> int:
     if len(rows) <= 1:
         return 0
@@ -407,15 +428,19 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     else:
         checks.append(CheckResult("deck_design_multirow", True, "info", "All 6 deck_design.xlsx sheets have multi-row entries.", float(len(_REQUIRED_DECK_SHEETS)), float(len(_REQUIRED_DECK_SHEETS))))
 
-    if deck_issues:
+    finite_scalar_hits = _finite_scalar_column_issues(deck_sheets)
+    if deck_issues or finite_scalar_hits:
+        detail = "; ".join((deck_issues + finite_scalar_hits)[:5])
         checks.append(_fail(
             "deck_design_finite",
             "critical",
-            "deck_design.xlsx has formula/non-finite errors: " + "; ".join(deck_issues[:5]),
+            "deck_design.xlsx has formula/non-finite errors: " + detail,
             0.0,
             1.0,
         ))
         errors.append("nonfinite_or_formula_error")
+        if finite_scalar_hits:
+            errors.append("nonfinite_cost_or_ratio")
     else:
         checks.append(CheckResult("deck_design_finite", True, "info", "deck_design.xlsx values are finite with zero formula errors.", 1.0, 1.0))
 

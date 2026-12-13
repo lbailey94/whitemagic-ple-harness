@@ -679,6 +679,8 @@ def _check_numeric_sheet_bounds(
             if c_idx >= len(row):
                 continue
             val = row[c_idx]
+            if _is_nonfinite_cell(val):
+                return False, f'{sheet_name} R{r_idx}C{c_idx + 1} has non-finite value (require cost < inf and finite deflection/ratio).'
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
             fval = float(val)

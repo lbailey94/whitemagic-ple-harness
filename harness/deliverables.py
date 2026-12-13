@@ -1004,6 +1004,134 @@ def _infer_zip_expected_extensions(instruction: str) -> list[str]:
     return []
 
 
+_NONFINITE_SCALAR_TOKENS = frozenset(
+    {"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"}
+)
+_GUARDED_SCALAR_RE = re.compile(r"cost|defl|drift|ratio|util", re.I)
+_RAW_NONFINITE_SCALAR_RE = re.compile(
+    r"""(?P<k>["']?[A-Za-z][A-Za-z0-9_ ]{0,40}(?:cost|defl\w*|drift\w*|ratio|util\w*)[A-Za-z0-9_ ]{0,20}["']?)"""
+    r"""\s*[:=]\s*["']?(?P<v>[+-]?(?:inf(?:inity)?|nan))["']?\b""",
+    re.I,
+)
+
+
+def _scalar_header_guarded(header: str) -> bool:
+    return bool(_GUARDED_SCALAR_RE.search(header or ""))
+
+
+def audit_submission_archive(
+    path: str,
+    *,
+    instruction: str = "",
+    required_extensions: list[str] | None = None,
+) -> list[str]:
+    """Pre-submission guard: finite cost/deflection/ratio and required zip extensions.
+
+    Zero answer leakage: rejects non-finite scalars and missing ``.xlsx`` /
+    ``.dxf`` / ``.pdf`` (and ``.json`` when named) only. It does not compare
+    magnitudes to expected answers. Returns ``[]`` when ``path`` is not a
+    readable local zip (container-only paths stay on the in-container check).
+    """
+    import math
+    import zipfile
+    from pathlib import Path
+
+    from harness.xlsx_utils import extract_xlsx_sheets, is_nonfinite_cell
+
+    src = Path(path)
+    if not src.is_file() or src.suffix.lower() != ".zip":
+        return []
+    issues: list[str] = []
+    req = (
+        [str(e).lower() for e in required_extensions if str(e).strip()]
+        if required_extensions is not None
+        else _infer_zip_expected_extensions(instruction)
+    )
+    try:
+        with zipfile.ZipFile(src, "r") as zf:
+            names = [n for n in zf.namelist() if n and not n.endswith("/")]
+            present: set[str] = set()
+            for name in names:
+                base = name.rsplit("/", 1)[-1].lower()
+                if "." in base:
+                    present.add("." + base.rsplit(".", 1)[-1])
+            if req:
+                missing = [ext for ext in req if ext not in present and not (ext == ".xlsx" and ".xlsm" in present)]
+                if missing:
+                    issues.append(
+                        "missing expected artifact extension(s) "
+                        + ", ".join(missing)
+                        + f" in submission.zip (present={sorted(present)})"
+                    )
+            for name in names:
+                low = name.lower()
+                if low.endswith((".xlsx", ".xlsm")) and zf.getinfo(name).file_size <= 20_000_000:
+                    try:
+                        sheets, sheet_issues = extract_xlsx_sheets(zf.read(name), name)
+                    except Exception as exc:
+                        issues.append(f"{name}: could not parse workbook ({exc})")
+                        continue
+                    for sheet_issue in sheet_issues:
+                        if "non-finite" in sheet_issue.lower():
+                            issues.append(f"{name}: {sheet_issue}")
+                    for sname, rows in sheets.items():
+                        if not rows:
+                            continue
+                        headers = [str(h or "").strip().lower() for h in rows[0]]
+                        cols = [i for i, h in enumerate(headers) if _scalar_header_guarded(h)]
+                        for r_idx, row in enumerate(rows[1:], start=2):
+                            for col in cols:
+                                if col >= len(row) or not is_nonfinite_cell(row[col]):
+                                    continue
+                                hdr = headers[col]
+                                kind = "cost" if "cost" in hdr else "deflection/ratio"
+                                issues.append(
+                                    f"{name} sheet {sname} R{r_idx} {hdr}={row[col]!s} "
+                                    f"is non-finite ({kind}; require cost < inf and finite deflection/ratio)"
+                                )
+                                if len(issues) >= 12:
+                                    return issues
+                elif low.endswith(".json") and zf.getinfo(name).file_size <= 5_000_000:
+                    text = zf.read(name).decode("utf-8", "replace")
+                    for match in _RAW_NONFINITE_SCALAR_RE.finditer(text):
+                        issues.append(
+                            f"{name}: non-finite scalar {match.group('k').strip()}="
+                            f"{match.group('v')} (require cost < inf and finite deflection/ratio)"
+                        )
+                    try:
+                        obj = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+
+                    def _walk(node: Any, key: str = "") -> None:
+                        if len(issues) >= 12:
+                            return
+                        if isinstance(node, dict):
+                            for k, val in node.items():
+                                _walk(val, str(k))
+                        elif isinstance(node, list):
+                            for val in node[:500]:
+                                _walk(val, key)
+                        elif _scalar_header_guarded(key):
+                            bad = False
+                            if isinstance(node, float) and not math.isfinite(node):
+                                bad = True
+                            elif isinstance(node, str) and node.strip().lower() in _NONFINITE_SCALAR_TOKENS:
+                                bad = True
+                            if bad:
+                                issues.append(
+                                    f"{name}: non-finite scalar {key}={node} "
+                                    "(require cost < inf and finite deflection/ratio)"
+                                )
+
+                    _walk(obj)
+    except zipfile.BadZipFile:
+        issues.append(f"{src.name}: invalid zip archive")
+    if len(issues) > 12:
+        return issues[:12]
+    return issues
+
+
 def _infer_cost_bound(instruction: str) -> float | None:
     """Extract explicit finite cost upper bound from instruction text if present."""
     if not instruction:
@@ -1085,6 +1213,7 @@ ERROR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#NULL
 SPATIAL_TYPES = {'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace', 'IfcSpatialElement', 'IfcSpatialStructureElement'}
 FLOW_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment', 'IfcDistributionFlowElement', 'IfcFlowFitting', 'IfcFlowTerminal', 'IfcEnergyConversionDevice')
 SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment')
+FITTING_TYPES = ('IfcFlowFitting', 'IfcPipeFitting', 'IfcDuctFitting', 'IfcCableCarrierFitting')
 CONSUMER_TYPES = ('IfcFlowTerminal', 'IfcEnergyConversionDevice')
 
 def _pt_dist(a, b):
@@ -1260,6 +1389,10 @@ def _consumer_label(ent):
     except Exception:
         return 'consumer'
 
+def _surface_unreached(ids):
+    # Names only. No coordinates, target length, or route geometry.
+    return sorted((str(s) for s in ids), key=lambda s: (0 if s.upper().startswith('CRAH') else 1, s))
+
 def _check_ifc_text_fallback(txt, label):
     issues = []
     sm = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", txt)
@@ -1388,6 +1521,7 @@ def _check_ifc_text_fallback(txt, label):
     seg_ids = set()
     consumers = []
     seg_types_u = tuple(t.upper() for t in SEGMENT_TYPES)
+    fit_types_u = tuple(t.upper() for t in FITTING_TYPES)
     flow_types_u = tuple(t.upper() for t in FLOW_TYPES)
     cons_types_u = tuple(t.upper() for t in CONSUMER_TYPES)
 
@@ -1410,7 +1544,7 @@ def _check_ifc_text_fallback(txt, label):
                     cid = gid
             cpos = _placement_pos(int(args[5][1:])) if len(args) >= 6 and args[5].startswith('#') else None
             consumers.append((eid, cid, cpos))
-        elif tp in seg_types_u or (segs == 0 and tp in flow_types_u):
+        elif tp in seg_types_u or tp in fit_types_u or (segs == 0 and tp in flow_types_u):
             seg_ids.add(eid)
             if len(args) >= 7 and args[6].startswith('#'):
                 pds = entities.get(int(args[6][1:]))
@@ -1442,6 +1576,7 @@ def _check_ifc_text_fallback(txt, label):
                 ok = True
         if not ok:
             unreached_consumers.append(cid)
+    unreached_consumers = _surface_unreached(unreached_consumers)
 
     connectivity_ok = bool(routed_length_mm > 0.0 and not unreached_consumers)
     if shapes == 0:
@@ -1452,7 +1587,7 @@ def _check_ifc_text_fallback(txt, label):
         if routed_length_mm <= 0.0:
             issues.append(
                 f'{label}: IFC routed_length_mm={routed_length_mm:.1f} <= 0 '
-                f'(zero-length segment geometry / ERR_CONNECTIVITY)'
+                f'(empty-segment / zero-length IfcFlowSegment/IfcFlowFitting geometry / ERR_CONNECTIVITY)'
             )
         if unreached_consumers:
             issues.append(
@@ -1552,10 +1687,20 @@ def check_ifc(p, label):
                             break
                     except RuntimeError:
                         pass
+                is_fit = False
+                for ft_name in FITTING_TYPES:
+                    try:
+                        if e.is_a(ft_name):
+                            is_fit = True
+                            break
+                    except RuntimeError:
+                        pass
                 if is_seg:
                     seg_geom += 1
                     seg_ids.add(e.id())
-                if is_seg or (not is_consumer and is_flow):
+                elif is_fit:
+                    seg_ids.add(e.id())
+                if is_seg or is_fit or (not is_consumer and is_flow):
                     origin = _ifc_placement_origin(e, scale_mm)
                     ent_len = 0.0
                     ent_pts = []
@@ -1564,7 +1709,10 @@ def check_ifc(p, label):
                             l, epts = _ifc_item_length_and_endpoints(item, origin, scale_mm)
                             ent_len += l
                             ent_pts.extend(epts)
-                    if is_seg or (seg_geom == 0 and ent_len > 0.0):
+                    if (is_seg or is_fit) and ent_len > 0.0:
+                        routed_length_mm += ent_len
+                        seg_endpoints.extend(ent_pts)
+                    elif (not is_seg and not is_fit) and seg_geom == 0 and ent_len > 0.0:
                         routed_length_mm += ent_len
                         seg_endpoints.extend(ent_pts)
 
@@ -1585,6 +1733,7 @@ def check_ifc(p, label):
                     ok = True
             if not ok:
                 unreached_consumers.append(cid_label)
+        unreached_consumers = _surface_unreached(unreached_consumers)
 
         connectivity_ok = bool(routed_length_mm > 0.0 and not unreached_consumers)
         if not prods or non_spatial == 0:
@@ -1603,7 +1752,7 @@ def check_ifc(p, label):
             if routed_length_mm <= 0.0:
                 issues.append(
                     f'{label}: IFC routed_length_mm={routed_length_mm:.1f} <= 0 '
-                    f'(zero-length segment geometry / ERR_CONNECTIVITY; classes={by_cls})'
+                    f'(empty-segment / zero-length IfcFlowSegment/IfcFlowFitting geometry / ERR_CONNECTIVITY)'
                 )
             if unreached_consumers:
                 issues.append(
@@ -1771,11 +1920,15 @@ def check_xlsx_bytes(raw_bytes, label):
                                 seen_scenarios.add(sv)
                     for cc in cost_cols:
                         if cc < len(row):
+                            if _cell_nonfinite(row[cc]):
+                                bound_hits.append(f'{sname}!R{r_idx}C{cc + 1}=non-finite cost (require cost < inf)')
                             fv = _as_finite_float(row[cc])
                             if fv is not None and cost_bound is not None and fv >= float(cost_bound):
                                 bound_hits.append(f'{sname}!R{r_idx}C{cc + 1}={fv} >= bound {cost_bound}')
                     for rc in ratio_cols:
                         if rc < len(row):
+                            if _cell_nonfinite(row[rc]):
+                                bound_hits.append(f'{sname}!R{r_idx}C{rc + 1}=non-finite deflection/ratio')
                             sv = str(row[rc] or '').strip().lower()
                             if sv in ('tbd', 'todo', 'n/a', '--'):
                                 bound_hits.append(f'{sname}!R{r_idx}C{rc + 1}={sv}')
@@ -1895,6 +2048,14 @@ def check_json_text(text, label):
     issues = []
     scalars = {}
     seen_scenarios = set()
+    for m in re.finditer(
+        r'["\']?([A-Za-z][A-Za-z0-9_ ]{0,40}(?:cost|defl\w*|drift\w*|ratio|util\w*)[A-Za-z0-9_ ]{0,20})["\']?\s*[:=]\s*["\']?([+-]?(?:inf(?:inity)?|nan))["\']?\b',
+        text or '',
+        re.I,
+    ):
+        issues.append(
+            f'{label}: non-finite scalar {m.group(1).strip()}={m.group(2)} (require cost < inf and finite deflection/ratio)'
+        )
     cost_bound = cfg.get('cost_bound')
     expected_scenarios = [str(s).strip() for s in (cfg.get('expected_scenarios') or []) if str(s).strip()]
     try:

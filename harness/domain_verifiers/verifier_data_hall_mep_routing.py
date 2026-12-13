@@ -41,6 +41,7 @@ TASK_SPEC: dict[str, Any] = {
         "Using nominal pipe size or a bare GPM/area ratio instead of v_fps=0.4085·GPM/d_internal_in²",
         "Accepting an empty, non-Python, or ZIP-masquerading solution.py as a routing deliverable",
         "Letting CHW velocity leave the 2–8 ft/s band or feeder drop exceed the stated percent limit while still accepting the route",
+        "Accepting IfcFlowSegment or IfcFlowFitting geometry whose routed length is zero, or a named CRAH consumer the route never reaches",
     ],
 }
 
@@ -324,6 +325,258 @@ def check_chw_pipe_velocity(
     )
 
 
+_ROUTED_TYPES = {
+    "IFCFLOWSEGMENT",
+    "IFCPIPESEGMENT",
+    "IFCDUCTSEGMENT",
+    "IFCCABLECARRIERSEGMENT",
+    "IFCFLOWFITTING",
+    "IFCPIPEFITTING",
+    "IFCDUCTFITTING",
+    "IFCCABLECARRIERFITTING",
+}
+_CONSUMER_TYPES = {"IFCFLOWTERMINAL", "IFCENERGYCONVERSIONDEVICE"}
+_PROXIMITY_MM = 1500.0
+
+
+def _split_top_args(body: str) -> list[str]:
+    args: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_q = False
+    for ch in body:
+        if ch == "'":
+            in_q = not in_q
+            buf.append(ch)
+        elif not in_q and ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif not in_q and ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif not in_q and depth == 0 and ch == ",":
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        args.append("".join(buf).strip())
+    return args
+
+
+def _finite_floats(text: str) -> list[float]:
+    out: list[float] = []
+    for raw in re.findall(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text):
+        try:
+            val = float(raw)
+        except ValueError:
+            continue
+        if math.isfinite(val):
+            out.append(val)
+    return out
+
+
+def _pt_dist(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def _add_pts(
+    a: tuple[float, float, float], b: tuple[float, float, float]
+) -> tuple[float, float, float]:
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _surface_unreached(ids: list[str]) -> list[str]:
+    """Sort consumer ids with CRAH names first. Names only — no coordinates or target length."""
+    return sorted(ids, key=lambda s: (0 if s.upper().startswith("CRAH") else 1, s))
+
+
+def check_routed_ifc_text(text: str) -> CheckResult:
+    """Require IfcFlowSegment/IfcFlowFitting length > 0 and reached consumers.
+
+    Measured length is taken from the file. The message names unreached consumers
+    and does not propose coordinates, a target length, or a route.
+    """
+    raw = text or ""
+    scale = 1.0
+    if re.search(r"IFCSIUNIT\s*\([^)]*'LENGTHUNIT'\s*,\s*\$\s*,\s*\.METRE\.", raw, re.I):
+        scale = 1000.0
+    elif re.search(r"IFCSIUNIT\s*\([^)]*'LENGTHUNIT'\s*,\s*\.CENTI\.", raw, re.I):
+        scale = 10.0
+
+    entities: dict[int, tuple[str, str]] = {}
+    for match in re.finditer(
+        r"#(\d+)\s*=\s*(IFC[A-Z0-9_]+)\s*\(([^;]*?)\)\s*;", raw, re.I | re.S
+    ):
+        entities[int(match.group(1))] = (match.group(2).upper(), match.group(3))
+
+    def _point(pid: int) -> tuple[float, float, float] | None:
+        ent = entities.get(pid)
+        if not ent or ent[0] != "IFCCARTESIANPOINT":
+            return None
+        nums = [n * scale for n in _finite_floats(ent[1])]
+        if len(nums) >= 2:
+            return (nums[0], nums[1], nums[2] if len(nums) > 2 else 0.0)
+        return None
+
+    def _placement(pid: int, depth: int = 0) -> tuple[float, float, float] | None:
+        if depth > 10 or pid not in entities:
+            return None
+        tp, body = entities[pid]
+        if tp != "IFCLOCALPLACEMENT":
+            return None
+        args = _split_top_args(body)
+        origin = (0.0, 0.0, 0.0)
+        if args and args[0].startswith("#"):
+            parent = _placement(int(args[0][1:]), depth + 1)
+            if parent is not None:
+                origin = parent
+        if len(args) >= 2 and args[1].startswith("#"):
+            axis = entities.get(int(args[1][1:]))
+            if axis and axis[0].startswith("IFCAXIS2PLACEMENT"):
+                ax_args = _split_top_args(axis[1])
+                if ax_args and ax_args[0].startswith("#"):
+                    pt = _point(int(ax_args[0][1:]))
+                    if pt is not None:
+                        return _add_pts(origin, pt)
+        return origin
+
+    def _item_len(
+        iid: int, origin: tuple[float, float, float]
+    ) -> tuple[float, list[tuple[float, float, float]]]:
+        ent = entities.get(iid)
+        if not ent:
+            return 0.0, []
+        tp, body = ent
+        args = _split_top_args(body)
+        if tp == "IFCEXTRUDEDAREASOLID":
+            depth_vals = _finite_floats(args[3]) if len(args) >= 4 else []
+            dist = depth_vals[0] * scale if depth_vals and depth_vals[0] > 0.0 else 0.0
+            p0 = origin
+            if len(args) >= 2 and args[1].startswith("#"):
+                axis = entities.get(int(args[1][1:]))
+                if axis:
+                    ax_args = _split_top_args(axis[1])
+                    if ax_args and ax_args[0].startswith("#"):
+                        pt = _point(int(ax_args[0][1:]))
+                        if pt is not None:
+                            p0 = _add_pts(origin, pt)
+            if dist <= 0.0:
+                return 0.0, []
+            return dist, [p0, (p0[0], p0[1], p0[2] + dist)]
+        if tp == "IFCPOLYLINE":
+            pts = [_add_pts(origin, p) for pid in re.findall(r"#(\d+)", body) if (p := _point(int(pid)))]
+            length = sum(_pt_dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+            return (length, [pts[0], pts[-1]]) if length > 0.0 and pts else (0.0, [])
+        if tp == "IFCSWEPTDISKSOLID" and args and args[0].startswith("#"):
+            return _item_len(int(args[0][1:]), origin)
+        return 0.0, []
+
+    adj: dict[int, set[int]] = {}
+
+    def _link(a: int, b: int) -> None:
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+
+    for eid, (tp, body) in entities.items():
+        if tp in {"IFCRELCONNECTSPORTS", "IFCRELCONNECTSPORTTOELEMENT", "IFCRELCONNECTSELEMENTS"}:
+            refs = [int(x) for x in re.findall(r"#(\d+)", body)]
+            for i in range(len(refs) - 1):
+                _link(refs[i], refs[i + 1])
+        elif tp in {"IFCRELNESTS", "IFCRELAGGREGATES"}:
+            args = _split_top_args(body)
+            if len(args) >= 6:
+                for origin_id in re.findall(r"#(\d+)", args[4]):
+                    for member_id in re.findall(r"#(\d+)", args[5]):
+                        _link(int(origin_id), int(member_id))
+
+    routed_mm = 0.0
+    endpoints: list[tuple[float, float, float]] = []
+    routed_ids: set[int] = set()
+    consumers: list[tuple[int, str, tuple[float, float, float] | None]] = []
+    for eid, (tp, body) in entities.items():
+        args = _split_top_args(body)
+        origin = (0.0, 0.0, 0.0)
+        if len(args) >= 6 and args[5].startswith("#"):
+            placed = _placement(int(args[5][1:]))
+            if placed is not None:
+                origin = placed
+        if tp in _CONSUMER_TYPES:
+            label = f"#{eid}"
+            if len(args) >= 3 and args[2].startswith("'") and len(args[2]) >= 2:
+                name = args[2].strip("'").strip()
+                if name:
+                    label = name
+            cpos = placed if len(args) >= 6 and args[5].startswith("#") else None
+            consumers.append((eid, label, cpos if len(args) >= 6 and args[5].startswith("#") else None))
+            continue
+        if tp not in _ROUTED_TYPES:
+            continue
+        routed_ids.add(eid)
+        if len(args) < 7 or not args[6].startswith("#"):
+            continue
+        shape = entities.get(int(args[6][1:]))
+        if not shape or shape[0] != "IFCPRODUCTDEFINITIONSHAPE":
+            continue
+        for rep_id in re.findall(r"#(\d+)", shape[1]):
+            rep = entities.get(int(rep_id))
+            if not rep or rep[0] != "IFCSHAPEREPRESENTATION":
+                continue
+            rep_args = _split_top_args(rep[1])
+            items = rep_args[3] if len(rep_args) >= 4 else rep[1]
+            for item_id in re.findall(r"#(\d+)", items):
+                length, pts = _item_len(int(item_id), origin)
+                if length > 0.0:
+                    routed_mm += length
+                    endpoints.extend(pts)
+
+    reached = set(routed_ids)
+    queue = list(routed_ids)
+    while queue:
+        cur = queue.pop()
+        for nxt in adj.get(cur, ()):
+            if nxt not in reached:
+                reached.add(nxt)
+                queue.append(nxt)
+
+    unreached: list[str] = []
+    for eid, label, cpos in consumers:
+        ok = eid in reached
+        if not ok and cpos is not None and endpoints:
+            ok = any(_pt_dist(cpos, ep) <= _PROXIMITY_MM for ep in endpoints)
+        if not ok:
+            unreached.append(label)
+    unreached = _surface_unreached(unreached)
+    routed_mm = round(routed_mm, 3)
+    passed = routed_mm > 0.0 and not unreached
+    if routed_mm <= 0.0:
+        message = (
+            f"routed_mm={routed_mm:.3f} <= 0; empty-segment "
+            "IfcFlowSegment/IfcFlowFitting geometry rejected"
+        )
+        if unreached:
+            message += "; unreached consumer(s): " + ", ".join(unreached[:25])
+    elif unreached:
+        message = "unreached consumer(s): " + ", ".join(unreached[:25])
+    else:
+        message = f"routed_mm={routed_mm:.3f} > 0; named consumers reached"
+    return CheckResult(
+        name="routed_ifc_geometry",
+        passed=passed,
+        severity="info" if passed else "fatal",
+        message=message,
+        measured={"routed_mm": float(routed_mm), "unreached_consumers": list(unreached)},
+        expected={"routed_mm_gt": 0.0, "unreached_consumers": []},
+    )
+
+
+def _ifc_outputs(root: Path) -> list[Path]:
+    out = root / _MODEL_DIR / "output"
+    if not out.is_dir():
+        return []
+    return sorted(path for path in out.glob("*.ifc") if path.is_file())
+
+
 def _resolve_deliverable(root: Path, spec: str) -> Path:
     parts = Path(spec).parts
     if _MODEL_DIR in parts:
@@ -412,6 +665,15 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                     expected={"has_def": 1.0, "has_number": 1.0},
                 ).to_dict()
             )
+    for ifc_path in _ifc_outputs(root):
+        try:
+            ifc_text = ifc_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            ifc_text = ""
+        routed = check_routed_ifc_text(ifc_text)
+        checks.append(routed.to_dict())
+        if not routed.passed:
+            blocking.append(f"{ifc_path.name}: {routed.message}")
     if final_message.strip():
         checks.append(
             CheckResult(

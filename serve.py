@@ -84,6 +84,7 @@ from harness.deliverables import (
     build_self_check_command,
     build_turn0_manifest_command,
     detect_binary_read_rejection,
+    audit_submission_archive,
     extract_expected_deliverables,
     extract_marker_json,
     extract_project_roots,
@@ -2902,6 +2903,24 @@ class Agent:
             ver_dict["self_check"] = self_check
             for iss in self_check.get("critical_issues") or []:
                 file_errors.append(f"[OUTPUT-SELF-CHECK] {iss}")
+            for target in check_targets:
+                if not str(target).lower().endswith(".zip"):
+                    continue
+                pre_issues = audit_submission_archive(
+                    target,
+                    instruction=getattr(self.session, "instruction", "") or "",
+                )
+                for iss in pre_issues:
+                    msg = f"[PRE-SUBMIT] {iss}"
+                    if msg not in file_errors:
+                        file_errors.append(msg)
+                if pre_issues:
+                    directive = (
+                        "Pre-submission guard: keep cost finite (cost < inf), keep deflection/ratio finite, "
+                        "and include every required .xlsx/.dxf/.pdf member inside submission.zip."
+                    )
+                    if directive not in ver.repair_directives:
+                        ver.repair_directives.append(directive)
                 if any(tok in str(iss).lower() for tok in ("routed_length", "connectivity", "unreached")):
                     ifc_connectivity_failed = True
             for fpath, fmeta in (self_check.get("files") or {}).items():
@@ -2933,7 +2952,16 @@ class Agent:
         if isinstance(quantities, dict):
             for qk, qv in quantities.items():
                 val = qv.get("value") if isinstance(qv, dict) else qv
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if isinstance(val, str) and any(
+                    tok in str(qk).lower() for tok in ("cost", "defl", "drift", "ratio", "util")
+                ) and val.strip().lower() in {
+                    "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"
+                }:
+                    file_errors.append(f"[FINITE-GUARD] quantity '{qk}' is non-finite ({val}).")
+                    ver.repair_directives.append(
+                        f"Compute a finite value for '{qk}' (cost < inf; deflection/ratio must be finite)."
+                    )
+                elif isinstance(val, (int, float)) and not isinstance(val, bool):
                     fv = float(val)
                     if not math.isfinite(fv):
                         file_errors.append(f"[FINITE-GUARD] quantity '{qk}' is non-finite ({val}).")
