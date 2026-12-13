@@ -11,12 +11,31 @@ metres squared per second, and metres of fluid head.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import math
 import re
+import sys
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
+
+try:
+    from harness.domain_verifiers.verifier_data_hall_mep_routing import (
+        check_routed_ifc_text,
+    )
+except ImportError:  # pragma: no cover - fallback when loaded standalone by path
+    _sibling = Path(__file__).with_name("verifier_data_hall_mep_routing.py")
+    _spec = importlib.util.spec_from_file_location(
+        "_wm_domain_verifier_data_hall_mep_routing", _sibling
+    )
+    if _spec is None or _spec.loader is None:
+        raise
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = _mod
+    _spec.loader.exec_module(_mod)
+    check_routed_ifc_text = _mod.check_routed_ifc_text
 
 
 TASK_SPEC: dict[str, Any] = {
@@ -50,12 +69,13 @@ TASK_SPEC: dict[str, Any] = {
         "Computing chilled-water velocity from GPM or L/s while the Darcy routine assumes m^3/s, understating velocity by orders of magnitude.",
         "Packaging an empty or non-numeric solution.py, or a corrupt ZIP, at dc_model__hall_seed005_d100__mep_routing/output/solution.py.",
         "Ignoring the jog required where an offset grid shifts the hot-aisle corridor relative to the column-free band, so tray bend radius and duct fittings re-enter the column exclusion zone.",
+        "Accepting IfcFlowSegment or IfcFlowFitting geometry whose routed length is zero, or a named CRAH consumer the route never reaches.",
+        "Treating a non-finite grid offset, plenum depth, Darcy limit, or zero-length centerline as clearance or headroom.",
     ],
 }
 
-_DELIVERABLE_SUFFIX = (
-    "dc_model__hall_seed005_d100__mep_routing/output/solution.py"
-)
+_MODEL_DIR = "dc_model__hall_seed005_d100__mep_routing"
+_DELIVERABLE_SUFFIX = f"{_MODEL_DIR}/output/solution.py"
 _G = 9.80665  # m/s^2, standard gravity
 
 
@@ -166,6 +186,10 @@ def distance_segment_to_aabb_m(
     A segment that enters the rectangle has distance 0. Otherwise the distance is
     the minimum of endpoint-to-rectangle and segment-to-each-edge distances.
     """
+    if not all(
+        math.isfinite(v) for v in (x1, y1, x2, y2, xmin, ymin, xmax, ymax)
+    ):
+        raise ValueError("Route and column geometry must be finite metres.")
     if xmin > xmax or ymin > ymax:
         raise ValueError("AABB minimums must not exceed maximums")
     if _point_in_aabb(x1, y1, xmin, ymin, xmax, ymax) or _point_in_aabb(
@@ -207,6 +231,37 @@ def check_route_column_clearance(
     A negative clearance is a physical clash.
     """
     name = "route_column_clearance"
+    coords = (
+        x1_m,
+        y1_m,
+        x2_m,
+        y2_m,
+        column_xmin_m,
+        column_ymin_m,
+        column_xmax_m,
+        column_ymax_m,
+        mep_half_width_m,
+        insulation_m,
+        required_clearance_m,
+    )
+    if not all(math.isfinite(v) for v in coords):
+        return CheckResult(
+            name=name,
+            passed=False,
+            severity="fatal",
+            message="Route and column geometry must be finite metres.",
+            measured=None,
+            expected=required_clearance_m,
+        )
+    if math.hypot(x2_m - x1_m, y2_m - y1_m) <= 0.0:
+        return CheckResult(
+            name=name,
+            passed=False,
+            severity="fatal",
+            message="Zero-length centerline is not a route.",
+            measured=0.0,
+            expected=required_clearance_m,
+        )
     if min(mep_half_width_m, insulation_m, required_clearance_m) < 0.0:
         return CheckResult(
             name=name,
@@ -287,6 +342,15 @@ def check_plenum_stack(
         sprinkler_drop_mm,
         *list(gaps_mm),
     ]
+    if not all(math.isfinite(p) for p in parts):
+        return CheckResult(
+            name=name,
+            passed=False,
+            severity="fatal",
+            message="Plenum dimensions must be finite millimetres.",
+            measured=None,
+            expected=available_mm,
+        )
     if any(p < 0.0 for p in parts):
         return CheckResult(
             name=name,
@@ -329,10 +393,12 @@ def darcy_friction_factor(reynolds: float, epsilon_m: float, diameter_m: float) 
     Valid as an explicit turbulent approximation for Re above about 5000 and
     relative roughness about 1e-6 to 1e-2. epsilon and diameter are metres.
     """
+    if not all(math.isfinite(v) for v in (reynolds, epsilon_m, diameter_m)):
+        raise ValueError("Darcy inputs must be finite")
     if diameter_m <= 0.0:
         raise ValueError("diameter_m must be positive")
     if reynolds <= 0.0:
-        return 0.0
+        raise ValueError("reynolds must be positive")
     if reynolds < 2300.0:
         return 64.0 / reynolds
     rel = epsilon_m / diameter_m
@@ -365,28 +431,47 @@ def check_chw_darcy(
     """
     name = "chw_darcy"
     expected = {"v_max_m_s": v_max_m_s, "hf_max_m": hf_max_m}
-    if diameter_m <= 0.0 or nu_m2_s <= 0.0 or length_m < 0.0 or roughness_m < 0.0:
+    dims = (
+        flow_m3_s,
+        diameter_m,
+        length_m,
+        roughness_m,
+        nu_m2_s,
+        v_max_m_s,
+        hf_max_m,
+    )
+    if (
+        not all(math.isfinite(v) for v in dims)
+        or diameter_m <= 0.0
+        or nu_m2_s <= 0.0
+        or length_m <= 0.0
+        or roughness_m < 0.0
+        or flow_m3_s <= 0.0
+        or v_max_m_s <= 0.0
+        or hf_max_m <= 0.0
+    ):
         return CheckResult(
             name=name,
             passed=False,
             severity="fatal",
-            message="Diameter and viscosity must be positive; length and roughness must be non-negative.",
-            measured=None,
-            expected=expected,
-        )
-    if flow_m3_s < 0.0 or v_max_m_s < 0.0 or hf_max_m < 0.0:
-        return CheckResult(
-            name=name,
-            passed=False,
-            severity="fatal",
-            message="Flow and allowable velocity and head loss must be non-negative.",
+            message="CHW flow, diameter, length, viscosity, and limits must be finite and physically positive.",
             measured=None,
             expected=expected,
         )
     area = math.pi * diameter_m * diameter_m / 4.0
     velocity = flow_m3_s / area
     reynolds = velocity * diameter_m / nu_m2_s
-    friction = darcy_friction_factor(reynolds, roughness_m, diameter_m)
+    try:
+        friction = darcy_friction_factor(reynolds, roughness_m, diameter_m)
+    except ValueError as exc:
+        return CheckResult(
+            name=name,
+            passed=False,
+            severity="fatal",
+            message=str(exc),
+            measured=None,
+            expected=expected,
+        )
     hf = friction * (length_m / diameter_m) * velocity * velocity / (2.0 * _G)
     passed = velocity <= v_max_m_s + 1e-12 and hf <= hf_max_m + 1e-12
     return CheckResult(
@@ -411,11 +496,12 @@ def check_offset_structural_clearance(
     column_half_width_mm: float,
     mep_half_width_mm: float,
     required_clear_mm: float,
+    insulation_mm: float = 0.0,
 ) -> CheckResult:
     """One-dimensional clearance after shifting the column onto the structural grid.
 
     real_column_x = architectural_column_x + offset.
-    clearance = |route_x - real_column_x| - column_half_width - mep_half_width.
+    clearance = |route_x - real_column_x| - column_half_width - mep_half_width - insulation.
     Millimetres. A design that only subtracts the architectural column location
     is unsafe whenever offset is nonzero. Passes when clearance >= required.
     """
@@ -424,21 +510,36 @@ def check_offset_structural_clearance(
         column_half_width_mm,
         mep_half_width_mm,
         required_clear_mm,
+        insulation_mm,
     )
-    if min(dims) < 0.0:
+    if (
+        not all(
+            math.isfinite(v)
+            for v in (route_x_mm, arch_column_x_mm, offset_mm, *dims)
+        )
+        or min(dims) < 0.0
+    ):
         return CheckResult(
             name=name,
             passed=False,
             severity="fatal",
-            message="Half-widths and required clearance must be non-negative millimetres.",
+            message="Coordinates, half-widths, insulation, and required clearance must be finite millimetres.",
             measured=None,
             expected=required_clear_mm,
         )
     real_column_x = arch_column_x_mm + offset_mm
     architectural_clearance = (
-        abs(route_x_mm - arch_column_x_mm) - column_half_width_mm - mep_half_width_mm
+        abs(route_x_mm - arch_column_x_mm)
+        - column_half_width_mm
+        - mep_half_width_mm
+        - insulation_mm
     )
-    clearance = abs(route_x_mm - real_column_x) - column_half_width_mm - mep_half_width_mm
+    clearance = (
+        abs(route_x_mm - real_column_x)
+        - column_half_width_mm
+        - mep_half_width_mm
+        - insulation_mm
+    )
     passed = clearance + 1e-9 >= required_clear_mm
     false_architectural_pass = (
         architectural_clearance + 1e-9 >= required_clear_mm and not passed
@@ -463,6 +564,7 @@ def check_offset_structural_clearance(
             "real_column_x_mm": real_column_x,
             "architectural_clearance_mm": architectural_clearance,
             "false_architectural_pass": false_architectural_pass,
+            "insulation_mm": insulation_mm,
         },
     )
 
@@ -481,6 +583,15 @@ def check_length_unit_consistency(
     (for example 0.3 where 300 mm was intended) when plausible bounds are set for the bay.
     """
     name = "length_unit_consistency"
+    if not all(math.isfinite(v) for v in (value, min_plausible, max_plausible)):
+        return CheckResult(
+            name=name,
+            passed=False,
+            severity="fatal",
+            message="Length value and plausible bounds must be finite.",
+            measured={"value": value, "unit": unit},
+            expected={"unit": expected_unit, "min": min_plausible, "max": max_plausible},
+        )
     if min_plausible > max_plausible:
         return CheckResult(
             name=name,
@@ -521,38 +632,94 @@ def _python_content_errors(text: str) -> list[str]:
     if not text.strip():
         errors.append("solution.py is empty")
         return errors
-    if "def " not in text:
+    if "\ufffd" in text:
+        errors.append("solution.py is not valid UTF-8")
+        return errors
+    try:
+        ast.parse(text)
+    except SyntaxError as exc:
+        errors.append(f"solution.py has a Python syntax error: {exc.msg}")
+    if not re.search(r"^\s*(?:async\s+)?def\s+\w+\s*\(", text, re.M):
         errors.append("solution.py is missing a function definition")
     if re.search(r"[0-9]", text) is None:
         errors.append("solution.py is missing required numeric route data")
     return errors
 
 
-def _zip_members_named_solution(path: Path) -> tuple[list[str], list[str]]:
-    """Return (matching member texts errors-or-empty, blocking errors)."""
+def _ifc_outputs(root: Path) -> list[Path]:
+    out = root / _MODEL_DIR / "output"
+    if not out.is_dir():
+        return []
+    return sorted(path for path in out.glob("*.ifc") if path.is_file())
+
+
+def _zip_members_named_solution(
+    path: Path,
+) -> tuple[list[str], list[tuple[str, str]], list[str]]:
+    """Return (matching solution texts, (ifc_name, ifc_text) pairs, blocking errors)."""
     blocking: list[str] = []
     try:
         with zipfile.ZipFile(path) as zf:
-            names = [n for n in zf.namelist() if n.endswith("solution.py") and not n.endswith("/")]
+            names = [
+                n
+                for n in zf.namelist()
+                if not n.endswith("/")
+                and n.replace("\\", "/").lstrip("/").endswith(_DELIVERABLE_SUFFIX)
+            ]
             if not names:
-                blocking.append(f"{path.name} does not contain solution.py")
-                return [], blocking
-            texts = []
-            for name in names:
-                texts.append(zf.read(name).decode("utf-8", errors="replace"))
-            return texts, blocking
+                blocking.append(
+                    f"{path.name} does not contain {_DELIVERABLE_SUFFIX}"
+                )
+                return [], [], blocking
+            texts = [zf.read(name).decode("utf-8") for name in names]
+            ifc_entries: list[tuple[str, str]] = []
+            for member in sorted(zf.namelist()):
+                if not member.endswith("/") and member.lower().endswith(".ifc"):
+                    try:
+                        ifc_text = zf.read(member).decode("utf-8")
+                    except UnicodeDecodeError:
+                        ifc_text = ""
+                    ifc_entries.append((Path(member).name, ifc_text))
+            return texts, ifc_entries, blocking
     except zipfile.BadZipFile:
         blocking.append(f"corrupt zip archive: {path.name}")
-        return [], blocking
+        return [], [], blocking
+    except UnicodeDecodeError:
+        blocking.append(f"solution.py in {path.name} is not valid UTF-8")
+        return [], [], blocking
+
+
+def _check_ifc_entries(
+    entries: list[tuple[str, str]],
+    checks: list[CheckResult],
+    blocking: list[str],
+) -> None:
+    for ifc_name, ifc_text in entries:
+        routed = check_routed_ifc_text(ifc_text)
+        checks.append(
+            CheckResult(
+                name=routed.name,
+                passed=routed.passed,
+                severity=routed.severity,
+                message=routed.message,
+                measured=routed.measured,
+                expected=routed.expected,
+                details={"file": ifc_name},
+            )
+        )
+        if not routed.passed:
+            blocking.append(f"{ifc_name}: {routed.message}")
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[str, Any]:
-    """Verify the PLE solution.py path, including ZIP packaging failures.
+    """Verify the PLE solution.py path, including ZIP packaging and IFC geometry.
 
     Accepts root/dc_model__hall_seed005_d100__mep_routing/output/solution.py
-    or a ZIP anywhere under root whose member path ends with solution.py and
-    whose extracted text satisfies the same content rules. An empty file or a
-    corrupt archive is a blocking error. final_message is not required.
+    or a ZIP anywhere under root whose member path ends with that suffix and
+    whose extracted text satisfies the same content rules. An empty file,
+    non-UTF-8/invalid Python, or a corrupt archive is a blocking error. Any
+    delivered ``*.ifc`` files are validated with ``check_routed_ifc_text``.
+    final_message is not required.
     """
     root = Path(root_dir)
     checks: list[CheckResult] = []
@@ -560,8 +727,15 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
     target = root / _DELIVERABLE_SUFFIX
 
     if target.is_file():
-        text = target.read_text(encoding="utf-8", errors="replace")
-        content_errors = _python_content_errors(text)
+        raw = target.read_bytes()
+        if raw.startswith(b"PK"):
+            content_errors = ["solution.py begins with PK zip magic, not Python"]
+        else:
+            try:
+                text = raw.decode("utf-8")
+                content_errors = _python_content_errors(text)
+            except UnicodeDecodeError:
+                content_errors = ["solution.py is not valid UTF-8"]
         ok = not content_errors
         checks.append(
             CheckResult(
@@ -572,10 +746,18 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                 if ok
                 else "; ".join(content_errors),
                 measured={"bytes": target.stat().st_size, "path": _DELIVERABLE_SUFFIX},
-                expected="non-empty Python with a function and numeric data",
+                expected="non-empty UTF-8 Python with a function and numeric data",
             )
         )
         blocking.extend(content_errors)
+        disk_ifcs: list[tuple[str, str]] = []
+        for ifc_path in _ifc_outputs(root):
+            try:
+                ifc_text = ifc_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                ifc_text = ""
+            disk_ifcs.append((ifc_path.name, ifc_text))
+        _check_ifc_entries(disk_ifcs, checks, blocking)
     else:
         zip_paths = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".zip")
         if not zip_paths:
@@ -593,18 +775,21 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
             blocking.append(message)
         else:
             found_ok = False
+            zip_checks: list[CheckResult] = []
+            zip_blocking: list[str] = []
+            winning_ifcs: list[tuple[str, str]] = []
             for zp in zip_paths:
-                texts, zip_errors = _zip_members_named_solution(zp)
+                texts, ifc_entries, zip_errors = _zip_members_named_solution(zp)
                 if zip_errors and not texts:
-                    blocking.extend(zip_errors)
-                    checks.append(
+                    zip_blocking.extend(zip_errors)
+                    zip_checks.append(
                         CheckResult(
                             name="deliverable_zip",
                             passed=False,
                             severity="fatal",
                             message="; ".join(zip_errors),
                             measured=str(zp),
-                            expected="readable zip containing solution.py",
+                            expected=f"readable zip containing {_DELIVERABLE_SUFFIX}",
                         )
                     )
                     continue
@@ -614,23 +799,38 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                     if not member_errors:
                         found_ok = True
                         break
-                checks.append(
+                if found_ok:
+                    checks.append(
+                        CheckResult(
+                            name="deliverable_zip",
+                            passed=True,
+                            severity="info",
+                            message="ZIP contains a usable solution.py.",
+                            measured=str(zp),
+                            expected=_DELIVERABLE_SUFFIX,
+                        )
+                    )
+                    zip_blocking.clear()
+                    winning_ifcs = ifc_entries
+                    break
+                zip_checks.append(
                     CheckResult(
                         name="deliverable_zip",
-                        passed=found_ok,
-                        severity="info" if found_ok else "fatal",
-                        message="ZIP contains a usable solution.py."
-                        if found_ok
-                        else "; ".join(member_errors) or "solution.py in zip failed content checks",
+                        passed=False,
+                        severity="fatal",
+                        message="; ".join(member_errors) or "solution.py in zip failed content checks",
                         measured=str(zp),
                         expected=_DELIVERABLE_SUFFIX,
                     )
                 )
-                if found_ok:
-                    break
-                blocking.extend(member_errors)
-            if not found_ok and not blocking:
-                blocking.append("no usable solution.py in zip archives")
+                zip_blocking.extend(member_errors)
+            if found_ok:
+                _check_ifc_entries(winning_ifcs, checks, blocking)
+            else:
+                checks.extend(zip_checks)
+                blocking.extend(zip_blocking)
+                if not blocking:
+                    blocking.append("no usable solution.py in zip archives")
 
     if final_message.strip() and not TASK_SPEC["final_message_required"]:
         checks.append(

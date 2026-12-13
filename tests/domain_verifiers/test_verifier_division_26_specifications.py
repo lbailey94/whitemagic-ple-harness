@@ -1,6 +1,7 @@
 """Deterministic pytest suite for the Division 26 Army-facility verifier."""
 
 import json
+import math
 import zipfile
 from pathlib import Path
 
@@ -183,3 +184,175 @@ def test_missing_empty_and_trap_packages_fail(tmp_path: Path):
     short = verify_deliverables(tmp_path)
     assert short["passed"] is False
     assert any("too short" in item for item in short["blocking_errors"])
+
+
+def _g1_basis(**overrides) -> dict:
+    data = {
+        "phases": 3,
+        "material": "copper",
+        "length_unit": "ft",
+        "current_a": 40.0,
+        "one_way_length": 150.0,
+        "circular_mils": 41740.0,
+        "source_voltage_v": 480.0,
+        "circuit_role": "branch",
+        "awg": 10,
+        "n_ccc": 3,
+        "ambient_c": 30.0,
+        "continuous_a": 16.0,
+        "noncontinuous_a": 0.0,
+        "ocpd_a": 20,
+    }
+    data.update(overrides)
+    drop = voltage_drop_volts(
+        data["current_a"],
+        data["one_way_length"],
+        data["circular_mils"],
+        data["phases"],
+        data["material"],
+        data["length_unit"],
+    )
+    data["voltage_drop_percent"] = drop / data["source_voltage_v"] * 100.0
+    if data["material"] == "copper":
+        data["allowable_ampacity_a"] = allowable_ampacity_cu(
+            int(data["awg"]),
+            int(data["n_ccc"]),
+            data["ambient_c"],
+        )
+    else:
+        data["allowable_ampacity_a"] = required_conductor_ampacity(
+            data["continuous_a"],
+            data["noncontinuous_a"],
+        )
+    return data
+
+
+def test_g1_rejects_single_phase_multiplier_and_branch_over_limit(tmp_path: Path):
+    data = _g1_basis()
+    wrong = 2.0 * 12.9 * data["current_a"] * data["one_way_length"] / data["circular_mils"]
+    data["voltage_drop_percent"] = wrong / data["source_voltage_v"] * 100.0
+    _write_submission(_deliverable_path(tmp_path), calcs=data)
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    assert any("voltage" in item.lower() or "phase" in item.lower() for item in report["blocking_errors"])
+
+    # Branch drop above 3% (even if under 5% total limit) must fail.
+    branch_over = _g1_basis(phases=1, source_voltage_v=120.0, current_a=20.0, one_way_length=150.0, circular_mils=16510.0)
+    assert 3.0 < branch_over["voltage_drop_percent"] < 5.0
+    _write_submission(_deliverable_path(tmp_path), calcs=branch_over)
+    branch_report = verify_deliverables(tmp_path)
+    assert branch_report["passed"] is False
+
+
+def test_g1_rejects_copper_k_on_aluminum_and_ampacity_ocpd_traps(tmp_path: Path):
+    data = _g1_basis(
+        material="aluminum",
+        phases=1,
+        source_voltage_v=120.0,
+        one_way_length=80.0,
+        current_a=20.0,
+        circular_mils=10380.0,
+    )
+    copper_k = 2.0 * 12.9 * data["current_a"] * data["one_way_length"] / data["circular_mils"]
+    data["voltage_drop_percent"] = copper_k / data["source_voltage_v"] * 100.0
+    _write_submission(_deliverable_path(tmp_path), calcs=data)
+    aluminum = verify_deliverables(tmp_path)
+    assert aluminum["passed"] is False
+
+    # Bundled + ambient derated 12 AWG copper is 21.84 A, not 25 A (75 C column).
+    bad_amp = _g1_basis(awg=12, n_ccc=6, ambient_c=40.0, continuous_a=16.0, ocpd_a=20)
+    bad_amp["allowable_ampacity_a"] = 25.0
+    _write_submission(_deliverable_path(tmp_path), calcs=bad_amp)
+    assert verify_deliverables(tmp_path)["passed"] is False
+
+    # 100% continuous sizing (20 A OCPD for 20 A continuous) omits 125% factor.
+    bad_ocpd = _g1_basis(continuous_a=20.0, ocpd_a=20)
+    _write_submission(_deliverable_path(tmp_path), calcs=bad_ocpd)
+    assert verify_deliverables(tmp_path)["passed"] is False
+
+    # Stub 1/1/1 with non-standard OCPD must fail even without basis keys.
+    _write_submission(
+        _deliverable_path(tmp_path),
+        calcs={"voltage_drop_percent": 1, "allowable_ampacity_a": 1, "ocpd_a": 1},
+    )
+    assert verify_deliverables(tmp_path)["passed"] is False
+
+
+def test_g1_rejects_nonfinite_necessary_substring_and_nonutf8_zip(tmp_path: Path):
+    # Raw NaN/Infinity JSON constant rejected.
+    path = _deliverable_path(tmp_path)
+    _write_submission(path)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(REQUIRED_ZIP_MEMBERS[0], "UFGS 26 05 00 common work results for Army electrical systems per UFC 3-501-01.")
+        archive.writestr(REQUIRED_ZIP_MEMBERS[1], "NECESSARY interior distribution practices only without code citation.")
+        archive.writestr(REQUIRED_ZIP_MEMBERS[2], "Diesel generator set per NFPA 110 and UFGS 26 32 13 for facility emergency loads.")
+        archive.writestr(REQUIRED_ZIP_MEMBERS[3], '{"voltage_drop_percent": Infinity, "allowable_ampacity_a": 35, "ocpd_a": 20}')
+    res = verify_deliverables(tmp_path)
+    assert res["passed"] is False
+    assert any("NFPA 70" in item or "NEC" in item for item in res["blocking_errors"])
+    assert any("JSON" in item or "finite" in item for item in res["blocking_errors"])
+
+    # Non-UTF-8 bytes must produce a fatal check instead of raising UnicodeDecodeError.
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(REQUIRED_ZIP_MEMBERS[0], "UFGS 26 05 00 common work results for Army electrical systems per UFC 3-501-01.")
+        archive.writestr(REQUIRED_ZIP_MEMBERS[1], b"\xff\xfe\xfd invalid utf-8 text")
+        archive.writestr(REQUIRED_ZIP_MEMBERS[2], "Diesel generator set per NFPA 110 and UFGS 26 32 13 for facility emergency loads.")
+        archive.writestr(REQUIRED_ZIP_MEMBERS[3], json.dumps(_g1_basis()))
+    bad_utf8 = verify_deliverables(tmp_path)
+    assert bad_utf8["passed"] is False
+    assert any("utf-8" in item.lower() for item in bad_utf8["blocking_errors"])
+
+    # Library checks reject non-finite inputs cleanly.
+    assert check_branch_voltage_drop(float("inf"), 60, 10380, 120).passed is False
+    assert check_branch_voltage_drop(15, 60, 10380, float("inf")).passed is False
+    assert check_ampacity(10, 3, float("-inf"), 16, 0).passed is False
+    assert check_ocpd(16, 0, float("nan")).passed is False
+    with pytest.raises(ValueError):
+        voltage_drop_volts(float("nan"), 60, 10380)
+
+
+def test_g1_passes_three_phase_meter_aluminum_and_exact_ocpd(tmp_path: Path):
+    data = _g1_basis()
+    assert data["voltage_drop_percent"] < 3.0
+    _write_submission(_deliverable_path(tmp_path), calcs=data)
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is True
+    assert report["blocking_errors"] == []
+
+    # 18.288 m is 60 ft. 16 A continuous requires exactly 20 A. Full code name passes.
+    meter_data = _g1_basis(
+        phases=1,
+        length_unit="m",
+        one_way_length=18.288,
+        current_a=15.0,
+        circular_mils=10380.0,
+        source_voltage_v=120.0,
+        continuous_a=16.0,
+        ocpd_a=20,
+    )
+    _write_submission(
+        _deliverable_path(tmp_path),
+        interior="Interior distribution shall follow the National Electrical Code for branch circuits.",
+        calcs=meter_data,
+    )
+    meter_report = verify_deliverables(tmp_path)
+    assert meter_report["passed"] is True
+    assert meter_report["score_estimate"] == pytest.approx(1.0)
+
+    # Aluminum kcmil feeder without integer AWG key passes when VD and OCPD are valid.
+    al_data = _g1_basis(
+        material="aluminum",
+        circuit_role="feeder",
+        phases=3,
+        source_voltage_v=480.0,
+        one_way_length=200.0,
+        current_a=100.0,
+        circular_mils=250000.0,
+        continuous_a=80.0,
+        ocpd_a=100,
+    )
+    al_data.pop("awg")
+    al_data["allowable_ampacity_a"] = 205.0
+    _write_submission(_deliverable_path(tmp_path), calcs=al_data)
+    al_report = verify_deliverables(tmp_path)
+    assert al_report["passed"] is True

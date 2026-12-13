@@ -9,6 +9,7 @@ Units are explicit on every public function. Pure Python 3.11+ stdlib only.
 from __future__ import annotations
 
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -83,9 +84,29 @@ class CheckResult:
         return asdict(self)
 
 
+def _finite(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def terzaghi_factors(phi_deg: int) -> tuple[float, float, float] | None:
-    """Return (Nc, Nq, Ngamma) for an exact tabulated friction angle in degrees."""
-    return _TERZAGHI.get(int(phi_deg))
+    """Return (Nc, Nq, Ngamma) for an exact tabulated friction angle in degrees.
+
+    Non-integral angles are rejected so int(30.9) cannot become phi=30.
+    """
+    if isinstance(phi_deg, bool):
+        return None
+    try:
+        phi = float(phi_deg)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(phi) or abs(phi - round(phi)) > 1e-9:
+        return None
+    return _TERZAGHI.get(int(round(phi)))
 
 
 def terzaghi_square_q_ult_kpa(
@@ -102,6 +123,10 @@ def terzaghi_square_q_ult_kpa(
     used here; c is kPa; B and Df are metres. The 0.4 coefficient is the square
     shape factor on Terzaghi Ngamma (strip footings use 0.5).
     """
+    if not all(_finite(v) for v in (width_m, depth_m, unit_weight_kN_m3, cohesion_kPa)):
+        raise ValueError("Terzaghi bearing inputs must be finite")
+    if width_m <= 0.0 or depth_m < 0.0 or unit_weight_kN_m3 < 0.0 or cohesion_kPa < 0.0:
+        raise ValueError("Terzaghi width must be positive and depth/unit_weight/cohesion non-negative")
     factors = terzaghi_factors(phi_deg)
     if factors is None:
         raise ValueError("phi_deg is not in the Terzaghi table")
@@ -122,25 +147,51 @@ def check_square_footing_bearing(
     phi_deg: int,
     factor_of_safety: float,
     min_fs: float = _MIN_PERMANENT_FS,
+    reported_q_ult_kpa: float | None = None,
+    ngamma_coefficient: float | None = None,
 ) -> CheckResult:
     """Compare applied bearing q=P/B^2 (kPa) with q_ult/FS.
 
     Permanent data-center foundations: FS must be >= 3.0 even if the pressure
-    ratio would pass at a lower factor. Unknown phi is a failing check, not an
-    interpolated factor.
+    ratio would pass at a lower factor or a caller passes min_fs < 3.0. Unknown
+    or non-integral phi is a failing check, not an interpolated factor.
+    ngamma_coefficient 0.5 is the strip-footing factor and is rejected.
     """
     name = "square_footing_bearing_kPa"
-    if width_m <= 0.0 or depth_m < 0.0 or load_kN < 0.0:
+    if not _finite(min_fs):
         return CheckResult(
             name, False, "critical",
-            "Footing width must be positive and load/depth non-negative (SI metres, kN).",
-            width_m, "> 0 m",
+            "Minimum factor of safety must be finite.",
+            None, _MIN_PERMANENT_FS,
         )
-    if factor_of_safety + 1e-12 < min_fs:
+    effective_min = max(float(min_fs), _MIN_PERMANENT_FS)
+    nums = (load_kN, width_m, depth_m, unit_weight_kN_m3, cohesion_kPa, factor_of_safety, phi_deg)
+    if (
+        not all(_finite(v) for v in nums)
+        or width_m <= 0.0
+        or depth_m < 0.0
+        or load_kN < 0.0
+        or unit_weight_kN_m3 < 0.0
+        or cohesion_kPa < 0.0
+    ):
+        return CheckResult(
+            name, False, "critical",
+            "Footing inputs must be finite; width positive; load, depth, unit weight, and cohesion non-negative.",
+            width_m if _finite(width_m) else None, "finite, width > 0 m",
+        )
+    if ngamma_coefficient is not None and (
+        not _finite(ngamma_coefficient) or abs(float(ngamma_coefficient) - 0.4) > 1e-6
+    ):
+        return CheckResult(
+            name, False, "critical",
+            "Square Terzaghi Ngamma coefficient is 0.4. The strip value 0.5 is rejected.",
+            ngamma_coefficient if _finite(ngamma_coefficient) else None, 0.4,
+        )
+    if factor_of_safety + 1e-12 < effective_min:
         return CheckResult(
             name, False, "critical",
             "Permanent foundation factor of safety is below 3.0 on Terzaghi ultimate.",
-            factor_of_safety, min_fs,
+            factor_of_safety, effective_min,
         )
     if terzaghi_factors(phi_deg) is None:
         return CheckResult(
@@ -151,8 +202,21 @@ def check_square_footing_bearing(
     q_ult = terzaghi_square_q_ult_kpa(
         width_m, depth_m, unit_weight_kN_m3, cohesion_kPa, phi_deg,
     )
+    if reported_q_ult_kpa is not None:
+        if not _finite(reported_q_ult_kpa) or abs(float(reported_q_ult_kpa) - q_ult) > 0.02 * max(abs(q_ult), 1e-9):
+            return CheckResult(
+                name, False, "critical",
+                "Reported q_ult does not match 1.3*c*Nc + gamma*Df*Nq + 0.4*gamma*B*Ngamma.",
+                reported_q_ult_kpa if _finite(reported_q_ult_kpa) else None, q_ult,
+            )
     q_allow = q_ult / factor_of_safety
     q_app = load_kN / (width_m * width_m)
+    if not _finite(q_app) or not _finite(q_allow):
+        return CheckResult(
+            name, False, "critical",
+            "Bearing pressures are not finite.",
+            None, None,
+        )
     passed = q_app <= q_allow + 1e-9
     return CheckResult(
         name,
@@ -177,8 +241,10 @@ def immediate_settlement_m(
     q and Es in kPa, B in metres, Is dimensionless (rigid-square influence
     commonly near 0.82). Do not pass Es in MPa.
     """
-    if es_kPa <= 0.0:
-        raise ValueError("Es must be positive kPa")
+    if not all(_finite(v) for v in (q_kPa, width_m, nu, es_kPa, influence)):
+        raise ValueError("settlement inputs must be finite")
+    if es_kPa <= 0.0 or width_m <= 0.0 or q_kPa < 0.0 or not (0.0 <= nu <= 0.5) or influence <= 0.0:
+        raise ValueError("Es, width, q, nu, and Is are outside the elastic immediate-settlement domain")
     return q_kPa * width_m * (1.0 - nu * nu) * influence / es_kPa
 
 
@@ -198,14 +264,28 @@ def check_immediate_settlement(
     result but is labeled metres is a unit-mismatch failure.
     """
     name = "immediate_settlement_mm"
-    if es_kPa <= 0.0 or width_m <= 0.0:
+    try:
+        computed_m = immediate_settlement_m(q_kPa, width_m, nu, es_kPa, influence)
+    except ValueError as exc:
         return CheckResult(
             name, False, "critical",
-            "Es (kPa) and width (m) must be positive.",
-            es_kPa, "> 0",
+            str(exc),
+            es_kPa if _finite(es_kPa) else None, "finite Es > 0 kPa, 0 <= nu <= 0.5",
         )
-    computed_m = immediate_settlement_m(q_kPa, width_m, nu, es_kPa, influence)
     computed_mm = computed_m * 1000.0
+    if not _finite(reported) or not _finite(limit_mm) or reported < 0.0 or limit_mm < 0.0:
+        return CheckResult(
+            name, False, "critical",
+            "Reported settlement and limit must be finite and non-negative.",
+            reported if _finite(reported) else None,
+            limit_mm if _finite(limit_mm) else None,
+        )
+    if not isinstance(reported_unit, str):
+        return CheckResult(
+            name, False, "critical",
+            "Settlement unit must be m or mm.",
+            None, "m or mm",
+        )
     unit = reported_unit.strip().lower()
     if unit not in ("m", "mm"):
         return CheckResult(
@@ -213,7 +293,7 @@ def check_immediate_settlement(
             "Settlement unit must be m or mm.",
             reported_unit, "m or mm",
         )
-    if unit == "m" and computed_mm > 1.0 and abs(reported - computed_mm) <= 0.02 * computed_mm:
+    if unit == "m" and computed_mm > 1e-6 and abs(reported - computed_mm) <= 0.02 * max(computed_mm, 1e-9):
         return CheckResult(
             name, False, "critical",
             "Unit mismatch: settlement magnitude is millimetres but unit is metres.",
@@ -249,8 +329,12 @@ def rational_peak_cfs(
     This is the US customary rational equation (FHWA HEC-22); do not insert
     millimetres per hour without converting (i_in/h = i_mm/h / 25.4).
     """
+    if not all(_finite(v) for v in (runoff_c, intensity_in_per_hr, area)):
+        raise ValueError("C, i, and area must be finite")
     if runoff_c < 0.0 or intensity_in_per_hr < 0.0 or area < 0.0:
         raise ValueError("C, i, and area must be non-negative")
+    if not isinstance(area_unit, str):
+        raise ValueError("area_unit must be acres, ft2, or m2")
     unit = area_unit.strip().lower()
     if unit == "acres":
         acres = area
@@ -270,6 +354,8 @@ def manning_circular_full_cfs(diameter_in: float, manning_n: float, slope: float
     diameter_in is nominal inside diameter in inches; A and R are computed in feet.
     The 1.486 coefficient is not the SI 1.0 coefficient.
     """
+    if not all(_finite(v) for v in (diameter_in, manning_n, slope)):
+        raise ValueError("diameter, n, and slope must be finite")
     if diameter_in <= 0.0 or manning_n <= 0.0 or slope <= 0.0:
         raise ValueError("diameter, n, and slope must be positive")
     diameter_ft = diameter_in / 12.0
@@ -286,11 +372,11 @@ def manning_circular_full_cfs(diameter_in: float, manning_n: float, slope: float
 def check_storm_conveyance(peak_cfs: float, capacity_cfs: float) -> CheckResult:
     """Require full-pipe (or swale) capacity at least the rational-method peak."""
     name = "storm_conveyance_cfs"
-    if peak_cfs < 0.0 or capacity_cfs <= 0.0:
+    if not _finite(peak_cfs) or not _finite(capacity_cfs) or peak_cfs < 0.0 or capacity_cfs <= 0.0:
         return CheckResult(
             name, False, "critical",
-            "Peak discharge must be >= 0 and conveyance capacity must be > 0 (cfs).",
-            capacity_cfs, "> 0 cfs",
+            "Peak and capacity must be finite, peak >= 0, and capacity > 0 (cfs).",
+            capacity_cfs if _finite(capacity_cfs) else None, "> 0 cfs",
         )
     passed = capacity_cfs + 1e-9 >= peak_cfs
     return CheckResult(
@@ -317,14 +403,13 @@ def voltage_drop_volts(
     K default 12.9 ohm-circular-mil per foot (approximate copper DC resistance
     used in the NEC Chapter 9 voltage-drop worksheets, length in feet one way).
     """
-    if circular_mils <= 0.0 or current_a < 0.0 or one_way_length_ft < 0.0:
+    if not all(_finite(v) for v in (current_a, one_way_length_ft, circular_mils, k_copper)):
+        raise ValueError("voltage-drop inputs must be finite")
+    if circular_mils <= 0.0 or current_a < 0.0 or one_way_length_ft < 0.0 or k_copper <= 0.0:
         raise ValueError("invalid voltage-drop inputs")
-    if phases == 3:
-        factor = math.sqrt(3.0)
-    elif phases == 1:
-        factor = 2.0
-    else:
+    if isinstance(phases, bool) or phases not in (1, 3):
         raise ValueError("phases must be 1 or 3")
+    factor = math.sqrt(3.0) if phases == 3 else 2.0
     return factor * k_copper * current_a * one_way_length_ft / circular_mils
 
 
@@ -345,6 +430,18 @@ def check_feeder_voltage_drop(
     percentage would still look small.
     """
     name = "feeder_voltage_drop_percent"
+    if isinstance(phases, bool) or phases not in (1, 3):
+        return CheckResult(
+            name, False, "critical",
+            "Phases must be 1 or 3.",
+            None if isinstance(phases, bool) else phases, "1 or 3",
+        )
+    if not isinstance(formula, str):
+        return CheckResult(
+            name, False, "critical",
+            "Formula tag must be '3ph' or '1ph'.",
+            None, "3ph" if phases == 3 else "1ph",
+        )
     formula_key = formula.strip().lower()
     if phases == 3 and formula_key != "3ph":
         return CheckResult(
@@ -358,21 +455,32 @@ def check_feeder_voltage_drop(
             "Single-phase circuit evaluated with a non-1ph formula.",
             formula, "1ph",
         )
-    if nominal_ll_volts <= 0.0 or circular_mils <= 0.0:
+    if not all(_finite(v) for v in (current_a, one_way_length_ft, circular_mils, nominal_ll_volts, limit_percent, k_copper)):
         return CheckResult(
             name, False, "critical",
-            "Nominal voltage and circular mils must be positive.",
+            "Voltage-drop inputs, limit, and K must be finite.",
+            None, "finite positive inputs",
+        )
+    if nominal_ll_volts <= 0.0 or circular_mils <= 0.0 or k_copper <= 0.0 or limit_percent <= 0.0:
+        return CheckResult(
+            name, False, "critical",
+            "Nominal voltage, circular mils, K, and drop limit must be positive.",
             nominal_ll_volts, "> 0 V",
         )
-    drop_v = voltage_drop_volts(
-        current_a, one_way_length_ft, circular_mils, k_copper, phases,
-    )
+    try:
+        drop_v = voltage_drop_volts(
+            current_a, one_way_length_ft, circular_mils, k_copper, phases,
+        )
+    except ValueError as exc:
+        return CheckResult(name, False, "critical", str(exc), phases, "1 or 3")
     percent = drop_v / nominal_ll_volts * 100.0
+    if not _finite(percent):
+        return CheckResult(name, False, "critical", "Computed voltage drop is not finite.", None, limit_percent)
     passed = percent <= limit_percent + 1e-9
     return CheckResult(
         name,
         passed,
-        "major",
+        "critical",
         "Feeder voltage drop versus limit (percent of line-to-line voltage).",
         percent,
         limit_percent,
@@ -395,22 +503,37 @@ def check_structural_fill(
     fails (wet density must not be ratioed to maximum dry density).
     """
     name = "modified_proctor_structural_fill"
-    if density_kind.strip().lower() != "dry":
+    if not isinstance(density_kind, str) or density_kind.strip().lower() != "dry":
         return CheckResult(
             name, False, "critical",
             "Compaction ratio must use dry unit weight, not wet unit weight.",
-            density_kind, "dry",
+            density_kind if isinstance(density_kind, str) else None, "dry",
         )
-    if max_dry_unit_weight <= 0.0:
+    if (
+        not all(_finite(v) for v in (
+            dry_unit_weight,
+            max_dry_unit_weight,
+            moisture_percent,
+            optimum_moisture_percent,
+            min_compaction_percent,
+            moisture_window_points,
+        ))
+        or max_dry_unit_weight <= 0.0
+        or dry_unit_weight < 0.0
+        or moisture_percent < 0.0
+        or optimum_moisture_percent < 0.0
+        or moisture_window_points < 0.0
+    ):
         return CheckResult(
             name, False, "critical",
-            "ASTM D1557 maximum dry unit weight must be positive.",
-            max_dry_unit_weight, "> 0",
+            "Unit weights, moisture, and limits must be finite and physical; max dry unit weight > 0.",
+            max_dry_unit_weight if _finite(max_dry_unit_weight) else None, "> 0",
         )
+    floor = max(float(min_compaction_percent), 95.0)
     compaction = dry_unit_weight / max_dry_unit_weight * 100.0
     moisture_delta = abs(moisture_percent - optimum_moisture_percent)
     passed = (
-        compaction + 1e-9 >= min_compaction_percent
+        compaction + 1e-9 >= floor
         and moisture_delta <= moisture_window_points + 1e-9
     )
     return CheckResult(
@@ -419,7 +542,7 @@ def check_structural_fill(
         "critical",
         "Modified Proctor percent compaction and OMC window (percentage points).",
         compaction,
-        min_compaction_percent,
+        floor,
     )
 
 
@@ -434,6 +557,18 @@ def check_finish_floor_freeboard(
     unit is 'ft' or 'm'. Minimum freeboard default is 2.0 ft for a data hall.
     """
     name = "finish_floor_freeboard_ft"
+    if not _finite(finish_floor) or not _finite(base_flood) or not _finite(min_freeboard_ft) or min_freeboard_ft < 0.0:
+        return CheckResult(
+            name, False, "critical",
+            "Elevations and freeboard limit must be finite and limit non-negative.",
+            finish_floor if _finite(finish_floor) else None, "finite ft or m",
+        )
+    if not isinstance(unit, str):
+        return CheckResult(
+            name, False, "critical",
+            "Elevation unit must be ft or m.",
+            None, "ft or m",
+        )
     key = unit.strip().lower()
     if key == "ft":
         freeboard_ft = finish_floor - base_flood
@@ -509,7 +644,14 @@ def _read_ifc_bytes(path: Path) -> tuple[str | None, list[CheckResult], list[str
             "ZIP member model.ifc extracted.", member, "model.ifc",
         ))
     else:
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            errors.append(f"unreadable deliverable: {exc}")
+            checks.append(CheckResult(
+                "deliverable_readable", False, "critical", str(exc), None, "readable file",
+            ))
+            return None, checks, errors
 
     if len(data) == 0:
         errors.append("empty deliverable")
@@ -521,7 +663,7 @@ def _read_ifc_bytes(path: Path) -> tuple[str | None, list[CheckResult], list[str
         "deliverable_nonempty", True, "critical", "File is non-empty.", len(data), "> 0 bytes",
     ))
     try:
-        text = data.decode("utf-8")
+        text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         errors.append("deliverable is not UTF-8 IFC text")
         checks.append(CheckResult(
@@ -533,9 +675,35 @@ def _read_ifc_bytes(path: Path) -> tuple[str | None, list[CheckResult], list[str
 
 def validate_ifc_text(text: str) -> list[CheckResult]:
     """Structural sanity checks for an IFC STEP physical file. Keywords are case-insensitive."""
-    upper = text.upper()
-    data_at = upper.find("DATA;")
-    data_section = upper[data_at:] if data_at >= 0 else ""
+    body = text.lstrip("\ufeff \t\r\n")
+    upper = body.upper()
+    data_match = re.search(r"(?:^|[;\s])DATA\s*;", upper)
+    data_at = data_match.start() if data_match else -1
+    header_section = body[:data_at] if data_at >= 0 else body
+    if data_at >= 0:
+        tail = upper[data_at:]
+        endsec_match = re.search(r"(?:^|[;\s])ENDSEC\s*;", tail)
+        data_section = tail[: endsec_match.start()] if endsec_match else tail
+    else:
+        data_section = ""
+    stripped_data = re.sub(r"'(?:[^']|'')*'", "''", data_section)
+    no_ids_data = re.sub(r"#\d+", "", stripped_data)
+
+    def _entity(name: str) -> bool:
+        return re.search(rf"=\s*{name}\s*\(", stripped_data) is not None
+
+    schema = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", header_section, re.I)
+    schema_name = schema.group(1).upper() if schema else ""
+    has_numeric = re.search(
+        r"(?<![A-Za-z0-9_#-])[+-]?(?:\d+\.\d*|\.\d+|\d+(?:[eE][+-]?\d+)?)(?![A-Za-z0-9_-])",
+        no_ids_data,
+    ) is not None
+    nonfinite = re.search(
+        r"(?<![A-Za-z0-9_])[+-]?(?:INF|INFINITY|NAN)(?![A-Za-z0-9_])",
+        stripped_data,
+    )
+    has_length_unit = re.search(r"=\s*IFCSIUNIT\s*\([^;]*LENGTHUNIT", stripped_data) is not None
+
     checks = [
         CheckResult(
             "ifc_header",
@@ -555,53 +723,99 @@ def validate_ifc_text(text: str) -> list[CheckResult]:
         ),
         CheckResult(
             "ifc_schema",
-            ("IFC4" in upper) or ("IFC2X3" in upper),
+            schema_name.startswith("IFC4") or schema_name.startswith("IFC2X3"),
             "critical",
             "FILE_SCHEMA must declare IFC4 or IFC2X3.",
-            "IFC4" if "IFC4" in upper else ("IFC2X3" if "IFC2X3" in upper else "missing"),
+            schema_name or "missing",
             "IFC4 or IFC2X3",
         ),
         CheckResult(
             "ifc_project",
-            "IFCPROJECT" in data_section,
+            _entity("IFCPROJECT"),
             "critical",
             "DATA section must contain IFCPROJECT.",
-            "IFCPROJECT" in data_section,
+            _entity("IFCPROJECT"),
             True,
         ),
         CheckResult(
             "ifc_site",
-            "IFCSITE" in data_section,
+            _entity("IFCSITE"),
             "critical",
             "DATA section must contain IFCSITE for the civil site.",
-            "IFCSITE" in data_section,
+            _entity("IFCSITE"),
             True,
         ),
         CheckResult(
             "ifc_building",
-            "IFCBUILDING" in data_section,
+            _entity("IFCBUILDING"),
             "critical",
             "DATA section must contain IFCBUILDING.",
-            "IFCBUILDING" in data_section,
+            _entity("IFCBUILDING"),
             True,
         ),
         CheckResult(
             "ifc_length_unit",
-            "IFCSIUNIT" in data_section and "LENGTHUNIT" in data_section,
+            has_length_unit,
             "critical",
             "DATA section must declare an IFCSIUNIT length measure.",
-            "LENGTHUNIT" in data_section,
+            has_length_unit,
             True,
         ),
         CheckResult(
             "ifc_numeric_payload",
-            any(ch.isdigit() for ch in data_section),
+            has_numeric and nonfinite is None,
             "critical",
-            "DATA section must carry numeric geometric or elevation content.",
-            any(ch.isdigit() for ch in data_section),
+            "DATA section must carry finite numeric geometric or elevation content with no INF/NAN.",
+            has_numeric and nonfinite is None,
             True,
         ),
     ]
+    return checks
+
+
+_PROP = re.compile(
+    r"IFCPROPERTYSINGLEVALUE\s*\(\s*'([^']+)'[^;]*?IFC(?:REAL|NUMBER|INTEGER)\s*\(\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|INF|NAN|INFINITY)\s*\)",
+    re.I,
+)
+_FS_KEYS = {"factorofsafety", "permanentsafetyfactor", "bearingfs", "staticfs"}
+_SHAPE_KEYS = {"ngammashapefactor", "ngammacoefficient", "terzaghishapefactor"}
+
+
+def _prop_map(text: str) -> dict[str, float]:
+    found: dict[str, float] = {}
+    for name, raw in _PROP.findall(text):
+        key = re.sub(r"[^a-z0-9]+", "", name.lower())
+        try:
+            found[key] = float(raw)
+        except ValueError:
+            found[key] = math.nan
+    return found
+
+
+def audit_declared_site_invariants(text: str) -> list[CheckResult]:
+    """Grade foundation invariants when declared in the IFC."""
+    props = _prop_map(text)
+    checks: list[CheckResult] = []
+    fs_key = next((k for k in props if k in _FS_KEYS), None)
+    if fs_key is not None:
+        fs = props[fs_key]
+        checks.append(CheckResult(
+            "permanent_foundation_fs",
+            _finite(fs) and fs + 1e-12 >= _MIN_PERMANENT_FS,
+            "critical",
+            "Declared permanent-pad factor of safety must be finite and at least 3.0.",
+            fs if _finite(fs) else None, _MIN_PERMANENT_FS,
+        ))
+    shape_key = next((k for k in props if k in _SHAPE_KEYS), None)
+    if shape_key is not None:
+        coef = props[shape_key]
+        checks.append(CheckResult(
+            "terzaghi_ngamma_shape",
+            _finite(coef) and abs(coef - 0.4) <= 1e-6,
+            "critical",
+            "Square footings use 0.4*gamma*B*Ngamma. The strip coefficient 0.5 is rejected.",
+            coef if _finite(coef) else None, 0.4,
+        ))
     return checks
 
 
@@ -643,6 +857,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         errors.extend(extra_errors)
         if text is not None:
             checks.extend(validate_ifc_text(text))
+            checks.extend(audit_declared_site_invariants(text))
             errors.extend(
                 item.message for item in checks if (not item.passed and item.severity == "critical")
             )

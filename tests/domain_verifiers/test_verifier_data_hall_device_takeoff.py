@@ -257,3 +257,149 @@ def test_verify_deliverables_rejects_missing_corrupt_empty_and_half_takeoff(tmp_
     assert half['passed'] is False
     assert half['score_estimate'] < 100.0
     assert any('PDU' in msg for msg in half['blocking_errors'])
+
+
+def _custom_bom(pdu_qty: str, pdu_unit: str, pdu_ext: str, whip_qty: str = '50') -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerows([
+        ['tag', 'description', 'qty', 'unit', 'unit_price_usd', 'extended_price_usd'],
+        ['PDU-60A', 'Rack PDU', pdu_qty, 'ea', pdu_unit, pdu_ext],
+        ['RPP', 'Remote power panel', '25', 'ea', '1200.00', '30000.00'],
+        ['WHIP', '60A whip', whip_qty, 'ea', '45.50', '2275.00'],
+    ])
+    return buf.getvalue()
+
+
+def _circuit_row(*, ocpd: float = 20.0, single_phase_trap: bool = False, length_unit: str = 'ft') -> dict:
+    current = 16.0
+    length_ft = 40.0
+    cmil = float(AWG_CU_CMIL[12])
+    voltage = 208.0
+    drop_pct = (math.sqrt(3.0) * 12.9 * current * length_ft / cmil) / voltage * 100.0
+    trap_pct = (2.0 * 12.9 * current * length_ft / cmil) / voltage * 100.0
+    return {
+        'continuous_load_a': 16.0,
+        'ocpd_rating_a': ocpd,
+        'conductor_ampacity_a': 20.0,
+        'copper_awg': 12,
+        'current_a': current,
+        'one_way_length_ft': length_ft,
+        'length_unit': length_unit,
+        'circular_mils': cmil,
+        'voltage_ll': voltage,
+        'max_drop_percent': 3.0,
+        'vd_percent': trap_pct if single_phase_trap else drop_pct,
+    }
+
+
+def _write_custom_zip(root: Path, summary_payload: str | dict, bom_text: str | None = None, *, utf8_bom: bool = False) -> None:
+    dest = root / 'output' / 'submission.zip'
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    bom = bom_text if bom_text is not None else _bom_csv()
+    summary_str = summary_payload if isinstance(summary_payload, str) else json.dumps(summary_payload)
+    prefix = '\ufeff' if utf8_bom else ''
+    with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('bom.csv', (prefix + bom).encode('utf-8'))
+        zf.writestr('takeoff_summary.json', (prefix + summary_str).encode('utf-8'))
+
+
+def test_nc_bom_qty_parity_and_dual_cord_2n_must_fail(tmp_path: Path):
+    parity_root = tmp_path / 'parity'
+    _write_custom_zip(parity_root, _summary(), _custom_bom('25', '1700.00', '42500.00', whip_qty='25'))
+    report = verify_deliverables(parity_root, final_message='BOM total reconciles and takeoff complete')
+    assert report['passed'] is False
+    assert 0.0 < report['score_estimate'] < 100.0
+    blob = ' '.join(report['blocking_errors'])
+    assert 'PDU' in blob or 'whip' in blob
+
+    one_cord_root = tmp_path / 'one_cord'
+    one_cord_summary = _summary(pdu_count=25)
+    one_cord_summary['pdus_per_rack'] = 1
+    _write_custom_zip(one_cord_root, one_cord_summary)
+    one_cord = verify_deliverables(one_cord_root)
+    assert one_cord['passed'] is False
+    assert any('Dual-cord' in msg for msg in one_cord['blocking_errors'])
+
+
+def test_nc_circuits_whip_utility_and_redundancy_traps_fail(tmp_path: Path):
+    bad_summary = _summary()
+    bad_summary.update({
+        'whip_breaker_a': 30,
+        'voltage_ll': 208,
+        'utility_it_kw': 500,
+        'kw_per_path': 125,
+        'circuits': [_circuit_row(ocpd=16.0, single_phase_trap=True)],
+    })
+    _write_custom_zip(tmp_path, bad_summary)
+    report = verify_deliverables(tmp_path)
+    assert report['passed'] is False
+    blob = ' '.join(report['blocking_errors']).lower()
+    assert '125 percent' in blob
+    assert 'single-phase' in blob
+    assert 'whip' in blob
+    assert 'redundant' in blob
+
+    empty_circuits_root = tmp_path / 'empty_circuits'
+    empty_summary = _summary()
+    empty_summary['circuits'] = []
+    _write_custom_zip(empty_circuits_root, empty_summary)
+    empty_report = verify_deliverables(empty_circuits_root)
+    assert empty_report['passed'] is False
+    assert any('empty' in msg.lower() for msg in empty_report['blocking_errors'])
+
+
+def test_nc_nonfinite_and_empty_bom_fail_without_crashing(tmp_path: Path):
+    inf_json_root = tmp_path / 'inf_json'
+    _write_custom_zip(inf_json_root, '{"it_load_kw": Infinity, "total_usd": 1e309}')
+    inf_report = verify_deliverables(inf_json_root)
+    assert inf_report['passed'] is False
+    assert inf_report['blocking_errors']
+
+    empty_bom_root = tmp_path / 'empty_bom'
+    empty_bom = 'tag,description,qty,unit,unit_price_usd,extended_price_usd\n'
+    zero_summary = _summary(pdu_count=0, rack_count=0)
+    zero_summary.update({'it_load_kw': 0, 'subtotal_usd': 0, 'total_usd': 0})
+    _write_custom_zip(empty_bom_root, zero_summary, empty_bom)
+    empty_bom_report = verify_deliverables(empty_bom_root)
+    assert empty_bom_report['passed'] is False
+    assert any('no lines' in msg.lower() for msg in empty_bom_report['blocking_errors'])
+
+    assert check_continuous_load_sizing(math.inf, 20.0, 20.0).passed is False
+    assert check_three_phase_voltage_drop(20.0, 80.0, AWG_CU_CMIL[10], 208.0, k=0.0).passed is False
+    assert check_three_phase_voltage_drop(
+        16.0, 40.0, AWG_CU_CMIL[12], 208.0,
+        reported_drop_percent=_circuit_row(single_phase_trap=True)['vd_percent'],
+    ).passed is False
+    assert check_harmonic_neutral_ccc(0, True, True, 2).passed is False
+    assert check_data_hall_device_takeoff(250.0, math.inf, 2, 0, counted_racks=0).passed is False
+    assert check_data_hall_device_takeoff(250.0, 10.0, 2, 50, counted_racks=25, whip_breaker_a=math.inf).passed is False
+    assert check_priced_bom([], 0.0, 0.0).passed is False
+
+
+def test_boundary_extended_takeoff_and_utf8_bom_pass(tmp_path: Path):
+    good = _summary()
+    good.update({
+        'whip_breaker_a': 60,
+        'voltage_ll': 208,
+        'utility_it_kw': 250,
+        'kw_per_path': 250,
+        'circuits': [
+            {
+                **_circuit_row(ocpd=20.0, single_phase_trap=False),
+                'base_ampacity_90c_a': 40.0,
+                'ambient_c': 40.0,
+                'ungrounded_count': 3,
+                'neutral_present': True,
+                'major_nonlinear_load': True,
+                'termination_ampacity_75c_a': 35.0,
+                'designer_allowable_a': 29.12,
+                'designer_ccc_count': 4,
+            }
+        ],
+    })
+    _write_custom_zip(tmp_path, good, utf8_bom=True)
+    report = verify_deliverables(tmp_path, final_message='')
+    assert report['passed'] is True
+    assert report['blocking_errors'] == []
+    assert report['score_estimate'] == 100.0

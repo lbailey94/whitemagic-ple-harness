@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,7 @@ MIN_TURNOVERS = 3.0
 DESIGN_VELOCITY_FACTOR = 1.10
 MAX_REASONABLE_DIAMETER_M = 1.5
 MIN_REASONABLE_DIAMETER_M = 0.008
+MAX_REASONABLE_FLOW_M3_S = 2.0
 MAX_REASONABLE_VOLUME_M3 = 10000.0
 MAX_REASONABLE_DURATION_S = 7.0 * 24.0 * 3600.0
 
@@ -113,6 +115,7 @@ TASK_SPEC: dict[str, Any] = {
         "304 stainless exchangers accepted above 50 mg/L chloride (316 limit 250 mg/L), arming chloride stress-corrosion cracking.",
         "Open tank or aerosol path held at 25-45 C with biocide residual below 0.5 mg/L inside the ASHRAE 188 amplification band.",
         "Flush velocity left below 1.5 m/s so construction debris is not suspended during the dynamic flush.",
+        "Declared flush velocity below 1.10 times the stated design velocity.",
     ],
 }
 
@@ -165,6 +168,7 @@ def check_flush_hydraulics(
     design_velocity_m_s: float | None = None,
     min_velocity_m_s: float = MIN_FLUSH_VELOCITY_M_S,
     max_velocity_m_s: float = MAX_FLUSH_VELOCITY_M_S,
+    stated_velocity_m_s: float | None = None,
 ) -> CheckResult:
     """Flush velocity, Reynolds number, and Darcy-Weisbach pump head.
 
@@ -192,11 +196,13 @@ def check_flush_hydraulics(
         "required_head_m": None,
         "friction_factor": None,
     }
-    scalars = [diameter_m, flow_m3_s, length_m, roughness_m, minor_loss_k]
+    scalars = [diameter_m, flow_m3_s, length_m, roughness_m, minor_loss_k, min_velocity_m_s, max_velocity_m_s]
     if pump_head_m is not None:
         scalars.append(pump_head_m)
     if design_velocity_m_s is not None:
         scalars.append(design_velocity_m_s)
+    if stated_velocity_m_s is not None:
+        scalars.append(stated_velocity_m_s)
     if not all(_finite(item) for item in scalars):
         return _result(name, False, "Hydraulic inputs must be finite numbers.", measured_input, expected)
     if diameter_m <= 0.0 or flow_m3_s <= 0.0:
@@ -215,6 +221,14 @@ def check_flush_hydraulics(
             measured_input,
             expected,
         )
+    if min_velocity_m_s <= 0.0 or max_velocity_m_s < min_velocity_m_s:
+        return _result(
+            name,
+            False,
+            "Velocity bounds must be positive with max_velocity_m_s >= min_velocity_m_s.",
+            measured_input,
+            expected,
+        )
 
     area_m2 = math.pi * diameter_m * diameter_m / 4.0
     velocity = flow_m3_s / area_m2
@@ -226,6 +240,8 @@ def check_flush_hydraulics(
         trap_reasons.append("diameter is below 8 mm; the value is not a PCW flush main in metres")
     if velocity > ABSURD_VELOCITY_M_S:
         trap_reasons.append("velocity exceeds 12 m/s; litres per second were likely passed as m^3/s")
+    if flow_m3_s > MAX_REASONABLE_FLOW_M3_S:
+        trap_reasons.append("flow exceeds 2 m^3/s; litres per second were likely passed as m^3/s")
     unit_trap = bool(trap_reasons)
 
     failures: list[str] = []
@@ -251,6 +267,11 @@ def check_flush_hydraulics(
             failures.append(
                 f"flush velocity {velocity:.4f} m/s is below 1.10 times design velocity ({need:.4f} m/s)"
             )
+    if stated_velocity_m_s is not None:
+        if stated_velocity_m_s <= 0.0 or abs(stated_velocity_m_s - velocity) > 0.02 * velocity:
+            failures.append(
+                f"stated flush velocity {stated_velocity_m_s:.4f} m/s disagrees with continuity velocity {velocity:.4f} m/s"
+            )
 
     required_head = None
     friction_factor = None
@@ -261,13 +282,17 @@ def check_flush_hydraulics(
             failures.append("flush-pump head was not credited because the hydraulic basis is invalid")
         else:
             term = (roughness_m / (3.7 * diameter_m)) + (5.74 / (reynolds ** 0.9))
-            friction_factor = 0.25 / (math.log10(term) ** 2)
-            dynamic_m = (velocity * velocity) / (2.0 * GRAVITY_M_S2)
-            required_head = friction_factor * (length_m / diameter_m) * dynamic_m + minor_loss_k * dynamic_m
-            if pump_head_m + 1e-6 < required_head:
-                failures.append(
-                    f"available pump head {pump_head_m:.3f} m is below the Darcy-Weisbach flush head {required_head:.3f} m"
-                )
+            log_term = math.log10(term) if term > 0.0 else 0.0
+            if abs(log_term) < 1e-12:
+                failures.append("Darcy-Weisbach friction factor denominator is singular")
+            else:
+                friction_factor = 0.25 / (log_term ** 2)
+                dynamic_m = (velocity * velocity) / (2.0 * GRAVITY_M_S2)
+                required_head = friction_factor * (length_m / diameter_m) * dynamic_m + minor_loss_k * dynamic_m
+                if pump_head_m + 1e-6 < required_head:
+                    failures.append(
+                        f"available pump head {pump_head_m:.3f} m is below the Darcy-Weisbach flush head {required_head:.3f} m"
+                    )
 
     measured = {
         "diameter_m": diameter_m,
@@ -297,6 +322,7 @@ def check_flush_turnovers(
     flow_m3_s: float,
     duration_s: float,
     min_turnovers: float = MIN_TURNOVERS,
+    pipe_volume_m3: float | None = None,
 ) -> CheckResult:
     """System-volume turnovers N = Q t / V. Minimum is three displacements."""
     name = "flush_turnovers"
@@ -308,7 +334,10 @@ def check_flush_turnovers(
         "turnovers": None,
         "unit_trap": False,
     }
-    if not all(_finite(item) for item in (system_volume_m3, flow_m3_s, duration_s, min_turnovers)):
+    scalars = [system_volume_m3, flow_m3_s, duration_s, min_turnovers]
+    if pipe_volume_m3 is not None:
+        scalars.append(pipe_volume_m3)
+    if not all(_finite(item) for item in scalars):
         return _result(name, False, "Turnover inputs must be finite numbers.", measured, expected)
     if system_volume_m3 <= 0.0 or flow_m3_s <= 0.0 or duration_s <= 0.0 or min_turnovers <= 0.0:
         return _result(
@@ -318,11 +347,15 @@ def check_flush_turnovers(
             measured,
             expected,
         )
+    if pipe_volume_m3 is not None and float(pipe_volume_m3) <= 0.0:
+        return _result(name, False, "Pipe volume must be positive when supplied.", measured, expected)
     trap_reasons: list[str] = []
     if system_volume_m3 > MAX_REASONABLE_VOLUME_M3:
         trap_reasons.append("system volume exceeds 10000 m^3; litres were likely passed as cubic metres")
     if duration_s > MAX_REASONABLE_DURATION_S:
         trap_reasons.append("duration exceeds 7 days; milliseconds were likely passed as seconds")
+    if pipe_volume_m3 is not None and system_volume_m3 + 1e-9 < float(pipe_volume_m3):
+        trap_reasons.append("system volume is smaller than the internal pipe volume; turnovers are overstated")
     unit_trap = bool(trap_reasons)
     turnovers = flow_m3_s * duration_s / system_volume_m3
     failures: list[str] = []
@@ -416,9 +449,11 @@ def check_passivation_chemistry(
         failures.append("chemistry concentrations must be non-negative")
 
     grade = str(stainless_grade).strip().upper()
-    if grade.startswith("304"):
+    has_304 = bool(re.search(r"(?<!\d)304(?:L)?(?!\d)", grade))
+    has_316 = bool(re.search(r"(?<!\d)316(?:L)?(?!\d)", grade))
+    if has_304 and not has_316:
         chloride_limit: float | None = CHLORIDE_LIMIT_304_MG_L
-    elif grade.startswith("316"):
+    elif has_316 and not has_304:
         chloride_limit = CHLORIDE_LIMIT_316_MG_L
     else:
         chloride_limit = None
@@ -548,6 +583,55 @@ def _package_failure(message: str, measured: dict) -> dict[str, Any]:
     }
 
 
+_NITRIC_CUE_RE = re.compile(r"\b(?:nitric(?:\s+acid)?|astm\s*a\s*(?:380|967))\b", re.IGNORECASE)
+_NEGATION_CUE_RE = re.compile(
+    r"\b(?:no|not|never|avoid|prohibit(?:ed)?|ban(?:ned)?|forbid(?:den)?|reject(?:ed)?|"
+    r"exclud(?:e|ed)|without|instead\s+of|rather\s+than)\b",
+    re.IGNORECASE,
+)
+
+
+def _reject_nonfinite_json(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant {token!r}")
+
+
+def _narrative_prescribes_nitric(narrative: str) -> bool:
+    for sentence in re.split(r"[.;\n!?]+", narrative):
+        if _NITRIC_CUE_RE.search(sentence) and not _NEGATION_CUE_RE.search(sentence):
+            return True
+    return False
+
+
+def _validate_optional_unit(
+    payload: dict[str, Any],
+    key: str,
+    allowed: set[str],
+    expected_label: str,
+    problems: list[str],
+) -> None:
+    if key not in payload or payload[key] is None:
+        return
+    raw = payload[key]
+    if not isinstance(raw, str) or not raw.strip():
+        problems.append(f"field {key} must be a non-empty unit string ({expected_label})")
+        return
+    norm = raw.strip().lower().replace(" ", "")
+    if norm not in allowed:
+        problems.append(f"field {key} must be {expected_label}, got {raw!r}")
+
+
+def _resolve_mop_member(names: list[str]) -> tuple[str | None, list[str]]:
+    if MOP_MEMBER in names:
+        return MOP_MEMBER, [MOP_MEMBER]
+    matches = [
+        name for name in names
+        if not name.endswith("/") and Path(name.replace("\\", "/")).name == MOP_MEMBER
+    ]
+    if len(matches) == 1:
+        return matches[0], matches
+    return None, matches
+
+
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
     """Verify the PCW flush MOP zip named by TASK_SPEC deliverables.
 
@@ -571,22 +655,31 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
         )
     try:
         with zipfile.ZipFile(path, "r") as archive:
-            names = archive.namelist()
-            if MOP_MEMBER not in names:
+            bad_member = archive.testzip()
+            if bad_member is not None:
                 return _package_failure(
-                    f"Archive is missing required member {MOP_MEMBER}.",
-                    {"path": str(path), "members": names},
+                    f"Deliverable submission.zip has corrupt member {bad_member}.",
+                    {"path": str(path), "corrupt_member": bad_member},
                 )
-            raw = archive.read(MOP_MEMBER)
-    except zipfile.BadZipFile:
+            names = archive.namelist()
+            member_name, matches = _resolve_mop_member(names)
+            if member_name is None:
+                msg = (
+                    f"Archive has multiple ambiguous {MOP_MEMBER} members."
+                    if len(matches) > 1
+                    else f"Archive is missing required member {MOP_MEMBER}."
+                )
+                return _package_failure(msg, {"path": str(path), "members": names})
+            raw = archive.read(member_name)
+    except (zipfile.BadZipFile, OSError):
         return _package_failure(
             "Deliverable submission.zip is corrupt and cannot be opened.",
             {"path": str(path)},
         )
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return _package_failure("PCW_FLUSH_MOP.json is not valid UTF-8 JSON.", {"path": str(path)})
+        payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite_json)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return _package_failure("PCW_FLUSH_MOP.json is not valid finite UTF-8 JSON.", {"path": str(path)})
     if not isinstance(payload, dict):
         return _package_failure("PCW_FLUSH_MOP.json must be a JSON object.", {"path": str(path)})
 
@@ -596,6 +689,18 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
         parsed = _require_number(payload, key, problems)
         if parsed is not None:
             numbers[key] = parsed
+    design_velocity_m_s: float | None = None
+    if "design_velocity_m_s" in payload and payload["design_velocity_m_s"] is not None:
+        design_velocity_m_s = _require_number(payload, "design_velocity_m_s", problems)
+    stated_velocity_m_s: float | None = None
+    if "stated_flush_velocity_m_s" in payload and payload["stated_flush_velocity_m_s"] is not None:
+        stated_velocity_m_s = _require_number(payload, "stated_flush_velocity_m_s", problems)
+
+    _validate_optional_unit(payload, "diameter_unit", {"m", "meter", "meters", "metre", "metres"}, "m", problems)
+    _validate_optional_unit(payload, "flow_unit", {"m3/s", "m^3/s", "m3s-1"}, "m3/s", problems)
+    _validate_optional_unit(payload, "volume_unit", {"m3", "m^3"}, "m3", problems)
+    _validate_optional_unit(payload, "duration_unit", {"s", "sec", "secs", "second", "seconds"}, "s", problems)
+
     for key in ("has_copper", "open_water_path"):
         if key not in payload or not isinstance(payload[key], bool):
             problems.append(f"field {key} is not a boolean")
@@ -616,11 +721,18 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
         message = "MOP package is incomplete: " + "; ".join(problems)
         return _package_failure(message, {"path": str(path), "problems": problems})
 
+    effective_method = "nitric_acid" if _narrative_prescribes_nitric(narrative) else payload["passivation_method"]
+    pipe_volume_m3 = (
+        math.pi * numbers["pipe_diameter_m"] * numbers["pipe_diameter_m"] / 4.0 * numbers["pipe_length_m"]
+        if numbers["pipe_diameter_m"] > 0.0 and numbers["pipe_length_m"] > 0.0
+        else None
+    )
+
     package = _result(
         "deliverable_package",
         True,
         "submission.zip contains a complete PCW flush and passivation MOP.",
-        {"path": str(path), "member": MOP_MEMBER, "sections": list(sections)},
+        {"path": str(path), "member": member_name, "sections": list(sections)},
         {"member": MOP_MEMBER, "sections": list(REQUIRED_SECTIONS)},
     )
     engineering = [
@@ -629,11 +741,14 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
             flow_m3_s=numbers["flush_flow_m3_s"],
             length_m=numbers["pipe_length_m"],
             pump_head_m=numbers["pump_head_available_m"],
+            design_velocity_m_s=design_velocity_m_s,
+            stated_velocity_m_s=stated_velocity_m_s,
         ),
         check_flush_turnovers(
             system_volume_m3=numbers["system_volume_m3"],
             flow_m3_s=numbers["flush_flow_m3_s"],
             duration_s=numbers["flush_duration_s"],
+            pipe_volume_m3=pipe_volume_m3,
         ),
         check_passivation_chemistry(
             ph=numbers["ph"],
@@ -644,7 +759,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
             chloride_mg_L=numbers["chloride_mg_L"],
             has_copper=payload["has_copper"],
             stainless_grade=payload["stainless_grade"],
-            method=payload["passivation_method"],
+            method=effective_method,
         ),
         check_microbial_control(
             open_water_path=payload["open_water_path"],

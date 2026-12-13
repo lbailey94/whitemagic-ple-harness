@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -74,6 +75,11 @@ MIN_LAGGING_THICKNESS_IN = 2.0
 # AISC 360 ASD yielding screen for a stocky strut. Buckling (KL/r) is separate.
 ASD_AXIAL_FACTOR = 0.60
 NC_PLANE_STRAIN = 5.14
+DESIGN_NAME = 'shoring_design.json'
+_TEXT_NONFINITE_RE = re.compile(
+    r'(?i)(?:(?<![A-Za-z0-9_])[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_]))'
+)
+_NUMBER_TOKEN_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
 
 
 @dataclass(frozen=True)
@@ -107,7 +113,7 @@ def _ok(
 
 def rankine_ka(phi_deg: float) -> float:
     '''Rankine active earth-pressure coefficient. phi_deg in degrees.'''
-    if not (0.0 < phi_deg < 50.0):
+    if not math.isfinite(phi_deg) or not (0.0 < phi_deg < 50.0):
         raise ValueError(
             f'phi_deg={phi_deg} outside allowable open interval (0, 50) degrees'
         )
@@ -117,7 +123,7 @@ def rankine_ka(phi_deg: float) -> float:
 
 def rankine_kp(phi_deg: float) -> float:
     '''Rankine passive earth-pressure coefficient. phi_deg in degrees.'''
-    if not (0.0 < phi_deg < 50.0):
+    if not math.isfinite(phi_deg) or not (0.0 < phi_deg < 50.0):
         raise ValueError(
             f'phi_deg={phi_deg} outside allowable open interval (0, 50) degrees'
         )
@@ -126,6 +132,8 @@ def rankine_kp(phi_deg: float) -> float:
 
 
 def _unit_weight_plausible(gamma: float, unit_system: str) -> bool:
+    if not math.isfinite(gamma):
+        return False
     if unit_system == 'us':
         return 70.0 <= gamma <= 160.0
     if unit_system == 'si':
@@ -134,6 +142,8 @@ def _unit_weight_plausible(gamma: float, unit_system: str) -> bool:
 
 
 def _su_plausible(su: float, unit_system: str) -> bool:
+    if not math.isfinite(su):
+        return False
     if unit_system == 'us':
         return 100.0 <= su <= 8000.0
     if unit_system == 'si':
@@ -165,6 +175,8 @@ def peck_apparent_pressure(
     '''
     if unit_system not in {'us', 'si'}:
         raise ValueError('unit_system must be us or si')
+    if not (math.isfinite(height) and math.isfinite(gamma) and math.isfinite(surcharge)):
+        raise ValueError('height, gamma, and surcharge must be finite')
     if height <= 0 or gamma <= 0:
         raise ValueError('height and gamma must be positive')
     if surcharge < 0:
@@ -249,8 +261,14 @@ def check_strut_apparent_pressure(
             measured=None,
             expected='consistent units and soil class',
         )
-    if spacing_h <= 0 or trib_v <= 0 or area <= 0 or fy <= 0:
-        return _fail(name, 'fatal', 'spacing, tributary height, area, and Fy must be positive')
+    if (
+        not all(math.isfinite(v) for v in (spacing_h, trib_v, area, fy))
+        or spacing_h <= 0
+        or trib_v <= 0
+        or area <= 0
+        or fy <= 0
+    ):
+        return _fail(name, 'fatal', 'spacing, tributary height, area, and Fy must be finite and positive')
     if unit_system == 'us':
         demand = pressure * spacing_h * trib_v / 1000.0
         allowable = ASD_AXIAL_FACTOR * fy * area
@@ -315,8 +333,14 @@ def check_basal_heave(
             measured=su_below_base,
             expected='100-8000 psf' if unit_system == 'us' else '5-400 kPa',
         )
-    if height <= 0 or nc <= 0 or fs_min <= 0 or surcharge < 0:
-        return _fail(name, 'fatal', 'height, Nc, and fs_min must be positive; surcharge >= 0')
+    if (
+        not all(math.isfinite(v) for v in (height, nc, fs_min, surcharge))
+        or height <= 0
+        or nc <= 0
+        or fs_min <= 0
+        or surcharge < 0
+    ):
+        return _fail(name, 'fatal', 'height, Nc, and fs_min must be finite and positive; surcharge >= 0')
     demand = gamma * height + surcharge
     if demand <= 0:
         return _fail(name, 'fatal', 'driving stress gamma*H+q must be positive', measured=demand)
@@ -348,6 +372,8 @@ def theoretical_cantilever_embedment(
     D = H / (((Kp/FS)/Ka)**(1/3) - 1)
     height and D share one length unit. Groundwater is not in this formula.
     '''
+    if not (math.isfinite(height) and math.isfinite(phi_deg) and math.isfinite(passive_fs)):
+        raise ValueError('height, phi_deg, and passive_fs must be finite')
     if height <= 0:
         raise ValueError('height must be positive')
     if passive_fs < MIN_PASSIVE_FS - 1e-9:
@@ -380,6 +406,11 @@ def check_cantilever_embedment(
     depth_ft is compared with the OSHA 20 ft appendix limit.
     '''
     name = 'cantilever_embedment_granular'
+    if (
+        not all(math.isfinite(v) for v in (height, embedment_provided, phi_deg, passive_fs))
+        or (depth_ft is not None and not math.isfinite(depth_ft))
+    ):
+        return _fail(name, 'fatal', 'Cantilever embedment inputs must be finite.', measured=None)
     if groundwater_above_subgrade and not dewatered:
         return _fail(
             name,
@@ -446,8 +477,14 @@ def check_lagging_flexure(
             measured=unit_system,
             expected='us',
         )
-    if pressure <= 0 or clear_span <= 0 or thickness_in <= 0 or fb_allow_psi <= 0:
-        return _fail(name, 'fatal', 'pressure, clear span, thickness, and Fb must be positive')
+    if (
+        not all(math.isfinite(v) for v in (pressure, clear_span, thickness_in, fb_allow_psi))
+        or pressure <= 0
+        or clear_span <= 0
+        or thickness_in <= 0
+        or fb_allow_psi <= 0
+    ):
+        return _fail(name, 'fatal', 'pressure, clear span, thickness, and Fb must be finite and positive')
     if pressure < 20.0 or pressure > 10000.0:
         return _fail(
             name,
@@ -460,7 +497,7 @@ def check_lagging_flexure(
     if thickness_in + 1e-12 < MIN_LAGGING_THICKNESS_IN:
         return _fail(
             name,
-            'major',
+            'fatal',
             f'Lagging thickness {thickness_in:.3f} in < minimum {MIN_LAGGING_THICKNESS_IN:.1f} in.',
             measured=thickness_in,
             expected=MIN_LAGGING_THICKNESS_IN,
@@ -491,6 +528,8 @@ def check_osha_protective_system(
     protective_system_provided: bool,
     soil_type: str,
     slope_horizontal_to_vertical: float | None = None,
+    uses_appendix_table: bool = False,
+    engineered_design: bool = True,
 ) -> CheckResult:
     '''29 CFR 1926.652 trigger and Appendix B maximum slopes.
 
@@ -500,9 +539,20 @@ def check_osha_protective_system(
     Depth greater than 20 ft cannot be justified by those sloping tables.
     '''
     name = 'osha_protective_system'
-    if depth_ft <= 0:
-        return _fail(name, 'fatal', 'depth_ft must be positive', measured=depth_ft)
+    if not math.isfinite(depth_ft) or depth_ft <= 0:
+        return _fail(name, 'fatal', 'depth_ft must be finite and positive', measured=None)
+    if slope_horizontal_to_vertical is not None and (
+        not math.isfinite(slope_horizontal_to_vertical) or slope_horizontal_to_vertical <= 0
+    ):
+        return _fail(
+            name,
+            'fatal',
+            'slope_horizontal_to_vertical must be finite and positive when provided',
+            measured=None,
+        )
     soil = soil_type.strip().upper()
+    if soil.startswith('TYPE '):
+        soil = soil[5:].strip()
     max_slope = {'A': 0.75, 'B': 1.0, 'C': 1.5}.get(soil)
     if max_slope is None:
         return _fail(
@@ -526,8 +576,11 @@ def check_osha_protective_system(
         )
     if (
         depth_ft > OSHA_APPENDIX_MAX_DEPTH_FT
-        and slope_horizontal_to_vertical is not None
-        and not protective_system_provided
+        and (
+            uses_appendix_table
+            or not engineered_design
+            or (slope_horizontal_to_vertical is not None and not protective_system_provided)
+        )
     ):
         return _fail(
             name,
@@ -579,11 +632,306 @@ def _zip_members(path: Path) -> list[str] | None:
         return None
 
 
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f'non-finite JSON constant {token!r} is not allowed')
+
+
+def _json_has_nonfinite(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_json_has_nonfinite(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_json_has_nonfinite(v) for v in obj)
+    return False
+
+
+def _parse_finite_json(text: str) -> Any:
+    parsed = json.loads(text, parse_constant=_reject_nonfinite_json_constant)
+    if _json_has_nonfinite(parsed):
+        raise ValueError('JSON contains non-finite numeric literal')
+    return parsed
+
+
+def _finite(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        return None
+    return numeric
+
+
+def _flag(payload: dict[str, Any], key: str) -> bool | None:
+    value = payload.get(key)
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _strut_force(pressure: float, spacing_h: float, trib_v: float, unit_system: str) -> float:
+    if unit_system == 'us':
+        return pressure * spacing_h * trib_v / 1000.0
+    return pressure * spacing_h * trib_v
+
+
+def _evaluate_design(payload: dict[str, Any]) -> list[CheckResult]:
+    '''Recompute the submission from its own basis. No stored answer key.'''
+    results: list[CheckResult] = []
+    unit_system = str(payload.get('unit_system') or '')
+    analysis = str(payload.get('analysis') or '')
+    if unit_system not in {'us', 'si'} or analysis not in {'cantilever', 'braced'}:
+        return [_fail('design_record', 'fatal', 'unit_system must be us or si and analysis must be cantilever or braced')]
+    kind = str(payload.get('soil_kind') or '')
+    kind_norm = kind.lower().strip()
+    numeric_keys = ['gamma', 'height', 'depth_ft']
+    if analysis == 'cantilever':
+        numeric_keys += ['phi_deg', 'passive_fs', 'embedment_provided']
+    else:
+        numeric_keys += [
+            'n_levels',
+            'surcharge',
+            'spacing_h',
+            'trib_v',
+            'area',
+            'fy',
+            'reported_strut_force',
+            'lagging_pressure',
+            'clear_span_ft',
+            'center_to_center_ft',
+            'thickness_in',
+            'fb_allow_psi',
+            'span_used_ft',
+        ]
+        if kind_norm in {'sand', 'cohesionless'}:
+            numeric_keys.append('phi_deg')
+    numbers = {key: _finite(payload.get(key)) for key in numeric_keys}
+    if any(value is None for value in numbers.values()):
+        return [_fail('design_record', 'fatal', 'Design record has a missing or non-finite numeric basis field.', measured=str(numeric_keys))]
+    clean_numbers: dict[str, float] = {k: float(v) for k, v in numbers.items() if v is not None}
+    phi_val: float | None = None
+    if 'phi_deg' in clean_numbers:
+        phi_val = clean_numbers['phi_deg']
+    elif payload.get('phi_deg') is not None:
+        phi_val = _finite(payload.get('phi_deg'))
+        if phi_val is None:
+            return [_fail('design_record', 'fatal', 'phi_deg must be finite when provided.')]
+    flags = {
+        key: _flag(payload, key)
+        for key in (
+            'groundwater_above_subgrade',
+            'dewatered',
+            'protective_system_provided',
+            'engineered_design',
+            'uses_appendix_table',
+        )
+    }
+    if any(value is None for value in flags.values()):
+        return [_fail('design_record', 'fatal', 'Groundwater, dewatering, OSHA, and appendix flags must be JSON booleans.')]
+    soil_type = str(payload.get('soil_type') or '')
+    slope = payload.get('slope_horizontal_to_vertical')
+    slope_value = None if slope is None else _finite(slope)
+    if slope is not None and slope_value is None:
+        return [_fail('design_record', 'fatal', 'slope_horizontal_to_vertical must be a finite number or null.')]
+    results.append(
+        check_osha_protective_system(
+            depth_ft=clean_numbers['depth_ft'],
+            protective_system_provided=bool(flags['protective_system_provided']),
+            soil_type=soil_type,
+            slope_horizontal_to_vertical=slope_value,
+            uses_appendix_table=bool(flags['uses_appendix_table']),
+            engineered_design=bool(flags['engineered_design']),
+        )
+    )
+    if analysis == 'cantilever':
+        results.append(
+            check_cantilever_embedment(
+                height=clean_numbers['height'],
+                embedment_provided=clean_numbers['embedment_provided'],
+                phi_deg=clean_numbers['phi_deg'],
+                passive_fs=clean_numbers['passive_fs'],
+                dewatered=bool(flags['dewatered']),
+                groundwater_above_subgrade=bool(flags['groundwater_above_subgrade']),
+                depth_ft=clean_numbers['depth_ft'],
+                engineered_design=bool(flags['engineered_design']),
+            )
+        )
+        return results
+    n_levels = clean_numbers['n_levels']
+    if n_levels < 2.0 or not n_levels.is_integer():
+        results.append(_fail('strut_peck_apparent_pressure', 'fatal', 'A braced cut in this module has at least two integer strut levels; use the cantilever path for a single level.'))
+        return results
+    raw_su = payload.get('su')
+    su = None if raw_su is None else _finite(raw_su)
+    if raw_su is not None and su is None:
+        results.append(_fail('strut_peck_apparent_pressure', 'fatal', 'su must be finite when provided.'))
+        return results
+    results.append(
+        check_strut_apparent_pressure(
+            soil_kind=kind,
+            gamma=clean_numbers['gamma'],
+            height=clean_numbers['height'],
+            spacing_h=clean_numbers['spacing_h'],
+            trib_v=clean_numbers['trib_v'],
+            area=clean_numbers['area'],
+            fy=clean_numbers['fy'],
+            phi_deg=phi_val,
+            su=su,
+            surcharge=clean_numbers['surcharge'],
+            unit_system=unit_system,
+        )
+    )
+    try:
+        pressure = peck_apparent_pressure(
+            soil_kind=kind,
+            gamma=clean_numbers['gamma'],
+            height=clean_numbers['height'],
+            phi_deg=phi_val,
+            su=su,
+            surcharge=clean_numbers['surcharge'],
+            unit_system=unit_system,
+        )
+    except ValueError as exc:
+        results.append(_fail('strut_reported_force', 'fatal', str(exc)))
+        return results
+    peck_force = _strut_force(pressure, clean_numbers['spacing_h'], clean_numbers['trib_v'], unit_system)
+    reported = clean_numbers['reported_strut_force']
+    if kind_norm in {'sand', 'cohesionless'}:
+        assert phi_val is not None
+        ka = rankine_ka(phi_val)
+        tri_pressure = 0.5 * ka * clean_numbers['gamma'] * clean_numbers['height'] + ka * clean_numbers['surcharge']
+        tri_force = _strut_force(tri_pressure, clean_numbers['spacing_h'], clean_numbers['trib_v'], unit_system)
+        if abs(reported - tri_force) + 1e-9 < abs(reported - peck_force) and abs(tri_force - peck_force) > 0.05:
+            results.append(
+                _fail(
+                    'strut_reported_force',
+                    'fatal',
+                    f'Reported strut force {reported:.3f} matches a triangular Rankine resultant, not the Peck braced-cut force {peck_force:.3f}.',
+                    measured=reported,
+                    expected=peck_force,
+                )
+            )
+    if reported + 0.05 < peck_force:
+        results.append(
+            _fail(
+                'strut_reported_force',
+                'fatal',
+                f'Reported strut force {reported:.3f} is below the Peck apparent-pressure force {peck_force:.3f}.',
+                measured=reported,
+                expected=peck_force,
+            )
+        )
+    if abs(clean_numbers['span_used_ft'] - clean_numbers['clear_span_ft']) > 1e-6:
+        results.append(
+            _fail(
+                'lagging_flexure',
+                'fatal',
+                'Lagging span_used_ft must be the clear span between flanges, not the soldier-pile center-to-center spacing.',
+                measured=clean_numbers['span_used_ft'],
+                expected=clean_numbers['clear_span_ft'],
+            )
+        )
+    results.append(
+        check_lagging_flexure(
+            pressure=clean_numbers['lagging_pressure'],
+            clear_span=clean_numbers['clear_span_ft'],
+            thickness_in=clean_numbers['thickness_in'],
+            fb_allow_psi=clean_numbers['fb_allow_psi'],
+            unit_system=unit_system,
+        )
+    )
+    if kind_norm in {'soft_clay', 'soft', 'medium_clay', 'stiff_clay', 'stiff'}:
+        su_below = _finite(payload.get('su_below_base'))
+        fs_reported = _finite(payload.get('fs_basal_reported'))
+        if su_below is None or fs_reported is None:
+            results.append(_fail('basal_heave_fs', 'fatal', 'Clay braced cuts require finite su_below_base and fs_basal_reported.'))
+        else:
+            demand = clean_numbers['gamma'] * clean_numbers['height'] + clean_numbers['surcharge']
+            bare = clean_numbers['gamma'] * clean_numbers['height']
+            if demand > 0.0 and bare > 0.0:
+                fs = NC_PLANE_STRAIN * su_below / demand
+                if clean_numbers['surcharge'] > 0.0:
+                    fs_omit = NC_PLANE_STRAIN * su_below / bare
+                    if (
+                        abs(fs_reported - fs_omit) <= max(0.05, 0.05 * abs(fs_omit))
+                        and abs(fs_reported - fs_omit) + 1e-9 < abs(fs_reported - fs)
+                        and abs(fs - fs_omit) > 1e-3
+                    ):
+                        results.append(
+                            _fail(
+                                'basal_heave_fs',
+                                'fatal',
+                                f'Reported basal FS {fs_reported:.3f} matches Nc*su/(gamma*H) and omits the retained surcharge.',
+                                measured=fs_reported,
+                                expected=fs,
+                            )
+                        )
+                if abs(fs_reported - fs) > 0.05:
+                    results.append(
+                        _fail(
+                            'basal_heave_fs',
+                            'fatal',
+                            f'Reported basal FS {fs_reported:.3f} does not match Nc*su/(gamma*H+q) = {fs:.3f}.',
+                            measured=fs_reported,
+                            expected=fs,
+                        )
+                    )
+            results.append(
+                check_basal_heave(
+                    su_below_base=su_below,
+                    gamma=clean_numbers['gamma'],
+                    height=clean_numbers['height'],
+                    surcharge=clean_numbers['surcharge'],
+                    unit_system=unit_system,
+                )
+            )
+    return results
+
+
+def _parity_values(payload: dict[str, Any]) -> list[float]:
+    if payload.get('analysis') == 'cantilever':
+        value = _finite(payload.get('embedment_provided'))
+        return [] if value is None else [value]
+    values: list[float] = []
+    for key in ('reported_strut_force', 'fs_basal_reported'):
+        if key in payload and payload[key] is not None:
+            value = _finite(payload[key])
+            if value is not None:
+                values.append(value)
+    return values
+
+
+def _parity_token(payload: dict[str, Any]) -> str:
+    return ' '.join(f'{v:.4f}' for v in _parity_values(payload))
+
+
+def _message_repeats_parity(message_text: str, values: list[float]) -> bool:
+    if not values:
+        return False
+    msg_numbers: list[float] = []
+    for raw in _NUMBER_TOKEN_RE.findall(message_text):
+        try:
+            num = float(raw)
+        except ValueError:
+            continue
+        if math.isfinite(num):
+            msg_numbers.append(num)
+    for val in values:
+        formatted = f'{val:.4f}'
+        if formatted in message_text:
+            continue
+        if not any(abs(num - val) <= max(1e-4, 1e-4 * abs(val)) for num in msg_numbers):
+            return False
+    return True
+
+
 def _record_text_ok(name: str, text: str) -> bool:
+    if _TEXT_NONFINITE_RE.search(text):
+        return False
     if name.lower().endswith('.json'):
         try:
-            json.loads(text)
-        except json.JSONDecodeError:
+            _parse_finite_json(text)
+        except (json.JSONDecodeError, ValueError):
             return False
     lowered = text.lower()
     keywords = ('embedment', 'factor of safety', 'basal', 'shoring', 'strut')
@@ -593,9 +941,9 @@ def _record_text_ok(name: str, text: str) -> bool:
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[str, Any]:
-    '''Verify harness deliverable prefixes, ZIP integrity, and a numeric shoring record.
+    '''Verify harness deliverable prefixes, ZIP integrity, and shoring design records.
 
-    Accepts extracted directories under root_dir or a .zip whose members include:
+    Accepts extracted directories under root_dir or .zip archives whose members include:
       filesystem/
       app/output/
       app/tools/.apps_data/
@@ -614,47 +962,54 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
         }
     prefixes = _deliverable_rel_prefixes(list(TASK_SPEC['deliverables']))
     zips = sorted(path for path in root.rglob('*.zip') if path.is_file())
-    zip_members: list[str] = []
-    archive_path: Path | None = None
+    archives: list[tuple[Path, list[str]]] = []
     if zips:
-        archive_path = zips[0]
-        members = _zip_members(archive_path)
-        if members is None:
-            checks.append(_fail('zip_integrity', 'fatal', f'corrupt or unreadable zip: {archive_path.name}'))
-            blocking.append('corrupt zip')
-        elif len(members) == 0:
-            checks.append(
-                _fail(
-                    'zip_integrity',
-                    'fatal',
-                    f'empty zip: {archive_path.name}',
-                    measured=0,
-                    expected='>0 members',
+        for archive_path in zips:
+            members = _zip_members(archive_path)
+            if members is None:
+                checks.append(_fail('zip_integrity', 'fatal', f'corrupt or unreadable zip: {archive_path.name}'))
+                blocking.append('corrupt zip')
+            elif len(members) == 0:
+                checks.append(
+                    _fail(
+                        'zip_integrity',
+                        'fatal',
+                        f'empty zip: {archive_path.name}',
+                        measured=0,
+                        expected='>0 members',
+                    )
                 )
-            )
-            blocking.append('empty zip')
-        else:
-            checks.append(
-                _ok(
-                    'zip_integrity',
-                    f'{archive_path.name} readable with {len(members)} members',
-                    measured=len(members),
-                    expected='>0',
+                blocking.append('empty zip')
+            else:
+                archives.append((archive_path, members))
+                checks.append(
+                    _ok(
+                        'zip_integrity',
+                        f'{archive_path.name} readable with {len(members)} members',
+                        measured=len(members),
+                        expected='>0',
+                    )
                 )
-            )
-            zip_members = members
     else:
         checks.append(
             _ok('zip_integrity', 'no zip present; using extracted tree', measured=0, expected='extracted or zip')
         )
     slash = chr(92)
     for prefix in prefixes:
-        in_tree = (root / prefix).is_dir()
+        prefix_dir = root / prefix
+        in_tree = prefix_dir.is_dir() and any(
+            item.is_file() and item.stat().st_size > 0 for item in prefix_dir.rglob('*')
+        )
         in_zip = False
-        for member in zip_members:
-            normalized = member.replace(slash, '/')
-            if normalized.startswith(prefix) or normalized.startswith('/' + prefix):
-                in_zip = True
+        for _archive_path, members in archives:
+            for member in members:
+                if member.endswith('/'):
+                    continue
+                normalized = member.replace(slash, '/')
+                if normalized.startswith(prefix) or normalized.startswith('/' + prefix):
+                    in_zip = True
+                    break
+            if in_zip:
                 break
         if in_tree or in_zip:
             checks.append(_ok(f'deliverable:{prefix}', f'found {prefix}', measured=1, expected=1))
@@ -662,86 +1017,197 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
             message = f'missing deliverable prefix {prefix}'
             checks.append(_fail(f'deliverable:{prefix}', 'fatal', message, measured=0, expected=1))
             blocking.append(message)
-    record_ok = False
-    record_source = ''
-    for path in root.rglob('*'):
-        if not path.is_file():
-            continue
-        if path.suffix.lower() not in {'.txt', '.json', '.md', '.csv'}:
-            continue
-        if path.stat().st_size <= 0:
-            continue
-        try:
-            text = path.read_text(encoding='utf-8', errors='replace')
-        except OSError:
-            continue
-        if _record_text_ok(path.name, text):
-            record_ok = True
-            record_source = path.name
-            break
-    if not record_ok and archive_path is not None and zip_members:
-        try:
-            with zipfile.ZipFile(archive_path, 'r') as archive:
-                for member in zip_members:
-                    if member.endswith('/'):
-                        continue
-                    lower = member.lower()
-                    if not lower.endswith(('.txt', '.json', '.md', '.csv')):
-                        continue
-                    try:
-                        text = archive.read(member).decode('utf-8', errors='replace')
-                    except OSError:
-                        continue
-                    leaf = member.replace(slash, '/').rsplit('/', 1)[-1]
-                    if _record_text_ok(leaf, text):
-                        record_ok = True
-                        record_source = member
+
+    has_structured_design = any(
+        path.is_file() and path.name == DESIGN_NAME for path in root.rglob('*')
+    ) or any(
+        member.replace(slash, '/').rsplit('/', 1)[-1] == DESIGN_NAME
+        for _archive_path, members in archives
+        for member in members
+        if not member.endswith('/')
+    )
+
+    records: dict[str, dict[str, Any]] = {}
+    if has_structured_design:
+        for prefix in prefixes:
+            disk = root / prefix / DESIGN_NAME
+            text: str | None = None
+            read_failed = False
+            if disk.is_file():
+                try:
+                    text = disk.read_text(encoding='utf-8')
+                except (OSError, UnicodeError) as exc:
+                    checks.append(_fail(f'deliverable:{prefix}', 'fatal', f'unreadable {prefix}{DESIGN_NAME}: {exc}'))
+                    blocking.append(f'unreadable {prefix}')
+                    read_failed = True
+            else:
+                for archive_path, members in archives:
+                    for member in members:
+                        normalized = member.replace(slash, '/')
+                        if normalized == prefix + DESIGN_NAME or normalized == '/' + prefix + DESIGN_NAME:
+                            try:
+                                with zipfile.ZipFile(archive_path, 'r') as archive:
+                                    text = archive.read(member).decode('utf-8')
+                            except (OSError, UnicodeError, zipfile.BadZipFile) as exc:
+                                text = None
+                                checks.append(_fail(f'deliverable:{prefix}', 'fatal', f'unreadable zip member {member}: {exc}'))
+                                blocking.append(f'unreadable {member}')
+                                read_failed = True
+                            break
+                    if text is not None or read_failed:
                         break
-        except (zipfile.BadZipFile, OSError):
-            record_ok = False
-    if record_ok:
-        checks.append(
-            _ok(
-                'design_record_numbers',
-                f'numeric shoring record in {record_source}',
-                measured=record_source,
-                expected='embedment or factor of safety and a number',
-            )
-        )
+            if read_failed:
+                continue
+            if text is None:
+                checks.append(_fail(f'deliverable:{prefix}', 'fatal', f'missing {prefix}{DESIGN_NAME}', measured=0, expected=1))
+                blocking.append(f'missing {prefix}{DESIGN_NAME}')
+                continue
+            try:
+                parsed = _parse_finite_json(text)
+            except (json.JSONDecodeError, ValueError):
+                checks.append(_fail(f'deliverable:{prefix}', 'fatal', f'{prefix}{DESIGN_NAME} is not valid finite JSON'))
+                blocking.append(f'invalid json {prefix}')
+                continue
+            if not isinstance(parsed, dict):
+                checks.append(_fail(f'deliverable:{prefix}', 'fatal', f'{prefix}{DESIGN_NAME} must be an object'))
+                blocking.append(f'invalid json {prefix}')
+                continue
+            records[prefix] = parsed
+            checks.append(_ok(f'deliverable:{prefix}', f'found {prefix}{DESIGN_NAME}', measured=1, expected=1))
+        if records:
+            first = next(iter(records.values()))
+            for result in _evaluate_design(first):
+                checks.append(result)
+                if not result.passed:
+                    blocking.append(result.message)
+            tokens = {_parity_token(item) for item in records.values()}
+            if len(tokens) != 1 or '' in tokens:
+                checks.append(_fail('cross_file_parity', 'fatal', 'Embedment or strut or basal numbers disagree across deliverable prefixes.'))
+                blocking.append('cross-file parity')
+            else:
+                checks.append(_ok('cross_file_parity', 'Numeric shoring results match across deliverable prefixes.', measured=next(iter(tokens))))
     else:
-        checks.append(
-            _fail(
-                'design_record_numbers',
-                'fatal',
-                'no design record containing a shoring keyword and a number',
-                measured=None,
-                expected='text, json, csv, or md with embedment or factor of safety and a number',
+        nonfinite_json_err: str | None = None
+        record_ok = False
+        record_source = ''
+        for path in sorted(root.rglob('*')):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in {'.txt', '.json', '.md', '.csv'}:
+                continue
+            if path.stat().st_size <= 0:
+                continue
+            try:
+                text = path.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                continue
+            if path.suffix.lower() == '.json':
+                try:
+                    _parse_finite_json(text)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    nonfinite_json_err = f'{path.name} is invalid or contains non-finite values: {exc}'
+                    break
+            if not record_ok and _record_text_ok(path.name, text):
+                record_ok = True
+                record_source = path.name
+        if nonfinite_json_err is None:
+            for archive_path, members in archives:
+                try:
+                    with zipfile.ZipFile(archive_path, 'r') as archive:
+                        for member in members:
+                            if member.endswith('/'):
+                                continue
+                            lower = member.lower()
+                            if not lower.endswith(('.txt', '.json', '.md', '.csv')):
+                                continue
+                            try:
+                                text = archive.read(member).decode('utf-8')
+                            except (OSError, UnicodeError):
+                                continue
+                            leaf = member.replace(slash, '/').rsplit('/', 1)[-1]
+                            if lower.endswith('.json'):
+                                try:
+                                    _parse_finite_json(text)
+                                except (json.JSONDecodeError, ValueError) as exc:
+                                    nonfinite_json_err = f'{leaf} is invalid or contains non-finite values: {exc}'
+                                    break
+                            if not record_ok and _record_text_ok(leaf, text):
+                                record_ok = True
+                                record_source = member
+                except (zipfile.BadZipFile, OSError):
+                    continue
+                if nonfinite_json_err is not None:
+                    break
+        if nonfinite_json_err is not None:
+            checks.append(_fail('design_record_numbers', 'fatal', nonfinite_json_err))
+            blocking.append(nonfinite_json_err)
+        elif record_ok:
+            checks.append(
+                _ok(
+                    'design_record_numbers',
+                    f'numeric shoring record in {record_source}',
+                    measured=record_source,
+                    expected='embedment or factor of safety and a number',
+                )
             )
-        )
-        blocking.append('missing numeric design record')
+        else:
+            checks.append(
+                _fail(
+                    'design_record_numbers',
+                    'fatal',
+                    'no design record containing a shoring keyword and a number',
+                    measured=None,
+                    expected='text, json, csv, or md with embedment or factor of safety and a number',
+                )
+            )
+            blocking.append('missing numeric design record')
+
     message_text = (final_message or '').strip()
     lowered = message_text.lower()
-    narrative_ok = any(word in lowered for word in ('shoring', 'embedment', 'heave', 'strut', 'excavation'))
-    if message_text and any(ch.isdigit() for ch in message_text) and narrative_ok:
-        checks.append(
-            _ok(
-                'final_message',
-                'final message reports a shoring result with a number',
-                measured=len(message_text),
-                expected='non-empty narrative with a number',
+    narrative_ok = any(
+        word in lowered
+        for word in ('shoring', 'embedment', 'heave', 'strut', 'excavation', 'basal', 'passive', 'lagging', 'factor of safety')
+    )
+    has_nonfinite_msg = bool(_TEXT_NONFINITE_RE.search(message_text))
+    if has_structured_design:
+        first_rec = next(iter(records.values())) if records else None
+        parity_vals = _parity_values(first_rec) if first_rec else []
+        token = _parity_token(first_rec) if first_rec else ''
+        token_ok = _message_repeats_parity(message_text, parity_vals)
+        if message_text and narrative_ok and token_ok and not has_nonfinite_msg:
+            checks.append(_ok('final_message', 'final message repeats the checked shoring result', measured=len(message_text), expected=token))
+        else:
+            checks.append(
+                _fail(
+                    'final_message',
+                    'major',
+                    'final_message must name the shoring result and repeat the checked embedment, strut force, or basal FS to 4 decimal places.',
+                    measured=message_text[:80],
+                    expected=token or 'parity token',
+                )
             )
-        )
+            blocking.append('final_message missing required content')
     else:
-        checks.append(
-            _fail(
-                'final_message',
-                'major',
-                'final_message must mention the shoring result (shoring, embedment, heave, strut, or excavation) and include a number',
-                measured=message_text[:80],
-                expected='non-empty narrative with a number',
+        if message_text and any(ch.isdigit() for ch in message_text) and narrative_ok and not has_nonfinite_msg:
+            checks.append(
+                _ok(
+                    'final_message',
+                    'final message reports a shoring result with a number',
+                    measured=len(message_text),
+                    expected='non-empty narrative with a number',
+                )
             )
-        )
-        blocking.append('final_message missing required content')
+        else:
+            checks.append(
+                _fail(
+                    'final_message',
+                    'major',
+                    'final_message must mention the shoring result (shoring, embedment, heave, strut, or excavation) and include a number',
+                    measured=message_text[:80],
+                    expected='non-empty narrative with a number',
+                )
+            )
+            blocking.append('final_message missing required content')
     total = len(checks)
     passed_n = sum(1 for item in checks if item.passed)
     score = round(passed_n / total, 4) if total else 0.0

@@ -5,8 +5,11 @@ as the verifier. US customary units: kip, plf, ft, and seconds.
 """
 
 import json
+import math
 import zipfile
 from pathlib import Path
+
+import pytest
 
 from harness.domain_verifiers.verifier_seismic_diaphragm_shear import (
     TASK_SPEC,
@@ -269,3 +272,213 @@ def test_deliverable_missing_corrupt_empty_and_bad_content(tmp_path):
     assert noted["passed"] is False
     assert noted["score_estimate"] == 1.0
     assert noted["blocking_errors"] == []
+
+
+def _register():
+    families = (
+        "fpx",
+        "unit_shear",
+        "chord",
+        "rigidity",
+        "collector",
+        "eccentricity",
+        "overturning",
+        "vertical_k",
+    )
+    return [{"check_id": family, "clause": "ASCE 7-22 basis filed"} for family in families]
+
+
+def _seismic_payload(**overrides):
+    payload = {
+        "SDS": 1.0,
+        "Ie": 1.0,
+        "sum_Fi_kip": 150.0,
+        "sum_wi_kip": 500.0,
+        "w_px_kip": 200.0,
+        "Fpx_kip": 60.0,
+        "V_kip": 60.0,
+        "depth_ft": 100.0,
+        "span_ft": 80.0,
+        "v_allow_plf": 800.0,
+        "unit_shear_plf": 600.0,
+        "w_plf": 400.0,
+        "chord_force_kip": 3.2,
+        "wall_position": "centered",
+        "diaphragm_length_ft": 100.0,
+        "wall_length_ft": 40.0,
+        "collector_force_kip": 18.0,
+        "dim_perp_ft": 120.0,
+        "dim_parallel_ft": 80.0,
+        "e_acc_ft": 6.0,
+        "relative_rigidities": [1.0, 3.0],
+        "tributary_widths_ft": [10.0, 10.0],
+        "wall_shears_kip": [15.0, 45.0],
+        "overturning_V_kip": 45.0,
+        "wall_height_ft": 12.0,
+        "overturning_wall_length_ft": 20.0,
+        "overturning_couple_kip": 27.0,
+        "period_s": 0.5,
+        "base_shear_kip": 90.0,
+        "level_weights_kip": [100.0, 100.0],
+        "level_heights_ft": [15.0, 30.0],
+        "story_forces_kip": [30.0, 60.0],
+        "installed_cost_usd": 250000.0,
+        "constraint_register": _register(),
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _write_seismic(root: Path, payload: dict) -> None:
+    path = root / "output" / "submission.zip"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("calc/diaphragm_calc.json", json.dumps(payload))
+
+
+def test_seismic_unclamped_fpx_fails_g1(tmp_path):
+    """Unbounded F_px = 20 kip; ASCE 7-22 12.10.1.1 lower clamp is 40 kip."""
+    payload = _seismic_payload(
+        sum_Fi_kip=50.0,
+        Fpx_kip=20.0,
+        V_kip=40.0,
+        depth_ft=80.0,
+        span_ft=120.0,
+        unit_shear_plf=500.0,
+        v_allow_plf=500.0,
+        w_plf=500.0,
+        chord_force_kip=11.25,
+        wall_shears_kip=[10.0, 30.0],
+        overturning_V_kip=30.0,
+        overturning_couple_kip=18.0,
+        collector_force_kip=15.0,
+    )
+    _write_seismic(tmp_path, payload)
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    assert 0.0 < report["score_estimate"] < 1.0
+    assert any("clamp" in message.lower() or "f_px" in message.lower() for message in report["blocking_errors"])
+
+
+def test_seismic_kip_per_ft_unit_shear_fails_g1(tmp_path):
+    """600 plf reported as V/depth = 0.6 kip/ft, plus small-V kip/ft check."""
+    payload = _seismic_payload(unit_shear_plf=0.6)
+    _write_seismic(tmp_path, payload)
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    blob = " ".join(report["blocking_errors"]).lower()
+    assert "kip/ft" in blob or "plf" in blob
+    small_v = check_diaphragm_unit_shear(0.05, 100.0, 800.0, 0.0005)
+    assert small_v.passed is False
+    assert small_v.severity == "fatal"
+
+
+def test_seismic_chord_tributary_register_and_duplicate_traps_fail_g1(tmp_path):
+    fixed_small = check_chord_force(100.0, 10.0, 10.0, (100.0 * 100.0 / 12.0 / 10.0) / 1000.0)
+    assert fixed_small.passed is False
+    assert fixed_small.severity == "fatal"
+    assert "fixed-end" in fixed_small.message
+
+    trib_root = tmp_path / "trib"
+    _write_seismic(
+        trib_root,
+        _seismic_payload(
+            tributary_widths_ft=[10.0, 10.0],
+            relative_rigidities=[1.0, 3.0],
+            wall_shears_kip=[30.0, 30.0],
+            overturning_V_kip=30.0,
+            overturning_couple_kip=18.0,
+        ),
+    )
+    trib_report = verify_deliverables(trib_root)
+    assert trib_report["passed"] is False
+    assert any("tributary" in msg.lower() for msg in trib_report["blocking_errors"])
+
+    reg_root = tmp_path / "reg"
+    _write_seismic(reg_root, _seismic_payload(constraint_register=[{"check_id": "fpx", "clause": "12.10"}]))
+    reg_report = verify_deliverables(reg_root)
+    assert reg_report["passed"] is False
+    assert any("register" in msg.lower() for msg in reg_report["blocking_errors"])
+
+    dup_path = tmp_path / "dup" / "output" / "submission.zip"
+    dup_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dup_path, "w") as archive:
+        archive.writestr("a/diaphragm_calc.json", json.dumps(_seismic_payload()))
+        archive.writestr("b/diaphragm_calc.json", json.dumps(_good_payload()))
+    dup_report = verify_deliverables(tmp_path / "dup")
+    assert dup_report["passed"] is False
+    assert any("exactly one" in msg.lower() for msg in dup_report["blocking_errors"])
+
+
+def test_seismic_nonfinite_and_cost_sanity_fail_g1(tmp_path):
+    assert check_diaphragm_design_force(float("inf"), 500.0, 200.0, 1.0, 1.0, 80.0).passed is False
+    assert check_diaphragm_unit_shear(24.0, 40.0, float("inf"), 600.0).passed is False
+    assert check_chord_force(400.0, 80.0, 40.0, float("nan")).passed is False
+    assert check_collector_force(600.0, 100.0, 40.0, float("inf")).passed is False
+    assert check_shear_wall_overturning_couple(30.0, 12.0, 20.0, float("nan")).passed is False
+    assert check_rigid_diaphragm_shear_distribution(100.0, [1.0, 3.0], [25.0, float("nan")]).passed is False
+    assert check_accidental_eccentricity(120.0, 80.0, float("inf")).passed is False
+    assert check_vertical_force_distribution(50.0, [100.0], [10.0], float("nan"), [50.0]).passed is False
+    with pytest.raises(ValueError):
+        distribution_exponent_k(float("nan"))
+
+    cost_root = tmp_path / "cost"
+    _write_seismic(cost_root, _seismic_payload(installed_cost_usd=1e12))
+    assert verify_deliverables(cost_root)["passed"] is False
+
+    nan_zip = tmp_path / "nan_json" / "output" / "submission.zip"
+    nan_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(nan_zip, "w") as archive:
+        archive.writestr("diaphragm_calc.json", '{"Fpx_kip": NaN, "unit_shear_plf": 600, "chord_force_kip": 8, "wall_shears_kip": [60]}')
+    assert verify_deliverables(tmp_path / "nan_json")["passed"] is False
+
+    msg_root = tmp_path / "nan_msg"
+    _write_seismic(msg_root, _seismic_payload())
+    assert verify_deliverables(msg_root, final_message="Fpx = inf kip")["passed"] is False
+
+
+def test_seismic_interior_fpx_and_exact_k_pass_g1(tmp_path):
+    """T = 0.5 s is the k = 1 boundary. F_px = 60 kip sits inside [40, 80]."""
+    _write_seismic(tmp_path, _seismic_payload())
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is True
+    assert report["blocking_errors"] == []
+
+
+def test_seismic_upper_clamp_and_allowable_shear_pass_g1(tmp_path):
+    """F_px is exactly 0.4*S_DS*I_e*w_px and unit shear equals the allowable."""
+    payload = _seismic_payload(
+        sum_Fi_kip=400.0,
+        Fpx_kip=80.0,
+        V_kip=80.0,
+        depth_ft=100.0,
+        span_ft=50.0,
+        unit_shear_plf=800.0,
+        v_allow_plf=800.0,
+        w_plf=200.0,
+        chord_force_kip=0.625,
+        wall_position="end",
+        diaphragm_length_ft=50.0,
+        wall_length_ft=20.0,
+        collector_force_kip=24.0,
+        dim_perp_ft=50.0,
+        dim_parallel_ft=100.0,
+        e_acc_ft=2.5,
+        relative_rigidities=[1.0, 1.0],
+        tributary_widths_ft=[10.0, 30.0],
+        wall_shears_kip=[40.0, 40.0],
+        overturning_V_kip=40.0,
+        wall_height_ft=10.0,
+        overturning_wall_length_ft=20.0,
+        overturning_couple_kip=20.0,
+        period_s=2.5,
+        base_shear_kip=50.0,
+        level_weights_kip=[100.0, 100.0],
+        level_heights_ft=[10.0, 20.0],
+        story_forces_kip=[10.0, 40.0],
+        installed_cost_usd=0.01,
+    )
+    _write_seismic(tmp_path, payload)
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is True
+    assert report["blocking_errors"] == []

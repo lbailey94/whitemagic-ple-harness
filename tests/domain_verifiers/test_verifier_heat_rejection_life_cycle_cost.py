@@ -368,3 +368,143 @@ def test_deliverable_schema_rate_and_magnitude_failures(tmp_path: Path):
     invalid = verify_deliverables(tmp_path)
     assert invalid['passed'] is False
     assert any('not valid JSON' in message for message in invalid['blocking_errors'])
+
+
+def _full_heat_payload(**overrides) -> dict:
+    flow_gpm = 1000.0
+    range_f = 10.0
+    tons = flow_gpm * range_f * 500.0 / 12000.0
+    payload = {
+        'initial_cost': 100000.0,
+        'lcc_total': 180000.0,
+        'study_period_years': 20,
+        'discount_rate': 0.03,
+        'heat_rejection_tons': tons,
+        'dollar_basis': 'real',
+        'general_inflation': 0.0,
+        'energy_escalation': 0.0,
+        'annual_energy_cost': 4000.0,
+        'annual_water_cost': 800.0,
+        'annual_om_cost': 500.0,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_heat_negative_controls_basis_and_first_cost_only(tmp_path: Path):
+    path = _zip_path(tmp_path)
+
+    _write_summary(path, _full_heat_payload(dollar_basis='nominal', discount_rate=0.05, general_inflation=0.0))
+    nom_zero = verify_deliverables(tmp_path)
+    assert nom_zero['passed'] is False
+    assert any(c['name'] == 'discount_escalation_basis' and not c['passed'] for c in nom_zero['checks'])
+
+    _write_summary(path, _full_heat_payload(dollar_basis='real', discount_rate=0.03, general_inflation=0.02, energy_escalation=0.02))
+    real_inf = verify_deliverables(tmp_path)
+    assert real_inf['passed'] is False
+    assert any(c['name'] == 'discount_escalation_basis' and not c['passed'] for c in real_inf['checks'])
+
+    _write_summary(path, _full_heat_payload(lcc_total=100000.0, annual_energy_cost=0.0, annual_water_cost=0.0, annual_om_cost=0.0))
+    first_only = verify_deliverables(tmp_path)
+    assert first_only['passed'] is False
+    assert any(c['name'] == 'lcc_operating_present_worth' and not c['passed'] for c in first_only['checks'])
+
+    _write_summary(path, _valid_payload() | {'lcc_total': 250000})
+    minimal_first_only = verify_deliverables(tmp_path)
+    assert minimal_first_only['passed'] is False
+    assert any(c['name'] == 'lcc_operating_present_worth' and not c['passed'] for c in minimal_first_only['checks'])
+
+    base_lcc = life_cycle_cost(100000.0, 4000.0, 800.0, 500.0, 0.03, 0.0, 0.0, 20, residual_value=0.0)
+    pw_res = single_present_worth(30000.0, 0.03, 20)
+    _write_summary(path, _full_heat_payload(residual_value=30000.0, lcc_total=base_lcc + pw_res))
+    added_res = verify_deliverables(tmp_path)
+    assert added_res['passed'] is False
+    assert any(c['name'] == 'life_cycle_cost' and not c['passed'] for c in added_res['checks'])
+
+
+def test_heat_negative_controls_physics_and_nonfinite_bool(tmp_path: Path):
+    path = _zip_path(tmp_path)
+
+    _write_summary(path, _full_heat_payload(flow_gpm=1000.0, range_f=10.0, heat_rejection_tons=500.0 * 1000.0 * 10.0))
+    btuh_as_tons = verify_deliverables(tmp_path)
+    assert btuh_as_tons['passed'] is False
+    assert any(c['name'] == 'condenser_heat_rejection' and not c['passed'] for c in btuh_as_tons['checks'])
+
+    _write_summary(path, _full_heat_payload(flow_gpm=1000.0, range_f=10.0, range_unit='C'))
+    celsius = verify_deliverables(tmp_path)
+    assert celsius['passed'] is False
+    assert any(c['name'] == 'evaporation_range_unit' and not c['passed'] for c in celsius['checks'])
+
+    _write_summary(path, _full_heat_payload(leaving_water_f=78.0, wet_bulb_f=78.0))
+    approach = verify_deliverables(tmp_path)
+    assert approach['passed'] is False
+    assert any(c['name'] == 'tower_approach' and not c['passed'] for c in approach['checks'])
+
+    _write_summary(path, _full_heat_payload(flow_gpm=1000.0, range_f=10.0, cycles=4.0, claimed_makeup_gpm=10.0))
+    evap_only = verify_deliverables(tmp_path)
+    assert evap_only['passed'] is False
+    assert any(c['name'] == 'makeup_water_balance' and not c['passed'] for c in evap_only['checks'])
+
+    _write_summary(
+        path,
+        _full_heat_payload(flow_gpm=1000.0, head_ft=50.0, eta_pump=0.8, eta_motor=0.95, equivalent_full_load_hours=9000.0),
+    )
+    bad_hours = verify_deliverables(tmp_path)
+    assert bad_hours['passed'] is False
+    assert any(c['name'] == 'pump_power_and_runtime' and not c['passed'] for c in bad_hours['checks'])
+
+    _write_summary(path, _full_heat_payload(study_period_years=True))
+    bool_years = verify_deliverables(tmp_path)
+    assert bool_years['passed'] is False
+    assert any(c['name'] == 'lcc_summary_numbers' and not c['passed'] for c in bool_years['checks'])
+
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr(
+            'lcc_summary.json',
+            '{"initial_cost": 100000, "lcc_total": NaN, "study_period_years": 20, "discount_rate": 0.03, "heat_rejection_tons": 416.7}',
+        )
+    nan_res = verify_deliverables(tmp_path)
+    assert nan_res['passed'] is False
+    assert any(c['name'] == 'lcc_summary_numbers' and not c['passed'] for c in nan_res['checks'])
+
+
+def test_heat_real_and_nominal_boundaries_pass(tmp_path: Path):
+    path = _zip_path(tmp_path)
+    mk = makeup_gpm(1000.0, 10.0, 4.0)
+    lcc = life_cycle_cost(100000.0, 4000.0, 800.0, 500.0, 0.03, 0.0, 0.0, 20, residual_value=15000.0)
+    _write_summary(
+        path,
+        _full_heat_payload(
+            lcc_total=lcc,
+            residual_value=15000.0,
+            flow_gpm=1000.0,
+            range_f=10.0,
+            range_unit='F',
+            leaving_water_f=83.0,
+            wet_bulb_f=78.0,
+            cycles=4.0,
+            claimed_makeup_gpm=mk,
+            head_ft=50.0,
+            eta_pump=0.8,
+            eta_motor=0.95,
+            equivalent_full_load_hours=4000.0,
+        ),
+    )
+    real_res = verify_deliverables(tmp_path)
+    assert real_res['passed'] is True
+    assert real_res['blocking_errors'] == []
+
+    _write_summary(
+        path,
+        _full_heat_payload(
+            discount_rate=0.20,
+            dollar_basis='nominal',
+            general_inflation=0.02,
+            energy_escalation=0.02,
+            study_period_years=1,
+            lcc_total=105000.0,
+        ),
+    )
+    nominal_cap = verify_deliverables(tmp_path)
+    assert nominal_cap['passed'] is True
+    assert nominal_cap['blocking_errors'] == []

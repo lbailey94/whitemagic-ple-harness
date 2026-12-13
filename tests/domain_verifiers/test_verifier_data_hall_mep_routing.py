@@ -157,3 +157,60 @@ def test_deliverable_missing_empty_plaintext_and_zip(tmp_path):
     zipped = verify_deliverables(tmp_path)
     assert zipped["passed"] is False
     assert any("ZIP" in item for item in zipped["blocking_errors"])
+
+
+def test_nonfinite_and_zero_length_inputs_fail():
+    assert check_service_clearance(0.0, 1.0, math.inf, math.inf, 0.5).passed is False
+    assert check_service_clearance(math.nan, 1.0, 2.0, 3.0, 0.5).passed is False
+    assert check_cable_tray_fill(math.inf, 10.0).passed is False
+    assert check_cable_tray_fill(24.0, math.nan).passed is False
+    assert check_voltage_drop_3ph(480.0, 200.0, 100.0, math.inf, 3.0).passed is False
+    assert check_voltage_drop_3ph(math.inf, 200.0, 100.0, 500_000, 3.0).passed is False
+    assert check_voltage_drop_3ph(480.0, 200.0, 0.0, 500_000, 3.0).passed is False
+    assert check_datahall_cooling_airflow(math.inf, 20.0, math.inf).passed is False
+    assert check_datahall_cooling_airflow(100.0, 20.0, math.inf).passed is False
+    assert check_chw_pipe_velocity(200.0, 4.0, v_min_fps=2.0, v_max_fps=math.inf).passed is False
+
+
+def test_deliverable_syntax_error_and_invalid_utf8_fail(tmp_path):
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    target = out_dir / "solution.py"
+
+    target.write_text("def route(:\n    return 1\n", encoding="utf-8")
+    syntax_bad = verify_deliverables(tmp_path)
+    assert syntax_bad["passed"] is False
+    assert syntax_bad["score_estimate"] < 1.0
+    assert any("syntax" in msg.lower() for msg in syntax_bad["blocking_errors"])
+
+    target.write_bytes(b"def route(): return 1\n\xff\xfe")
+    utf8_bad = verify_deliverables(tmp_path)
+    assert utf8_bad["passed"] is False
+    assert any("utf-8" in msg.lower() for msg in utf8_bad["blocking_errors"])
+
+
+def test_ifc_zero_length_and_unreached_crah_negative_controls(tmp_path):
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "solution.py").write_text(
+        "def route():\n    return {'segments': 2}\n", encoding="utf-8"
+    )
+    (out_dir / "hall.ifc").write_text(
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#11=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
+        "#12=IFCLOCALPLACEMENT($,#11);\n"
+        "#13=IFCEXTRUDEDAREASOLID(#11,$,$,0.);\n"
+        "#14=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#13));\n"
+        "#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));\n"
+        "#16=IFCPIPESEGMENT('s',$,'EmptySeg',$,$,#12,#15,$);\n"
+        "#20=IFCFLOWTERMINAL('t',$,'CRAH-03',$,$,#12,$,$);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n",
+        encoding="utf-8",
+    )
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    joined = "\n".join(report["blocking_errors"])
+    assert "routed_mm=0.000" in joined
+    assert "CRAH-03" in joined
+    assert "coordinate" not in joined.lower()

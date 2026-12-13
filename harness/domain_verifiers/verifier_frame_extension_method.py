@@ -11,8 +11,10 @@ US customary units throughout:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -53,6 +55,52 @@ REQUIRED_SECTIONS = (
     "erection sequence",
     "occupied floor protection",
 )
+METHOD_MEMBER = "method.json"
+REGISTER_MEMBER = "constraint_register.json"
+REQUIRED_REGISTER_FAMILIES = (
+    "deflection_units",
+    "residual_floor",
+    "shore_eccentricity",
+    "bolt_interaction",
+    "collector",
+    "headroom",
+    "finite_cost",
+    "span_positive",
+)
+METHOD_KEYS = (
+    "w_kip_per_ft",
+    "span_ft",
+    "E_ksi",
+    "I_in4",
+    "limit_ratio",
+    "reported_delta_in",
+    "tributary_area_ft2",
+    "construction_load_psf",
+    "n_posts",
+    "allowable_post_kip",
+    "eccentricity_in",
+    "post_depth_in",
+    "design_ll_psf",
+    "existing_superimposed_dl_psf",
+    "reduction_factor",
+    "Vu_kip",
+    "Tu_kip",
+    "Ab_in2",
+    "Fnv_ksi",
+    "Fnt_ksi",
+    "phi",
+    "n_bolts",
+    "diaphragm_shear_klf",
+    "collector_length_ft",
+    "collector_capacity_kip",
+    "floor_to_floor_ft",
+    "beam_depth_in",
+    "shore_stack_in",
+    "min_clear_ft",
+    "installed_cost",
+)
+_NONFINITE_TOKENS = frozenset({"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"})
+_TEXT_NONFINITE_RE = re.compile(r"(?i)(?:=|:)\s*[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_])")
 
 
 @dataclass
@@ -81,6 +129,12 @@ def beam_deflection_check(
     w_kip_per_in = w_kip_per_ft / 12
     Pass when delta_in <= L_in / limit_ratio (AISC floor live-load serviceability, commonly L/360).
     """
+    if not all(math.isfinite(v) for v in (w_kip_per_ft, span_ft, E_ksi, I_in4, limit_ratio)):
+        return CheckResult(
+            "beam_deflection", False, "fatal",
+            "Deflection inputs must be finite.",
+            float("nan"), 0.0,
+        )
     if min(span_ft, E_ksi, I_in4, limit_ratio) <= 0 or w_kip_per_ft < 0:
         return CheckResult(
             "beam_deflection", False, "fatal",
@@ -91,6 +145,12 @@ def beam_deflection_check(
     length_in = span_ft * 12.0
     delta_in = 5.0 * w_kip_per_in * (length_in ** 4) / (384.0 * E_ksi * I_in4)
     limit_in = length_in / limit_ratio
+    if not (math.isfinite(delta_in) and math.isfinite(limit_in)):
+        return CheckResult(
+            "beam_deflection", False, "fatal",
+            "Computed deflection is not finite.",
+            float("nan"), 0.0,
+        )
     passed = delta_in <= limit_in + 1e-9
     return CheckResult(
         "beam_deflection",
@@ -117,6 +177,18 @@ def shore_post_capacity_check(
     P_eff = P_kip * amp
     Pass when P_eff <= allowable_post_kip.
     """
+    if (
+        isinstance(n_posts, bool)
+        or not all(
+            math.isfinite(float(v))
+            for v in (tributary_area_ft2, construction_load_psf, n_posts, allowable_post_kip, eccentricity_in, post_depth_in)
+        )
+    ):
+        return CheckResult(
+            "shore_post_capacity", False, "fatal",
+            "Shore post inputs must be finite.",
+            float("nan"), 0.0,
+        )
     if n_posts <= 0 or allowable_post_kip <= 0 or tributary_area_ft2 < 0 or post_depth_in <= 0:
         return CheckResult(
             "shore_post_capacity", False, "fatal",
@@ -132,6 +204,12 @@ def shore_post_capacity_check(
     p_kip = (construction_load_psf * tributary_area_ft2) / 1000.0 / float(n_posts)
     amp = 1.0 + 6.0 * (abs(eccentricity_in) / post_depth_in)
     p_eff = p_kip * amp
+    if not math.isfinite(p_eff):
+        return CheckResult(
+            "shore_post_capacity", False, "fatal",
+            "Effective shore load is not finite.",
+            float("nan"), float(allowable_post_kip),
+        )
     passed = p_eff <= allowable_post_kip + 1e-9
     return CheckResult(
         "shore_post_capacity",
@@ -156,6 +234,15 @@ def occupied_floor_residual_capacity_check(
     range-checked (must be >= 0). Pass when construction_load_psf <= residual_psf.
     reduction_factor must lie in (0, 1].
     """
+    if not all(
+        math.isfinite(v)
+        for v in (design_ll_psf, existing_superimposed_dl_psf, construction_load_psf, reduction_factor)
+    ):
+        return CheckResult(
+            "occupied_floor_residual", False, "fatal",
+            "Occupied floor residual inputs must be finite.",
+            float("nan"), 0.0,
+        )
     if design_ll_psf <= 0 or not (0.0 < reduction_factor <= 1.0):
         return CheckResult(
             "occupied_floor_residual", False, "fatal",
@@ -195,6 +282,15 @@ def bolt_shear_tension_interaction_check(
     ratio = (fv / (phi*Fnv))**2 + (ft / (phi*Fnt))**2
     Pass when ratio <= 1.
     """
+    if (
+        isinstance(n_bolts, bool)
+        or not all(math.isfinite(float(v)) for v in (Vu_kip, Tu_kip, Ab_in2, Fnv_ksi, Fnt_ksi, phi, n_bolts))
+    ):
+        return CheckResult(
+            "bolt_interaction", False, "fatal",
+            "Bolt interaction inputs must be finite.",
+            float("nan"), 1.0,
+        )
     if n_bolts <= 0 or Ab_in2 <= 0 or Fnv_ksi <= 0 or Fnt_ksi <= 0 or phi <= 0:
         return CheckResult(
             "bolt_interaction", False, "fatal",
@@ -210,6 +306,12 @@ def bolt_shear_tension_interaction_check(
     fv = (Vu_kip / float(n_bolts)) / Ab_in2
     ft = (Tu_kip / float(n_bolts)) / Ab_in2
     ratio = (fv / (phi * Fnv_ksi)) ** 2 + (ft / (phi * Fnt_ksi)) ** 2
+    if not math.isfinite(ratio):
+        return CheckResult(
+            "bolt_interaction", False, "fatal",
+            "Bolt interaction ratio is not finite.",
+            float("nan"), 1.0,
+        )
     passed = ratio <= 1.0 + 1e-9
     return CheckResult(
         "bolt_interaction",
@@ -231,6 +333,12 @@ def collector_force_check(
     F_kip = v_klf * L_ft
     Pass when F_kip <= collector_capacity_kip.
     """
+    if not all(math.isfinite(v) for v in (diaphragm_shear_klf, collector_length_ft, collector_capacity_kip)):
+        return CheckResult(
+            "collector_force", False, "fatal",
+            "Collector inputs must be finite.",
+            float("nan"), 0.0,
+        )
     if collector_length_ft <= 0 or collector_capacity_kip <= 0 or diaphragm_shear_klf < 0:
         return CheckResult(
             "collector_force", False, "fatal",
@@ -238,6 +346,12 @@ def collector_force_check(
             float("nan"), float(collector_capacity_kip) if collector_capacity_kip else 0.0,
         )
     force = diaphragm_shear_klf * collector_length_ft
+    if not math.isfinite(force):
+        return CheckResult(
+            "collector_force", False, "fatal",
+            "Collector force is not finite.",
+            float("nan"), float(collector_capacity_kip),
+        )
     passed = force <= collector_capacity_kip + 1e-9
     return CheckResult(
         "collector_force",
@@ -260,6 +374,12 @@ def net_headroom_check(
     clear_ft = floor_to_floor_ft - (beam_depth_in + shore_stack_in) / 12
     Pass when clear_ft >= min_clear_ft (default 7.0 ft).
     """
+    if not all(math.isfinite(v) for v in (floor_to_floor_ft, beam_depth_in, shore_stack_in, min_clear_ft)):
+        return CheckResult(
+            "net_headroom", False, "fatal",
+            "Headroom inputs must be finite.",
+            float("nan"), 7.0,
+        )
     if floor_to_floor_ft <= 0 or min_clear_ft <= 0 or beam_depth_in < 0 or shore_stack_in < 0:
         return CheckResult(
             "net_headroom", False, "fatal",
@@ -267,6 +387,12 @@ def net_headroom_check(
             float("nan"), float(min_clear_ft) if min_clear_ft else 0.0,
         )
     clear_ft = floor_to_floor_ft - (beam_depth_in + shore_stack_in) / 12.0
+    if not math.isfinite(clear_ft):
+        return CheckResult(
+            "net_headroom", False, "fatal",
+            "Clear height is not finite.",
+            float("nan"), float(min_clear_ft),
+        )
     passed = clear_ft + 1e-9 >= min_clear_ft
     return CheckResult(
         "net_headroom",
@@ -320,12 +446,165 @@ def reported_deflection_unit_check(
     )
 
 
-def _candidate_paths(root: Path, rel: str) -> list[Path]:
-    rel_path = Path(rel.lstrip("/"))
-    found = [root / rel_path, root / rel_path.name]
-    parts = rel_path.parts
-    if parts and parts[0] == "filesystem":
-        found.append(root.joinpath(*parts[1:]))
+class _NonFiniteJsonError(ValueError):
+    pass
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise _NonFiniteJsonError(f"Non-finite JSON constant {token!r} is not allowed.")
+
+
+def _finite(value: Any, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be numeric, not bool")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} is not numeric") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite")
+    return number
+
+
+def _scan_json_nonfinite(obj: Any, prefix: str = "$") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            hits.extend(_scan_json_nonfinite(val, f"{prefix}.{key}"))
+            if len(hits) >= 5:
+                return hits
+    elif isinstance(obj, list):
+        for idx, val in enumerate(obj):
+            hits.extend(_scan_json_nonfinite(val, f"{prefix}[{idx}]"))
+            if len(hits) >= 5:
+                return hits
+    elif isinstance(obj, float) and not math.isfinite(obj):
+        hits.append(f"{prefix} is non-finite ({obj})")
+    elif isinstance(obj, str) and obj.strip().lower() in _NONFINITE_TOKENS:
+        hits.append(f"{prefix} has non-finite token {obj!r}")
+    return hits
+
+
+def _close(reported: float, expected: float, rel: float = 0.02, abs_tol: float = 0.02) -> bool:
+    scale = max(abs(expected), abs(reported), 1e-9)
+    return abs(reported - expected) <= max(abs_tol, rel * scale)
+
+
+def _section_hits(text: str) -> list[str]:
+    """Require each section phrase on a line that does not negate or stub it."""
+    missing: list[str] = []
+    for section in REQUIRED_SECTIONS:
+        ok = False
+        for line in text.lower().splitlines():
+            idx = line.find(section)
+            if idx < 0:
+                continue
+            prefix = line[:idx]
+            suffix = line[idx + len(section) :]
+            if re.search(r"\b(no|not|without|missing|omit|omitted|none|tbd|todo|placeholder)\b", prefix):
+                continue
+            if section == "load path" and prefix.endswith("un"):
+                continue
+            if re.match(r"^\s*[:\-]?\s*(?:not\s+provided|not\s+shown|missing|none|tbd|todo|placeholder|n/?a|omit(?:ted)?)\b", suffix):
+                continue
+            ok = True
+            break
+        if not ok:
+            missing.append(section)
+    return missing
+
+
+def _evaluate_method(spec: dict[str, Any]) -> list[CheckResult]:
+    missing = [key for key in METHOD_KEYS if key not in spec]
+    if missing:
+        return [CheckResult("method_schema", False, "fatal", f"method.json missing {missing[0]}.", float(len(missing)), float(len(METHOD_KEYS)))]
+    try:
+        vals = {key: _finite(spec[key], key) for key in METHOD_KEYS}
+        n_posts = int(spec["n_posts"])
+        n_bolts = int(spec["n_bolts"])
+        if float(n_posts) != vals["n_posts"] or float(n_bolts) != vals["n_bolts"]:
+            raise ValueError("n_posts and n_bolts must be integers")
+    except (TypeError, ValueError) as exc:
+        return [CheckResult("method_schema", False, "fatal", str(exc), float("nan"), 0.0)]
+    if vals["limit_ratio"] < 360.0 or vals["reduction_factor"] <= 0.0 or vals["reduction_factor"] > 0.75:
+        return [CheckResult("method_schema", False, "fatal", "limit_ratio must be >= 360 and occupied residual factor in (0, 0.75].", vals["reduction_factor"], 0.75)]
+    if vals["installed_cost"] < 0.0:
+        return [CheckResult("installed_cost", False, "fatal", "installed_cost must be finite and >= 0.", vals["installed_cost"], 0.0)]
+    checks = [
+        beam_deflection_check(vals["w_kip_per_ft"], vals["span_ft"], vals["E_ksi"], vals["I_in4"], vals["limit_ratio"]),
+        reported_deflection_unit_check(vals["w_kip_per_ft"], vals["span_ft"], vals["E_ksi"], vals["I_in4"], vals["reported_delta_in"]),
+        shore_post_capacity_check(vals["tributary_area_ft2"], vals["construction_load_psf"], n_posts, vals["allowable_post_kip"], vals["eccentricity_in"], vals["post_depth_in"]),
+        occupied_floor_residual_capacity_check(vals["design_ll_psf"], vals["existing_superimposed_dl_psf"], vals["construction_load_psf"], vals["reduction_factor"]),
+        bolt_shear_tension_interaction_check(vals["Vu_kip"], vals["Tu_kip"], vals["Ab_in2"], vals["Fnv_ksi"], vals["Fnt_ksi"], vals["phi"], n_bolts),
+        collector_force_check(vals["diaphragm_shear_klf"], vals["collector_length_ft"], vals["collector_capacity_kip"]),
+        net_headroom_check(vals["floor_to_floor_ft"], vals["beam_depth_in"], vals["shore_stack_in"], vals["min_clear_ft"]),
+    ]
+    text = json.dumps(spec).lower()
+    if vals["Tu_kip"] > 0.0 and ("shear only" in text or "shear alone" in text):
+        checks.append(CheckResult("bolt_interaction", False, "fatal", "Combined shear and tension marked shear-only.", vals["Tu_kip"], 0.0))
+    fatalized: list[CheckResult] = []
+    for item in checks:
+        if item.passed:
+            fatalized.append(item)
+        else:
+            fatalized.append(CheckResult(item.name, False, "fatal", item.message, item.measured, item.expected))
+    return fatalized
+
+
+def _check_frame_register(payload: bytes, spec: dict[str, Any] | None) -> list[CheckResult]:
+    try:
+        rows = json.loads(payload.decode("utf-8"), parse_constant=_reject_nonfinite_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, _NonFiniteJsonError) as exc:
+        return [CheckResult("constraint_register", False, "fatal", f"Register is not finite UTF-8 JSON: {exc}", 0.0, 1.0)]
+    nonfinite = _scan_json_nonfinite(rows, REGISTER_MEMBER)
+    if nonfinite:
+        return [CheckResult("constraint_register", False, "fatal", "; ".join(nonfinite), 0.0, 1.0)]
+    items = rows.get("rows") if isinstance(rows, dict) else rows
+    if not isinstance(items, list):
+        return [CheckResult("constraint_register", False, "fatal", "Register rows must be a list.", 0.0, 8.0)]
+    families: dict[str, float] = {}
+    for row in items:
+        if not isinstance(row, dict) or "family" not in row or "value" not in row:
+            return [CheckResult("constraint_register", False, "fatal", "Each register row needs family and value.", 0.0, 1.0)]
+        try:
+            families[str(row["family"])] = _finite(row["value"], str(row["family"]))
+        except ValueError as exc:
+            return [CheckResult("constraint_register", False, "fatal", str(exc), 0.0, 1.0)]
+    missing = [name for name in REQUIRED_REGISTER_FAMILIES if name not in families]
+    if missing or len(items) < 8:
+        return [CheckResult("constraint_register", False, "fatal", f"Register missing {missing or 'rows'}.", float(len(items)), 8.0)]
+    results = [CheckResult("constraint_register", True, "info", "Eight finite register families present.", float(len(items)), 8.0)]
+    if spec is not None and all(k in spec for k in ("reported_delta_in", "construction_load_psf", "installed_cost", "span_ft", "diaphragm_shear_klf", "collector_length_ft")):
+        try:
+            comparisons = (
+                ("deflection_units", _finite(spec["reported_delta_in"], "reported_delta_in")),
+                ("residual_floor", _finite(spec["construction_load_psf"], "construction_load_psf")),
+                ("finite_cost", _finite(spec["installed_cost"], "installed_cost")),
+                ("span_positive", _finite(spec["span_ft"], "span_ft")),
+                ("collector", _finite(spec["diaphragm_shear_klf"], "diaphragm_shear_klf") * _finite(spec["collector_length_ft"], "collector_length_ft")),
+            )
+        except ValueError:
+            comparisons = ()
+        for fam, expected in comparisons:
+            if not _close(families[fam], expected):
+                results.append(CheckResult("constraint_register", False, "fatal", f"Register {fam} disagrees with method.json.", families[fam], expected))
+    return results
+
+
+def _canonical_paths(root: Path) -> list[Path]:
+    found: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for rel in TASK_SPEC["deliverables"]:
+        rel_path = Path(rel.lstrip("/"))
+        options = [root / rel_path]
+        if rel_path.parts and rel_path.parts[0] == "filesystem":
+            options.append(root.joinpath(*rel_path.parts[1:]))
+        for candidate in options:
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                if resolved not in seen_resolved:
+                    seen_resolved.add(resolved)
+                    found.append(candidate)
     return found
 
 
@@ -341,6 +620,14 @@ def _inspect_zip(path: Path) -> dict[str, Any]:
         return {"ok": False, "checks": checks, "blocking": blocking}
     try:
         with zipfile.ZipFile(path) as archive:
+            bad = archive.testzip()
+            if bad is not None:
+                blocking.append(f"Corrupt zip member: {bad}")
+                checks.append({
+                    "name": "zip_integrity", "passed": False, "severity": "fatal",
+                    "message": f"Corrupt member {bad}", "measured": 0.0, "expected": 1.0,
+                })
+                return {"ok": False, "checks": checks, "blocking": blocking}
             names = archive.namelist()
             if len(names) == 0:
                 blocking.append("Empty archive")
@@ -350,23 +637,56 @@ def _inspect_zip(path: Path) -> dict[str, Any]:
                 })
                 return {"ok": False, "checks": checks, "blocking": blocking}
             text_parts: list[str] = []
+            method_raw: bytes | None = None
+            register_raw: bytes | None = None
             for name in names:
                 raw = archive.read(name)
                 lower_name = name.lower()
+                if lower_name == METHOD_MEMBER or lower_name.endswith("/" + METHOD_MEMBER):
+                    method_raw = raw
+                if lower_name == REGISTER_MEMBER or lower_name.endswith("/" + REGISTER_MEMBER):
+                    register_raw = raw
                 if lower_name.endswith(".json"):
                     try:
-                        json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        blocking.append(f"Invalid JSON: {name}")
+                        parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite_json_constant)
+                    except (UnicodeDecodeError, json.JSONDecodeError, _NonFiniteJsonError) as exc:
+                        blocking.append(f"Invalid JSON: {name} ({exc})")
                         checks.append({
                             "name": "json_member", "passed": False, "severity": "fatal",
                             "message": f"Invalid JSON member {name}", "measured": 0.0, "expected": 1.0,
                         })
+                        parsed = None
+                    if parsed is not None:
+                        nonfinite = _scan_json_nonfinite(parsed, name)
+                        if nonfinite:
+                            blocking.append("; ".join(nonfinite))
+                            checks.append({
+                                "name": "json_finite", "passed": False, "severity": "fatal",
+                                "message": "; ".join(nonfinite), "measured": 0.0, "expected": 1.0,
+                            })
+                        if isinstance(parsed, dict):
+                            for cost_key in ("installed_cost", "cost_usd", "total_cost"):
+                                if cost_key in parsed and parsed[cost_key] is not None:
+                                    try:
+                                        if _finite(parsed[cost_key], cost_key) < 0.0:
+                                            raise ValueError(f"{cost_key} must be >= 0")
+                                    except ValueError as exc:
+                                        blocking.append(f"{name}: {exc}")
+                                        checks.append({
+                                            "name": "installed_cost", "passed": False, "severity": "fatal",
+                                            "message": str(exc), "measured": 0.0, "expected": 0.0,
+                                        })
                 if lower_name.endswith((".md", ".txt", ".json", ".csv")):
-                    text_parts.append(raw.decode("utf-8", errors="replace").lower())
+                    try:
+                        text_parts.append(raw.decode("utf-8").lower())
+                    except UnicodeDecodeError as exc:
+                        blocking.append(f"Invalid UTF-8 in {name}: {exc}")
+                        checks.append({
+                            "name": "utf8_member", "passed": False, "severity": "fatal",
+                            "message": f"Invalid UTF-8 in {name}", "measured": 0.0, "expected": 1.0,
+                        })
             blob = "\n".join(text_parts)
-            missing = [section for section in REQUIRED_SECTIONS if section not in blob]
-            passed = len(missing) == 0 and not blocking
+            missing = _section_hits(blob)
             if missing:
                 blocking.append("Missing sections: " + ", ".join(missing))
             checks.append({
@@ -377,6 +697,31 @@ def _inspect_zip(path: Path) -> dict[str, Any]:
                 "measured": float(len(REQUIRED_SECTIONS) - len(missing)),
                 "expected": float(len(REQUIRED_SECTIONS)),
             })
+
+            spec: dict[str, Any] | None = None
+            if method_raw is not None:
+                try:
+                    loaded = json.loads(method_raw.decode("utf-8"), parse_constant=_reject_nonfinite_json_constant)
+                except (UnicodeDecodeError, json.JSONDecodeError, _NonFiniteJsonError) as exc:
+                    blocking.append(f"method.json: {exc}")
+                    loaded = None
+                if isinstance(loaded, dict):
+                    spec = loaded
+                    for item in _evaluate_method(spec):
+                        checks.append(item.as_dict())
+                        if not item.passed:
+                            blocking.append(f"{item.name}: {item.message}")
+                elif loaded is not None:
+                    blocking.append("method.json root must be an object.")
+                    checks.append({"name": "method_schema", "passed": False, "severity": "fatal", "message": "method.json root must be an object.", "measured": 0.0, "expected": 1.0})
+
+            if register_raw is not None:
+                for item in _check_frame_register(register_raw, spec):
+                    checks.append(item.as_dict())
+                    if not item.passed:
+                        blocking.append(f"{item.name}: {item.message}")
+
+            passed = len(missing) == 0 and not blocking and all(c["passed"] for c in checks)
             return {"ok": passed, "checks": checks, "blocking": blocking}
     except zipfile.BadZipFile:
         blocking.append(f"BadZipFile: {path.name}")
@@ -388,24 +733,28 @@ def _inspect_zip(path: Path) -> dict[str, Any]:
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[str, Any]:
-    """Locate a submission ZIP at either harness deliverable path and inspect it.
+    """Locate submission ZIP(s) at harness deliverable paths and inspect them.
 
-    The two TASK_SPEC paths are alternate locations. One valid archive with the
-    required method sections is sufficient. final_message may be empty; if it is
-    non-empty it must contain PASS or FAIL.
+    Canonical deliverable paths are checked first (with dual-path parity if both
+    exist). Root output/submission.zip or submission.zip are fallbacks only when
+    no canonical deliverable archive exists.
     """
     root = Path(root_dir)
     blocking: list[str] = []
     if final_message.strip():
-        token = final_message.upper()
-        if "PASS" not in token and "FAIL" not in token:
-            blocking.append("final_message present but not a PASS/FAIL token.")
+        lowered = final_message.lower()
+        if re.search(r"(?<![A-Z])FAIL(?![A-Z])", final_message.upper()):
+            blocking.append("final_message reports FAIL.")
+        elif _TEXT_NONFINITE_RE.search(final_message) or any(flag in lowered for flag in ("todo", "placeholder", "not calculated")):
+            blocking.append("final_message is incomplete or reports non-finite values.")
 
-    seen: list[Path] = []
-    for rel in TASK_SPEC["deliverables"]:
-        for candidate in _candidate_paths(root, rel):
-            if candidate.is_file() and candidate not in seen:
-                seen.append(candidate)
+    canonical = _canonical_paths(root)
+    seen: list[Path] = list(canonical)
+    if not seen:
+        for fallback in (root / "output" / "submission.zip", root / "submission.zip"):
+            if fallback.is_file():
+                seen.append(fallback)
+                break
 
     if not seen:
         blocking.append("No submission.zip found under root.")
@@ -423,24 +772,44 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
             "blocking_errors": blocking,
         }
 
+    if len(canonical) >= 2:
+        digests: list[tuple[str | None, str | None]] = []
+        for hit in canonical:
+            try:
+                with zipfile.ZipFile(hit) as archive:
+                    names = archive.namelist()
+                    m_name = next((n for n in names if n == METHOD_MEMBER or n.endswith("/" + METHOD_MEMBER)), None)
+                    r_name = next((n for n in names if n == REGISTER_MEMBER or n.endswith("/" + REGISTER_MEMBER)), None)
+                    m_dig = None if m_name is None else hashlib.sha256(archive.read(m_name)).hexdigest()
+                    r_dig = None if r_name is None else hashlib.sha256(archive.read(r_name)).hexdigest()
+                    digests.append((m_dig, r_dig))
+            except zipfile.BadZipFile:
+                digests.append(("bad", "bad"))
+        if len(set(digests)) != 1:
+            blocking.append("Canonical submission zips disagree.")
+
     collected: list[dict[str, Any]] = []
     inspect_blocking: list[str] = []
+    all_ok = True
     for hit in seen:
         report = _inspect_zip(hit)
         collected.extend(report["checks"])
         inspect_blocking.extend(report["blocking"])
-        if report["ok"] and not blocking:
-            return {
-                "passed": True,
-                "score_estimate": 100.0,
-                "checks": report["checks"],
-                "blocking_errors": [],
-            }
+        if not report["ok"]:
+            all_ok = False
 
     blocking.extend(inspect_blocking)
     n = len(collected)
     n_pass = sum(1 for item in collected if item["passed"])
     score = 100.0 * n_pass / n if n else 0.0
+    if all_ok and not blocking:
+        return {
+            "passed": True,
+            "score_estimate": 100.0,
+            "checks": collected,
+            "blocking_errors": [],
+        }
+
     return {
         "passed": False,
         "score_estimate": score,

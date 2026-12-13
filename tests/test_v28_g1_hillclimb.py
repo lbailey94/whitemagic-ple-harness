@@ -576,3 +576,58 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
         )
     res_eor_ok = verifier.verify_domain(eor_ok, task_id="eor-review-corrections")
     assert res_eor_ok["passed"] is True
+
+    # 4. w1b-08/10 verifier.py hunks: dual-zip register lookup, psf unit guard, Al K=21.2 / 1-ph / fail-closed
+    fnd_psf = tmp_path / "fnd_psf"
+    fnd_psf_zip = fnd_psf / "dc_structural__foundation_strategy__blind" / "output" / "submission.zip"
+    fnd_psf_zip.parent.mkdir(parents=True)
+    psf_pads = [
+        {"id": f"P{i}", "system": "spread_footing", "B_ft": 10.0, "L_ft": 10.0, "q_service_ksf": 2500.0, "q_allow_ksf": 4000.0, "pressure_unit": "psf", "settlement_in": 0.4, "bearing_fs": 3.5}
+        for i in range(1, 7)
+    ]
+    # Sparse 2-row constraint_register.json inside canonical dual path must trigger check_register_completeness
+    with zipfile.ZipFile(fnd_psf_zip, "w") as zf:
+        zf.writestr("foundation_strategy.json", json.dumps({"pads": psf_pads}))
+        zf.writestr("constraint_register.json", json.dumps({"rows": [{"family": "bearing_fs", "value": 3.5}]}))
+    res_fnd_psf = verifier.verify_domain(fnd_psf, task_id="foundation-strategy")
+    assert res_fnd_psf["passed"] is False
+    assert not any("without /1000 conversion" in e for e in res_fnd_psf["blocking_errors"])
+    assert any("incomplete" in e.lower() or "missing" in e.lower() for e in res_fnd_psf["blocking_errors"])
+
+    # 1-phase Al K=21.2 trap (using sqrt(3) instead of 2) + non-numeric vd_pct fail-closed
+    lv_1ph_al = tmp_path / "lv_1ph_al"
+    (lv_1ph_al / "output").mkdir(parents=True)
+    bad_1ph_al_vd = (math.sqrt(3.0) * 21.2 * 40.0 * 100.0 / 26240.0) / 240.0 * 100.0
+    with zipfile.ZipFile(lv_1ph_al / "output" / "submission.zip", "w") as zf:
+        zf.writestr(
+            "wire_schedule.json",
+            json.dumps({
+                "circuits": [
+                    {
+                        "circuit_id": "AL-1PH",
+                        "phases": 1,
+                        "conductor": "Al",
+                        "current_a": 40.0,
+                        "length_ft": 100.0,
+                        "circular_mils": 26240.0,
+                        "voltage_v": 240.0,
+                        "ampacity_a": 65.0,
+                        "vd_pct": bad_1ph_al_vd,
+                    },
+                    {
+                        "circuit_id": "BAD-STR",
+                        "phases": 3,
+                        "current_a": 80.0,
+                        "length_ft": 100.0,
+                        "circular_mils": 66360.0,
+                        "voltage_v": 480.0,
+                        "ampacity_a": 130.0,
+                        "vd_pct": "not-a-number",
+                    },
+                ]
+            }),
+        )
+    res_lv_1ph_al = verifier.verify_domain(lv_1ph_al, task_id="lv-cable-sizing")
+    assert res_lv_1ph_al["passed"] is False
+    assert any("1-phase voltage drop factor trap" in e for e in res_lv_1ph_al["blocking_errors"])
+    assert any("non-numeric" in e for e in res_lv_1ph_al["blocking_errors"])

@@ -284,3 +284,139 @@ def test_verify_deliverables_zip_wrapped_ifc_passes(tmp_path):
     report = verify_deliverables(tmp_path)
     assert report["passed"] is True
     assert report["score_estimate"] == pytest.approx(100.0)
+
+
+def _ifc_with_body(data_body: str, header_extra: str = "FILE_SCHEMA(('IFC4'));") -> str:
+    return (
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n"
+        "FILE_NAME('model.ifc','2026-12-10T00:00:00',(''),(''),'','','');\n"
+        f"{header_extra}\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        f"{data_body.strip()}\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    )
+
+
+def test_nc_ifc_substring_and_entity_id_bypasses_fail(tmp_path):
+    stub_root = tmp_path / "stub"
+    _write_ifc(
+        stub_root,
+        _ifc_with_body(
+            """
+#1=IFCPROJECTLIBRARY('0J1$000000000000000001',$,'Library',$,$,$,$,$,$);
+#4=IFCSIUNIT(*,.MASSUNIT.,$,.GRAM.);
+#10=IFCSITE('0J1$000000000000000010',$,'LENGTHUNIT',$,$,$,$,$,.ELEMENT.,$,$,$,$,$);
+#30=IFCBUILDINGSTOREY('0J1$000000000000000030',$,'Level',$,$,$,$,$,.ELEMENT.,$);
+""",
+            header_extra="FILE_DESCRIPTION(('IFC4'),'2;1');",
+        ),
+    )
+    report = verify_deliverables(stub_root, final_message="ISO-10303-21 model is complete")
+    assert report["passed"] is False
+    assert 0.0 < report["score_estimate"] < 100.0
+    by_name = {item["name"]: item for item in report["checks"]}
+    assert by_name["ifc_schema"]["passed"] is False
+    assert by_name["ifc_project"]["passed"] is False
+    assert by_name["ifc_building"]["passed"] is False
+    assert by_name["ifc_length_unit"]["passed"] is False
+    assert by_name["ifc_numeric_payload"]["passed"] is False
+
+
+def test_nc_declared_fs2_strip_shape_and_nonfinite_ifc_fail(tmp_path):
+    bad_root = tmp_path / "bad_props"
+    _write_ifc(
+        bad_root,
+        _ifc_with_body(
+            """
+#1=IFCPROJECT('0J1$000000000000000001',$,'DC',$,$,$,$,(#2),#3);
+#2=IFCUNITASSIGNMENT((#4));
+#3=IFCOWNERHISTORY($,$,$,.ADDED.,$,$,$,0);
+#4=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#10=IFCSITE('0J1$000000000000000010',$,'DC Site',$,$,$,$,$,.ELEMENT.,(0.,0.,0.),$,$,0.,$);
+#20=IFCBUILDING('0J1$000000000000000020',$,'Data Hall',$,$,$,$,$,.ELEMENT.,$,$,$);
+#100=IFCPROPERTYSINGLEVALUE('FactorOfSafety',$,IFCREAL(2.0),$);
+#101=IFCPROPERTYSINGLEVALUE('NgammaShapeFactor',$,IFCREAL(0.5),$);
+"""
+        ),
+    )
+    report = verify_deliverables(bad_root)
+    assert report["passed"] is False
+    assert 0.0 < report["score_estimate"] < 100.0
+    failed = {item["name"] for item in report["checks"] if not item["passed"]}
+    assert "permanent_foundation_fs" in failed
+    assert "terzaghi_ngamma_shape" in failed
+
+    inf_root = tmp_path / "inf_ifc"
+    _write_ifc(
+        inf_root,
+        _ifc_with_body(
+            """
+#1=IFCPROJECT('0J1$000000000000000001',$,'DC',$,$,$,$,(#2),#3);
+#2=IFCUNITASSIGNMENT((#4));
+#3=IFCOWNERHISTORY($,$,$,.ADDED.,$,$,$,0);
+#4=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#10=IFCSITE('0J1$000000000000000010',$,'DC Site',$,$,$,$,$,.ELEMENT.,(0.,0.,0.),$,$,0.,$);
+#20=IFCBUILDING('0J1$000000000000000020',$,'Data Hall',$,$,$,$,$,.ELEMENT.,$,$,$);
+#40=IFCCARTESIANPOINT((INF,0.,0.));
+#100=IFCPROPERTYSINGLEVALUE('FactorOfSafety',$,IFCREAL(INF),$);
+"""
+        ),
+    )
+    inf_report = verify_deliverables(inf_root)
+    assert inf_report["passed"] is False
+    inf_failed = {item["name"] for item in inf_report["checks"] if not item["passed"]}
+    assert "ifc_numeric_payload" in inf_failed
+    assert "permanent_foundation_fs" in inf_failed
+
+
+def test_boundary_bom_and_declared_fs3_shape04_pass(tmp_path):
+    path = tmp_path / _REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ifc_text = _ifc_with_body(
+        """
+#1=IFCPROJECT('0J1$000000000000000001',$,'DC',$,$,$,$,(#2),#3);
+#2=IFCUNITASSIGNMENT((#4));
+#3=IFCOWNERHISTORY($,$,$,.ADDED.,$,$,$,0);
+#4=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#10=IFCSITE('0J1$000000000000000010',$,'DC Site',$,$,$,$,$,.ELEMENT.,(0.,0.,0.),$,$,0.,$);
+#20=IFCBUILDING('0J1$000000000000000020',$,'Data Hall',$,$,$,$,$,.ELEMENT.,$,$,$);
+#40=IFCCARTESIANPOINT((10.,20.,1.));
+#100=IFCPROPERTYSINGLEVALUE('FactorOfSafety',$,IFCREAL(3.0),$);
+#101=IFCPROPERTYSINGLEVALUE('NgammaShapeFactor',$,IFCREAL(0.4),$);
+"""
+    )
+    path.write_bytes(b"\xef\xbb\xbf\n" + ifc_text.encode("utf-8"))
+    report = verify_deliverables(tmp_path, final_message="")
+    assert report["passed"] is True
+    assert report["score_estimate"] == pytest.approx(100.0)
+    by_name = {item["name"]: item for item in report["checks"]}
+    assert by_name["permanent_foundation_fs"]["measured"] == pytest.approx(3.0)
+    assert by_name["terzaghi_ngamma_shape"]["measured"] == pytest.approx(0.4)
+
+
+def test_nc_helper_finite_domain_and_floor_guards():
+    assert check_square_footing_bearing(1000.0, 2.0, 1.5, 18.0, 0.0, 30, 2.0, min_fs=2.0).passed is False
+    assert check_square_footing_bearing(1000.0, 2.0, 1.5, 18.0, 0.0, 30.9, 3.0).passed is False
+    assert check_square_footing_bearing(1000.0, 2.0, 1.5, 18.0, 0.0, True, 3.0).passed is False
+    assert check_square_footing_bearing(1000.0, math.inf, 1.5, 18.0, 0.0, 30, 3.0).passed is False
+    assert check_square_footing_bearing(1000.0, 2.0, 1.5, 18.0, 0.0, 30, 3.0, ngamma_coefficient=0.5).passed is False
+    q_ult = terzaghi_square_q_ult_kpa(2.0, 1.5, 18.0, 0.0, 30)
+    assert check_square_footing_bearing(1000.0, 2.0, 1.5, 18.0, 0.0, 30, 3.0, reported_q_ult_kpa=q_ult * 1.1).passed is False
+    assert check_square_footing_bearing(q_ult / 3.0 * 4.0, 2.0, 1.5, 18.0, 0.0, 30, 3.0, reported_q_ult_kpa=q_ult, ngamma_coefficient=0.4).passed is True
+
+    assert check_immediate_settlement(250.0, 2.0, 0.3, math.inf, 0.0, "mm", 25.0).passed is False
+    assert check_immediate_settlement(250.0, 2.0, 2.0, 30000.0, 0.0, "mm", 25.0).passed is False
+    assert check_immediate_settlement(-10.0, 2.0, 0.3, 30000.0, 0.0, "mm", 25.0).passed is False
+    assert check_storm_conveyance(10.0, math.inf).passed is False
+    over_vd = check_feeder_voltage_drop(200.0, 2000.0, 100000.0, 480.0, 3, "3ph", 3.0)
+    assert over_vd.passed is False
+    assert over_vd.severity == "critical"
+    assert check_feeder_voltage_drop(200.0, 200.0, 250000.0, 480.0, 2, "3ph", 3.0).passed is False
+    assert check_feeder_voltage_drop(200.0, 200.0, 250000.0, 480.0, 3, "3ph", 3.0, k_copper=0.0).passed is False
+    assert check_structural_fill(math.inf, 20.0, 12.0, 12.0).passed is False
+    assert check_structural_fill(18.0, 20.0, 12.0, 12.0, min_compaction_percent=85.0).passed is False
+    assert check_finish_floor_freeboard(math.inf, 100.0, "ft").passed is False

@@ -237,3 +237,156 @@ def test_final_message_and_missing_number_fail(tmp_path):
     assert missing['passed'] is False
     assert any('soil_volume' in err for err in missing['blocking_errors'])
     assert missing['score_estimate'] < 100.0
+
+
+def _landscape_tree(**overrides) -> dict:
+    tree = _tree()
+    diameter = float(overrides.get('crown_diameter_ft', 10.0))
+    required = required_soil_volume_ft3(diameter)
+    tree.update(
+        {
+            'crown_diameter_ft': diameter,
+            'soil_volume': required,
+            'soil_volume_unit': 'ft3',
+            'major_street_speed_mph': 40.0,
+            'time_gap_s': 7.5,
+            'decision_setback_ft': 14.5,
+            'tree_x_ft': 1.47 * 40.0 * 7.5,
+            'tree_y_ft': 0.0,
+            'planting_soil_percent': 80.0,
+            'subgrade_percent': 95.0,
+        }
+    )
+    tree.update(overrides)
+    return tree
+
+
+def test_landscape_negative_controls_units_and_4x_radius_trap(tmp_path):
+    required = required_soil_volume_ft3(10.0)
+    note = 'Resubmittal: PAR 5 ft, headroom 96 in, crown diameter 10 ft.'
+
+    cy_dir = tmp_path / 'cy_mislabel'
+    cy_dir.mkdir()
+    (cy_dir / 'landscape_revision.json').write_text(
+        json.dumps({'trees': [_landscape_tree(soil_volume=required, soil_volume_unit='cy')]}),
+        encoding='utf-8',
+    )
+    cy_res = verify_deliverables(cy_dir, final_message=note)
+    assert cy_res['passed'] is False
+    assert any(c['name'] == 'cubic_yard_mislabel' and not c['passed'] for c in cy_res['checks'])
+
+    m3_dir = tmp_path / 'm3_mislabel'
+    m3_dir.mkdir()
+    (m3_dir / 'landscape_revision.json').write_text(
+        json.dumps({'trees': [_landscape_tree(soil_volume=required, soil_volume_unit='m3')]}),
+        encoding='utf-8',
+    )
+    m3_res = verify_deliverables(m3_dir, final_message=note)
+    assert m3_res['passed'] is False
+    assert any(c['name'] == 'cubic_yard_mislabel' and not c['passed'] for c in m3_res['checks'])
+
+    assert detect_cubic_yard_mislabel(10.0, required / ((1.0 / 0.3048) ** 3), unit='ft3').passed is False
+
+    rad_dir = tmp_path / 'radius_4x'
+    rad_dir.mkdir()
+    (rad_dir / 'landscape_revision.json').write_text(
+        json.dumps({'trees': [_landscape_tree(soil_volume=4.0 * required, soil_volume_unit='ft3')]}),
+        encoding='utf-8',
+    )
+    rad_res = verify_deliverables(rad_dir, final_message=note)
+    assert rad_res['passed'] is False
+    assert any(c['name'] == 'urban_soil_volume' and not c['passed'] for c in rad_res['checks'])
+
+    over_dir = tmp_path / 'over_4x'
+    over_dir.mkdir()
+    (over_dir / 'landscape_revision.json').write_text(
+        json.dumps({'trees': [_landscape_tree(soil_volume=4.5 * required, soil_volume_unit='ft3')]}),
+        encoding='utf-8',
+    )
+    over_res = verify_deliverables(over_dir, final_message=note)
+    assert over_res['passed'] is True
+
+
+def test_landscape_negative_controls_sight_proctor_and_multipacket(tmp_path):
+    note = 'Resubmittal: PAR 5 ft, headroom 96 in, crown diameter 10 ft.'
+
+    gap_dir = tmp_path / 'shrunk_gap'
+    gap_dir.mkdir()
+    (gap_dir / 'landscape_revision.json').write_text(
+        json.dumps({'trees': [_landscape_tree(time_gap_s=0.01, tree_x_ft=10.0, tree_y_ft=0.0)]}),
+        encoding='utf-8',
+    )
+    gap_res = verify_deliverables(gap_dir, final_message=note)
+    assert gap_res['passed'] is False
+    assert any(c['name'] == 'aashto_intersection_sight_triangle' and not c['passed'] for c in gap_res['checks'])
+
+    sb_dir = tmp_path / 'shrunk_setback'
+    sb_dir.mkdir()
+    (sb_dir / 'landscape_revision.json').write_text(
+        json.dumps({'trees': [_landscape_tree(decision_setback_ft=1.0, tree_x_ft=10.0, tree_y_ft=2.0)]}),
+        encoding='utf-8',
+    )
+    sb_res = verify_deliverables(sb_dir, final_message=note)
+    assert sb_res['passed'] is False
+    assert any(c['name'] == 'aashto_intersection_sight_triangle' and not c['passed'] for c in sb_res['checks'])
+
+    assert check_planting_soil_compaction(80.0, 'standard practice').passed is False
+    assert check_sidewalk_subgrade(95.0, 'modified compaction').passed is False
+
+    multi_dir = tmp_path / 'multipacket'
+    multi_dir.mkdir()
+    (multi_dir / 'aaa.json').write_text(json.dumps({'trees': [_landscape_tree()]}), encoding='utf-8')
+    (multi_dir / 'zzz.json').write_text(
+        json.dumps({'trees': [_landscape_tree(tree_x_ft=10.0, tree_y_ft=2.0)]}),
+        encoding='utf-8',
+    )
+    multi_res = verify_deliverables(multi_dir, final_message=note)
+    assert multi_res['passed'] is False
+    assert any(c['name'] == 'aashto_intersection_sight_triangle' and not c['passed'] for c in multi_res['checks'])
+
+
+def test_landscape_nonfinite_and_bool_rejected():
+    assert check_sidewalk_dimension_units(float('nan')).passed is False
+    assert check_sidewalk_dimension_units(float('inf')).passed is False
+    assert check_streetscape_section(float('nan'), 4.0, 4.0, 0.0, 3.0, 80.0).passed is False
+    assert check_sight_triangle(40.0, float('inf'), 0.0).passed is False
+    assert check_planting_soil_compaction(float('nan'), 'ASTM D698').passed is False
+    assert check_planting_moisture(float('nan'), 18.0).passed is False
+    assert check_sidewalk_subgrade(float('inf'), 'ASTM D1557').passed is False
+    with pytest.raises(ValueError):
+        check_soil_volume(10.0, float('inf'), unit='ft3')
+    with pytest.raises(ValueError):
+        detect_cubic_yard_mislabel(10.0, float('nan'), unit='ft3')
+    with pytest.raises(ValueError):
+        stopping_sight_distance_ft(float('nan'))
+    with pytest.raises(ValueError):
+        crown_area_ft2(float('nan'))
+
+
+def test_landscape_converted_cy_and_exact_boundaries_pass(tmp_path):
+    note = 'Resubmittal: PAR 5 ft, headroom 96 in, crown diameter 10 ft.'
+    required = required_soil_volume_ft3(10.0)
+    (tmp_path / 'landscape_revision.json').write_text(
+        json.dumps(
+            {
+                'trees': [
+                    _landscape_tree(
+                        soil_volume=required / 27.0,
+                        soil_volume_unit='cy',
+                        planting_soil_percent=75.0,
+                        planting_moisture_percent=21.0,
+                        planting_optimum_moisture_percent=18.0,
+                        subgrade_percent=95.0,
+                    )
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    result = verify_deliverables(tmp_path, final_message=note)
+    assert result['passed'] is True
+    assert result['blocking_errors'] == []
+    soil = next(item for item in result['checks'] if item['name'] == 'urban_soil_volume')
+    assert soil['passed'] is True
+    assert soil['measured'] == pytest.approx(required, rel=1e-6)
+    assert math.isfinite(soil['measured'])

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,6 +57,57 @@ TASK_SPEC: dict = {
 
 REQUIRED_MEMBER = "diaphragm_calc.json"
 REQUIRED_NUMERIC_KEYS = ("Fpx_kip", "unit_shear_plf", "chord_force_kip", "wall_shears_kip")
+BASIS_NUMERIC_KEYS = (
+    "SDS",
+    "Ie",
+    "sum_Fi_kip",
+    "sum_wi_kip",
+    "w_px_kip",
+    "V_kip",
+    "depth_ft",
+    "span_ft",
+    "v_allow_plf",
+    "w_plf",
+    "diaphragm_length_ft",
+    "wall_length_ft",
+    "collector_force_kip",
+    "dim_perp_ft",
+    "dim_parallel_ft",
+    "e_acc_ft",
+    "overturning_V_kip",
+    "wall_height_ft",
+    "overturning_wall_length_ft",
+    "overturning_couple_kip",
+    "period_s",
+    "base_shear_kip",
+    "installed_cost_usd",
+)
+BASIS_LIST_KEYS = (
+    "relative_rigidities",
+    "tributary_widths_ft",
+    "level_weights_kip",
+    "level_heights_ft",
+    "story_forces_kip",
+)
+BASIS_TRIGGER_KEYS = tuple(k for k in BASIS_NUMERIC_KEYS if k != "installed_cost_usd") + BASIS_LIST_KEYS + (
+    "wall_position",
+    "constraint_register",
+)
+REGISTER_FAMILIES = (
+    "fpx",
+    "unit_shear",
+    "chord",
+    "rigidity",
+    "collector",
+    "eccentricity",
+    "overturning",
+    "vertical_k",
+)
+ALLOWED_IE = (1.0, 1.25, 1.5)
+_COST_SANITY_USD = 1e9
+_TEXT_NONFINITE_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_])[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_]))"
+)
 
 
 @dataclass
@@ -96,6 +148,8 @@ def distribution_exponent_k(period_s: float) -> float:
     k = 1 when T <= 0.5 s, k = 2 when T >= 2.5 s, and linear in between:
     k = 1 + (T - 0.5) / 2.
     """
+    if not math.isfinite(period_s) or period_s < 0.0:
+        raise ValueError("period_s must be finite and non-negative")
     if period_s <= 0.5:
         return 1.0
     if period_s >= 2.5:
@@ -129,6 +183,17 @@ def check_diaphragm_design_force(
     The sums run over the level under consideration and all levels above it.
     """
     name = "diaphragm_design_force_Fpx"
+    if not all(
+        math.isfinite(v)
+        for v in (sum_Fi_kip, sum_wi_kip, w_px_kip, SDS, Ie, Fpx_reported_kip, tol_kip)
+    ) or tol_kip < 0:
+        return _fail(
+            name,
+            "fatal",
+            "Diaphragm design force inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if sum_wi_kip <= 0 or w_px_kip <= 0 or SDS < 0 or Ie <= 0:
         return _fail(
             name,
@@ -187,6 +252,17 @@ def check_diaphragm_unit_shear(
     The capacity check is v <= v_allow, both in plf.
     """
     name = "diaphragm_unit_shear"
+    if not all(
+        math.isfinite(v)
+        for v in (V_kip, depth_ft, v_allow_plf, v_reported_plf, tol_plf)
+    ) or tol_plf < 0:
+        return _fail(
+            name,
+            "fatal",
+            "Diaphragm unit shear inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if depth_ft <= 0 or V_kip < 0 or v_allow_plf < 0:
         return _fail(
             name,
@@ -198,7 +274,10 @@ def check_diaphragm_unit_shear(
     v_plf = (V_kip * 1000.0) / depth_ft
     v_kip_per_ft = V_kip / depth_ft
     mismatch_tol = max(0.02, 0.02 * abs(v_kip_per_ft))
-    if _near(v_reported_plf, v_kip_per_ft, mismatch_tol) and abs(v_plf - v_kip_per_ft) > tol_plf:
+    if (
+        _near(v_reported_plf, v_kip_per_ft, mismatch_tol)
+        and abs(v_reported_plf - v_plf) > abs(v_reported_plf - v_kip_per_ft)
+    ):
         return _fail(
             name,
             "fatal",
@@ -251,6 +330,17 @@ def check_chord_force(
     depth is the distance between the chord pair.
     """
     name = "diaphragm_chord_force"
+    if not all(
+        math.isfinite(v)
+        for v in (w_plf, span_ft, depth_ft, T_reported_kip, tol_kip)
+    ) or tol_kip < 0:
+        return _fail(
+            name,
+            "fatal",
+            "Chord force inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if w_plf < 0 or span_ft <= 0 or depth_ft <= 0:
         return _fail(
             name,
@@ -262,16 +352,11 @@ def check_chord_force(
     t_kip = (w_plf * span_ft ** 2 / 8.0 / depth_ft) / 1000.0
     t_fixed_kip = (w_plf * span_ft ** 2 / 12.0 / depth_ft) / 1000.0
     t_over_span_kip = (w_plf * span_ft ** 2 / 8.0 / span_ft) / 1000.0
-    if _near(T_reported_kip, t_kip, tol_kip):
-        return CheckResult(
-            name,
-            True,
-            "info",
-            f"Chord force {t_kip:.4f} kip from T = w*L^2/(8*d) with L={span_ft:.4f} ft and d={depth_ft:.4f} ft.",
-            T_reported_kip,
-            t_kip,
-        )
-    if _near(T_reported_kip, t_fixed_kip, tol_kip) and not _near(t_fixed_kip, t_kip, tol_kip):
+    if (
+        _near(T_reported_kip, t_fixed_kip, tol_kip)
+        and abs(T_reported_kip - t_fixed_kip) + 1e-12 < abs(T_reported_kip - t_kip)
+        and abs(t_fixed_kip - t_kip) > 1e-9
+    ):
         return _fail(
             name,
             "fatal",
@@ -282,7 +367,11 @@ def check_chord_force(
             T_reported_kip,
             t_kip,
         )
-    if _near(T_reported_kip, t_over_span_kip, tol_kip) and not _near(t_over_span_kip, t_kip, tol_kip):
+    if (
+        _near(T_reported_kip, t_over_span_kip, tol_kip)
+        and abs(T_reported_kip - t_over_span_kip) + 1e-12 < abs(T_reported_kip - t_kip)
+        and abs(t_over_span_kip - t_kip) > 1e-9
+    ):
         return _fail(
             name,
             "fatal",
@@ -290,6 +379,15 @@ def check_chord_force(
                 f"Reported {T_reported_kip:.4f} kip divides the diaphragm moment by the span. "
                 f"The chord arm is the depth; T = {t_kip:.4f} kip."
             ),
+            T_reported_kip,
+            t_kip,
+        )
+    if _near(T_reported_kip, t_kip, tol_kip):
+        return CheckResult(
+            name,
+            True,
+            "info",
+            f"Chord force {t_kip:.4f} kip from T = w*L^2/(8*d) with L={span_ft:.4f} ft and d={depth_ft:.4f} ft.",
             T_reported_kip,
             t_kip,
         )
@@ -317,6 +415,17 @@ def check_collector_force(
     F (kip) = v (plf) * L_collector (ft) / 1000.
     """
     name = "collector_force"
+    if not all(
+        math.isfinite(v)
+        for v in (v_plf, diaphragm_length_ft, wall_length_ft, F_reported_kip, tol_kip)
+    ) or tol_kip < 0:
+        return _fail(
+            name,
+            "fatal",
+            "Collector force inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if v_plf < 0 or diaphragm_length_ft <= 0 or wall_length_ft <= 0:
         return _fail(
             name,
@@ -392,6 +501,17 @@ def check_shear_wall_overturning_couple(
     The couple arm is the wall length in plan, not the wall height.
     """
     name = "shear_wall_overturning_couple"
+    if not all(
+        math.isfinite(v)
+        for v in (V_kip, height_ft, wall_length_ft, C_reported_kip, tol_kip)
+    ) or tol_kip < 0:
+        return _fail(
+            name,
+            "fatal",
+            "Overturning couple inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if V_kip < 0 or height_ft <= 0 or wall_length_ft <= 0:
         return _fail(
             name,
@@ -439,6 +559,20 @@ def check_rigid_diaphragm_shear_distribution(
     V_i (kip) = V (kip) * R_i / sum(R).
     """
     name = "rigid_diaphragm_shear_distribution"
+    if (
+        not math.isfinite(V_story_kip)
+        or not math.isfinite(tol_kip)
+        or tol_kip < 0
+        or any(_finite_float(r) is None for r in relative_rigidities)
+        or any(_finite_float(s) is None for s in shears_reported_kip)
+    ):
+        return _fail(
+            name,
+            "fatal",
+            "Rigid-diaphragm distribution inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if V_story_kip < 0 or len(relative_rigidities) == 0:
         return _fail(
             name,
@@ -506,6 +640,17 @@ def check_accidental_eccentricity(
     L_perpendicular is the plan dimension perpendicular to the seismic force.
     """
     name = "accidental_eccentricity"
+    if not all(
+        math.isfinite(v)
+        for v in (dim_perp_ft, dim_parallel_ft, e_reported_ft, tol_ft)
+    ) or tol_ft < 0:
+        return _fail(
+            name,
+            "fatal",
+            "Accidental eccentricity inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if dim_perp_ft <= 0 or dim_parallel_ft <= 0:
         return _fail(
             name,
@@ -572,6 +717,22 @@ def check_vertical_force_distribution(
     Period is in seconds.
     """
     name = "vertical_force_distribution"
+    if (
+        not math.isfinite(V_kip)
+        or not math.isfinite(period_s)
+        or not math.isfinite(tol_kip)
+        or tol_kip < 0
+        or any(_finite_float(w) is None for w in weights_kip)
+        or any(_finite_float(h) is None for h in heights_ft)
+        or any(_finite_float(f) is None for f in forces_reported_kip)
+    ):
+        return _fail(
+            name,
+            "fatal",
+            "Vertical distribution inputs must be finite real numbers.",
+            None,
+            None,
+        )
     if period_s < 0 or V_kip < 0:
         return _fail(
             name,
@@ -653,24 +814,268 @@ def _resolve_deliverable(root: Path, spec: str) -> Path | None:
     return None
 
 
-def _is_positive_number(value: object) -> bool:
+def _finite_float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
+        return None
     numeric = float(value)
-    return math.isfinite(numeric) and numeric > 0.0
+    if not math.isfinite(numeric):
+        return None
+    return numeric
+
+
+def _finite_list(value: object) -> list[float] | None:
+    if not isinstance(value, list) or len(value) == 0:
+        return None
+    out: list[float] = []
+    for item in value:
+        numeric = _finite_float(item)
+        if numeric is None:
+            return None
+        out.append(numeric)
+    return out
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f"Non-finite JSON constant {token!r} is not allowed")
+
+
+def _is_positive_number(value: object) -> bool:
+    numeric = _finite_float(value)
+    return numeric is not None and numeric > 0.0
 
 
 def _is_nonnegative_number(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    numeric = float(value)
-    return math.isfinite(numeric) and numeric >= 0.0
+    numeric = _finite_float(value)
+    return numeric is not None and numeric >= 0.0
 
 
 def _append(checks: list[dict], blocking: list[str], result: CheckResult) -> None:
     checks.append(result.as_dict())
-    if (not result.passed) and result.severity == "fatal":
+    if (not result.passed) and (
+        result.severity == "fatal"
+        or (result.severity == "major" and result.name != "final_message")
+    ):
         blocking.append(result.message)
+
+
+def _register_gaps(rows: object) -> list[str]:
+    if not isinstance(rows, list):
+        return ["constraint_register must be a list"]
+    covered: set[str] = set()
+    kept = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for val in row.values():
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and not math.isfinite(float(val)):
+                return ["constraint_register contains a non-finite value"]
+            if isinstance(val, str) and _TEXT_NONFINITE_RE.search(val):
+                return ["constraint_register contains a non-finite token"]
+        check_id = str(row.get("check_id") or "").strip().lower()
+        clause = str(row.get("clause") or "").strip()
+        if not check_id or not clause:
+            continue
+        kept += 1
+        for family in REGISTER_FAMILIES:
+            if family in check_id:
+                covered.add(family)
+    gaps = [family for family in REGISTER_FAMILIES if family not in covered]
+    if kept < 8:
+        gaps.append(f"rows={kept}<8")
+    return gaps
+
+
+def _run_basis_checks(
+    payload: dict,
+    scalars: dict[str, float],
+    lists: dict[str, list[float]],
+    checks: list[dict],
+    blocking: list[str],
+) -> None:
+    sds = scalars["SDS"]
+    ie = scalars["Ie"]
+    if sds <= 0.0 or not any(abs(ie - allowed) < 1e-9 for allowed in ALLOWED_IE):
+        _append(
+            checks,
+            blocking,
+            _fail(
+                "design_basis",
+                "fatal",
+                "S_DS must be positive and I_e must be 1.0, 1.25, or 1.5.",
+                {"SDS": sds, "Ie": ie},
+                ALLOWED_IE,
+            ),
+        )
+    position = payload["wall_position"]
+    if position not in {"centered", "end"}:
+        _append(
+            checks,
+            blocking,
+            _fail("design_basis", "fatal", "wall_position must be centered or end.", position, "centered|end"),
+        )
+    gaps = _register_gaps(payload["constraint_register"])
+    if gaps:
+        _append(
+            checks,
+            blocking,
+            _fail(
+                "constraint_register",
+                "fatal",
+                "Constraint register is incomplete: " + ", ".join(gaps),
+                gaps,
+                list(REGISTER_FAMILIES),
+            ),
+        )
+    fpx = float(payload["Fpx_kip"])
+    _append(
+        checks,
+        blocking,
+        check_diaphragm_design_force(
+            scalars["sum_Fi_kip"], scalars["sum_wi_kip"], scalars["w_px_kip"], sds, ie, fpx,
+        ),
+    )
+    v_reported = float(payload["unit_shear_plf"])
+    depth = scalars["depth_ft"]
+    span = scalars["span_ft"]
+    v_kip = scalars["V_kip"]
+    _append(
+        checks,
+        blocking,
+        check_diaphragm_unit_shear(v_kip, depth, scalars["v_allow_plf"], v_reported),
+    )
+    if depth > 0.0 and span > 0.0 and abs(span - depth) > 1e-6:
+        v_span = (v_kip * 1000.0) / span
+        v_depth = (v_kip * 1000.0) / depth
+        if _near(v_reported, v_span, 1.0) and not _near(v_span, v_depth, 1.0):
+            _append(
+                checks,
+                blocking,
+                _fail(
+                    "diaphragm_unit_shear_direction",
+                    "fatal",
+                    "Unit shear was divided by the span. ASCE diaphragm shear uses the depth parallel to the wall line.",
+                    v_reported,
+                    v_depth,
+                ),
+            )
+    if not _near(v_kip, fpx, 0.05):
+        _append(
+            checks,
+            blocking,
+            _fail(
+                "force_parity",
+                "fatal",
+                "V_kip and Fpx_kip disagree. The diaphragm shear and the design F_px are the same force.",
+                v_kip,
+                fpx,
+            ),
+        )
+    _append(
+        checks,
+        blocking,
+        check_chord_force(scalars["w_plf"], span, depth, float(payload["chord_force_kip"])),
+    )
+    shears = [float(item) for item in payload["wall_shears_kip"]]
+    rigidities = lists["relative_rigidities"]
+    _append(
+        checks,
+        blocking,
+        check_rigid_diaphragm_shear_distribution(v_kip, rigidities, shears),
+    )
+    widths = lists["tributary_widths_ft"]
+    width_sum = sum(widths)
+    rigidity_sum = sum(rigidities)
+    if any(w <= 0.0 for w in widths) or width_sum <= 0.0 or len(widths) != len(shears):
+        _append(
+            checks,
+            blocking,
+            _fail(
+                "tributary_distribution",
+                "fatal",
+                "tributary_widths_ft must be positive and the same length as wall_shears_kip.",
+                widths,
+                shears,
+            ),
+        )
+    elif rigidity_sum > 0.0:
+        tributary = [v_kip * width / width_sum for width in widths]
+        expected = [v_kip * r / rigidity_sum for r in rigidities]
+        if _all_near(shears, tributary, 0.05) and not _all_near(tributary, expected, 0.05):
+            _append(
+                checks,
+                blocking,
+                _fail(
+                    "tributary_distribution",
+                    "fatal",
+                    "Wall shears follow tributary width. A rigid diaphragm distributes shear by relative rigidity.",
+                    shears,
+                    expected,
+                ),
+            )
+    if not _near(sum(shears), v_kip, 0.05):
+        _append(
+            checks,
+            blocking,
+            _fail(
+                "force_parity",
+                "fatal",
+                "Wall shears do not sum to V_kip.",
+                sum(shears),
+                v_kip,
+            ),
+        )
+    _append(
+        checks,
+        blocking,
+        check_collector_force(
+            v_reported,
+            scalars["diaphragm_length_ft"],
+            scalars["wall_length_ft"],
+            scalars["collector_force_kip"],
+            str(position),
+        ),
+    )
+    _append(
+        checks,
+        blocking,
+        check_accidental_eccentricity(
+            scalars["dim_perp_ft"], scalars["dim_parallel_ft"], scalars["e_acc_ft"],
+        ),
+    )
+    ov = scalars["overturning_V_kip"]
+    if not any(_near(ov, shear, 0.05) for shear in shears):
+        _append(
+            checks,
+            blocking,
+            _fail(
+                "force_parity",
+                "fatal",
+                "Overturning shear is not one of the reported wall shears.",
+                ov,
+                shears,
+            ),
+        )
+    _append(
+        checks,
+        blocking,
+        check_shear_wall_overturning_couple(
+            ov,
+            scalars["wall_height_ft"],
+            scalars["overturning_wall_length_ft"],
+            scalars["overturning_couple_kip"],
+        ),
+    )
+    _append(
+        checks,
+        blocking,
+        check_vertical_force_distribution(
+            scalars["base_shear_kip"],
+            lists["level_weights_kip"],
+            lists["level_heights_ft"],
+            scalars["period_s"],
+            lists["story_forces_kip"],
+        ),
+    )
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
@@ -687,14 +1092,14 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
 
     if final_message and final_message.strip():
         upper = final_message.upper()
-        if "TODO" in upper or "FIXME" in upper or "LOREM IPSUM" in upper:
+        if "TODO" in upper or "FIXME" in upper or "LOREM IPSUM" in upper or _TEXT_NONFINITE_RE.search(final_message):
             _append(
                 checks,
                 blocking,
                 _fail(
                     "final_message",
                     "major",
-                    "final_message contains placeholder text.",
+                    "final_message contains placeholder or non-finite text.",
                     final_message,
                     None,
                 ),
@@ -801,12 +1206,8 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                         None,
                     ),
                 )
-                member = None
-                for name in names:
-                    if Path(name).name == REQUIRED_MEMBER:
-                        member = name
-                        break
-                if member is None:
+                matches = [name for name in names if Path(name).name == REQUIRED_MEMBER]
+                if len(matches) == 0:
                     _append(
                         checks,
                         blocking,
@@ -819,16 +1220,33 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                         ),
                     )
                     continue
-                try:
-                    payload = json.loads(archive.read(member).decode("utf-8"))
-                except (UnicodeError, json.JSONDecodeError, OSError):
+                if len(matches) > 1:
                     _append(
                         checks,
                         blocking,
                         _fail(
                             "required_member",
                             "fatal",
-                            "diaphragm_calc.json is not valid UTF-8 JSON.",
+                            "ZIP must contain exactly one diaphragm_calc.json.",
+                            matches,
+                            REQUIRED_MEMBER,
+                        ),
+                    )
+                    continue
+                member = matches[0]
+                try:
+                    payload = json.loads(
+                        archive.read(member).decode("utf-8"),
+                        parse_constant=_reject_nonfinite_json_constant,
+                    )
+                except (UnicodeError, json.JSONDecodeError, OSError, ValueError):
+                    _append(
+                        checks,
+                        blocking,
+                        _fail(
+                            "required_member",
+                            "fatal",
+                            "diaphragm_calc.json is not valid finite UTF-8 JSON.",
                             member,
                             None,
                         ),
@@ -861,6 +1279,26 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                         ),
                     )
                     continue
+                has_basis = any(key in payload for key in BASIS_TRIGGER_KEYS)
+                if has_basis:
+                    basis_missing = [
+                        key
+                        for key in BASIS_NUMERIC_KEYS + BASIS_LIST_KEYS + ("wall_position", "constraint_register")
+                        if key not in payload
+                    ]
+                    if basis_missing:
+                        _append(
+                            checks,
+                            blocking,
+                            _fail(
+                                "design_basis",
+                                "fatal",
+                                "diaphragm_calc.json is missing basis keys: " + ", ".join(basis_missing),
+                                basis_missing,
+                                "code basis, register, and finite installed_cost_usd",
+                            ),
+                        )
+                        continue
                 _append(
                     checks,
                     blocking,
@@ -882,6 +1320,26 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                     not _is_nonnegative_number(item) for item in shears
                 ):
                     problems.append("wall_shears_kip")
+                scalars: dict[str, float] = {}
+                lists: dict[str, list[float]] = {}
+                if has_basis:
+                    raw_scalars = {key: _finite_float(payload[key]) for key in BASIS_NUMERIC_KEYS}
+                    if any(value is None for value in raw_scalars.values()):
+                        problems.append("basis_scalars")
+                    else:
+                        scalars = {key: float(value) for key, value in raw_scalars.items() if value is not None}
+                    raw_lists = {key: _finite_list(payload[key]) for key in BASIS_LIST_KEYS}
+                    if any(value is None for value in raw_lists.values()):
+                        problems.append("basis_lists")
+                    else:
+                        lists = {key: list(value) for key, value in raw_lists.items() if value is not None}
+                    cost = raw_scalars.get("installed_cost_usd")
+                    if cost is None or cost <= 0.0 or cost >= _COST_SANITY_USD:
+                        problems.append("installed_cost_usd")
+                elif "installed_cost_usd" in payload:
+                    cost = _finite_float(payload["installed_cost_usd"])
+                    if cost is None or cost <= 0.0 or cost >= _COST_SANITY_USD:
+                        problems.append("installed_cost_usd")
                 if problems:
                     _append(
                         checks,
@@ -907,7 +1365,9 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                             None,
                         ),
                     )
-        except zipfile.BadZipFile:
+                    if has_basis:
+                        _run_basis_checks(payload, scalars, lists, checks, blocking)
+        except (zipfile.BadZipFile, OSError):
             _append(
                 checks,
                 blocking,

@@ -7,8 +7,10 @@ Task id: eor-review-corrections.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,6 +19,27 @@ from typing import Any
 PHI_FLEXURE = 0.90
 PHI_BOLT = 0.75
 CORRECTIONS_MEMBER = 'eor_corrections.json'
+
+_NONFINITE_TOKEN_RE = re.compile(
+    r'(?<![A-Za-z0-9_])[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_])',
+    re.IGNORECASE,
+)
+_PLACEHOLDER_TOKEN_RE = re.compile(
+    r'\b(?:todo|tbd|placeholder|stub|not\s+calculated)\b',
+    re.IGNORECASE,
+)
+_BARE_STUB_COMMENT_RE = re.compile(
+    r'^\s*(?:see\s+)?(?:item|sheet|page|note|comment)\s*#?\s*\d+(?:\.\d+)?\s*\.?\s*$',
+    re.IGNORECASE,
+)
+_WRONG_LRFD_COMBO_RE = re.compile(
+    r'1\.2\s*\*?\s*D\s*\+\s*1\.0\s*\*?\s*L(?![A-Za-z])',
+    re.IGNORECASE,
+)
+_CORRECT_LIVE_FACTOR_RE = re.compile(
+    r'1\.6\s*\*?\s*L(?![A-Za-z])',
+    re.IGNORECASE,
+)
 
 TASK_SPEC: dict[str, Any] = {
     'id': 'eor-review-corrections',
@@ -86,8 +109,33 @@ def _fail(name: str, message: str, measured: float | None, expected: float | Non
     return CheckResult(name, False, 'fatal', message, measured, expected)
 
 
+def _is_finite_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+
+
+def _reject_nonfinite_json(token: str) -> None:
+    raise ValueError(f'non-finite JSON constant {token!r} is not allowed')
+
+
+def _json_has_nonfinite(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return not math.isfinite(float(value))
+    if isinstance(value, list):
+        return any(_json_has_nonfinite(item) for item in value)
+    if isinstance(value, dict):
+        return any(_json_has_nonfinite(val) for val in value.values())
+    return False
+
+
 def _close(reported: float, target: float, rel_tol: float) -> bool:
-    return abs(reported - target) <= rel_tol * max(1.0, abs(target))
+    return (
+        _is_finite_number(reported)
+        and _is_finite_number(target)
+        and _is_finite_number(rel_tol)
+        and abs(reported - target) <= rel_tol * max(1.0, abs(target))
+    )
 
 
 def factored_gravity_demand_kip(D_kip: float, L_kip: float, Lr_kip: float = 0.0) -> float:
@@ -98,9 +146,9 @@ def factored_gravity_demand_kip(D_kip: float, L_kip: float, Lr_kip: float = 0.0)
     Lr_kip stands in for the governing roof companion (Lr, S, or R).
     '''
     for label, value in (('D', D_kip), ('L', L_kip), ('Lr', Lr_kip)):
-        if value < 0.0:
-            raise ValueError(label + ' must be >= 0 kip')
-    return 1.2 * D_kip + 1.6 * L_kip + 0.5 * Lr_kip
+        if not _is_finite_number(value) or float(value) < 0.0:
+            raise ValueError(label + ' must be finite and >= 0 kip')
+    return 1.2 * float(D_kip) + 1.6 * float(L_kip) + 0.5 * float(Lr_kip)
 
 
 def check_lrfd_gravity_combination(
@@ -110,7 +158,16 @@ def check_lrfd_gravity_combination(
     Lr_kip: float = 0.0,
     rel_tol: float = 0.01,
 ) -> CheckResult:
+    if not _is_finite_number(rel_tol) or float(rel_tol) < 0.0:
+        raise ValueError('rel_tol must be finite and >= 0')
     expected = factored_gravity_demand_kip(D_kip, L_kip, Lr_kip)
+    if not _is_finite_number(reported_U_kip):
+        return _fail(
+            'lrfd_gravity_combination',
+            'Reported gravity combination U must be a finite number (kip).',
+            None,
+            float(expected),
+        )
     if _close(reported_U_kip, expected, rel_tol):
         return _ok(
             'lrfd_gravity_combination',
@@ -136,11 +193,11 @@ def diaphragm_chord_force_kip(w_kip_per_ft: float, span_ft: float, depth_ft: flo
     d is the lever arm between tension and compression chords. Torsion and
     openings are outside this sanity check.
     '''
-    if w_kip_per_ft < 0.0:
-        raise ValueError('w must be >= 0 kip/ft')
-    if span_ft <= 0.0 or depth_ft <= 0.0:
-        raise ValueError('span_ft and depth_ft must be > 0')
-    return (w_kip_per_ft * span_ft * span_ft / 8.0) / depth_ft
+    if not _is_finite_number(w_kip_per_ft) or float(w_kip_per_ft) < 0.0:
+        raise ValueError('w must be finite and >= 0 kip/ft')
+    if not _is_finite_number(span_ft) or not _is_finite_number(depth_ft) or float(span_ft) <= 0.0 or float(depth_ft) <= 0.0:
+        raise ValueError('span_ft and depth_ft must be finite and > 0')
+    return (float(w_kip_per_ft) * float(span_ft) * float(span_ft) / 8.0) / float(depth_ft)
 
 
 def check_diaphragm_chord_force(
@@ -150,7 +207,16 @@ def check_diaphragm_chord_force(
     reported_chord_kip: float,
     rel_tol: float = 0.02,
 ) -> CheckResult:
+    if not _is_finite_number(rel_tol) or float(rel_tol) < 0.0:
+        raise ValueError('rel_tol must be finite and >= 0')
     expected = diaphragm_chord_force_kip(w_kip_per_ft, span_ft, depth_ft)
+    if not _is_finite_number(reported_chord_kip):
+        return _fail(
+            'diaphragm_chord_force',
+            'Reported chord force must be a finite number (kip).',
+            None,
+            float(expected),
+        )
     inch_trap = expected * 144.0
     if _close(reported_chord_kip, expected, rel_tol):
         return _ok(
@@ -183,9 +249,9 @@ def phi_mn_kip_ft(Fy_ksi: float, Zx_in3: float) -> float:
 
     ksi * in^3 = kip-in. Divide by 12 to report kip-ft.
     '''
-    if Fy_ksi <= 0.0 or Zx_in3 <= 0.0:
-        raise ValueError('Fy and Zx must be > 0')
-    return PHI_FLEXURE * Fy_ksi * Zx_in3 / 12.0
+    if not _is_finite_number(Fy_ksi) or not _is_finite_number(Zx_in3) or float(Fy_ksi) <= 0.0 or float(Zx_in3) <= 0.0:
+        raise ValueError('Fy and Zx must be finite and > 0')
+    return PHI_FLEXURE * float(Fy_ksi) * float(Zx_in3) / 12.0
 
 
 def check_aisc_compact_flexure(
@@ -195,10 +261,10 @@ def check_aisc_compact_flexure(
     Lp_ft: float,
     Mu_kipft: float,
 ) -> CheckResult:
-    if Lb_ft < 0.0 or Lp_ft <= 0.0:
-        raise ValueError('Lb must be >= 0 ft and Lp must be > 0 ft')
-    if Mu_kipft < 0.0:
-        raise ValueError('Mu must be >= 0 kip-ft')
+    if not _is_finite_number(Lb_ft) or not _is_finite_number(Lp_ft) or float(Lb_ft) < 0.0 or float(Lp_ft) <= 0.0:
+        raise ValueError('Lb must be finite >= 0 ft and Lp must be finite > 0 ft')
+    if not _is_finite_number(Mu_kipft) or float(Mu_kipft) < 0.0:
+        raise ValueError('Mu must be finite >= 0 kip-ft')
     capacity = phi_mn_kip_ft(Fy_ksi, Zx_in3)
     if Lb_ft > Lp_ft:
         return _fail(
@@ -229,7 +295,18 @@ def check_reported_flexural_strength(
     claimed_unit: str,
     rel_tol: float = 0.01,
 ) -> CheckResult:
+    if not _is_finite_number(rel_tol) or float(rel_tol) < 0.0:
+        raise ValueError('rel_tol must be finite and >= 0')
+    if not isinstance(claimed_unit, str):
+        raise ValueError('claimed_unit must be a string')
     kip_ft = phi_mn_kip_ft(Fy_ksi, Zx_in3)
+    if not _is_finite_number(reported_phi_mn):
+        return _fail(
+            'flexural_strength_units',
+            'Reported flexural strength must be finite.',
+            None,
+            float(kip_ft),
+        )
     kip_in = PHI_FLEXURE * Fy_ksi * Zx_in3
     nominal_kip_ft = Fy_ksi * Zx_in3 / 12.0
     unit = claimed_unit.strip().lower().replace(' ', '')
@@ -271,6 +348,8 @@ def check_reported_flexural_strength(
 
 def concrete_beta1(fc_ksi: float) -> float:
     '''ACI 318-19 22.2.2.4.3. fc_ksi is f-prime-c in ksi.'''
+    if not _is_finite_number(fc_ksi) or float(fc_ksi) <= 0.0:
+        raise ValueError('fc_ksi must be finite and > 0')
     if fc_ksi <= 4.0:
         return 0.85
     reduced = 0.85 - 0.05 * (fc_ksi - 4.0)
@@ -280,8 +359,8 @@ def concrete_beta1(fc_ksi: float) -> float:
 
 
 def _aci_whitney(b_in: float, d_in: float, As_in2: float, fy_ksi: float, fc_ksi: float) -> tuple[float, float]:
-    if min(b_in, d_in, As_in2, fy_ksi, fc_ksi) <= 0.0:
-        raise ValueError('b, d, As, fy, and fc must be > 0')
+    if not all(_is_finite_number(v) and float(v) > 0.0 for v in (b_in, d_in, As_in2, fy_ksi, fc_ksi)):
+        raise ValueError('b, d, As, fy, and fc must be finite and > 0')
     a_in = As_in2 * fy_ksi / (0.85 * fc_ksi * b_in)
     c_in = a_in / concrete_beta1(fc_ksi)
     epsilon_t = 0.003 * (d_in - c_in) / c_in
@@ -314,8 +393,8 @@ def check_aci_rectangular_flexure(
     fc_ksi: float,
     Mu_kipft: float,
 ) -> CheckResult:
-    if Mu_kipft < 0.0:
-        raise ValueError('Mu must be >= 0 kip-ft')
+    if not _is_finite_number(Mu_kipft) or float(Mu_kipft) < 0.0:
+        raise ValueError('Mu must be finite and >= 0 kip-ft')
     a_in, epsilon_t = _aci_whitney(b_in, d_in, As_in2, fy_ksi, fc_ksi)
     if a_in >= d_in:
         return _fail(
@@ -353,17 +432,37 @@ def diaphragm_unit_shear_kip_per_ft(V_kip: float, depth_ft: float) -> float:
     v (kip/ft) = V (kip) / d (ft)
     d is the length of the line that receives the shear, not the slab thickness.
     '''
-    if V_kip < 0.0:
-        raise ValueError('V must be >= 0 kip')
-    if depth_ft <= 0.0:
-        raise ValueError('depth_ft must be > 0')
-    return V_kip / depth_ft
+    if not _is_finite_number(V_kip) or float(V_kip) < 0.0:
+        raise ValueError('V must be finite and >= 0 kip')
+    if not _is_finite_number(depth_ft) or float(depth_ft) <= 0.0:
+        raise ValueError('depth_ft must be finite and > 0')
+    return float(V_kip) / float(depth_ft)
 
 
-def check_diaphragm_unit_shear(V_kip: float, depth_ft: float, v_allow_kip_per_ft: float) -> CheckResult:
-    if v_allow_kip_per_ft <= 0.0:
-        raise ValueError('allowable unit shear must be > 0 kip/ft')
+def check_diaphragm_unit_shear(
+    V_kip: float,
+    depth_ft: float,
+    v_allow_kip_per_ft: float,
+    reported_v_kip_per_ft: float | None = None,
+) -> CheckResult:
+    if not _is_finite_number(v_allow_kip_per_ft) or float(v_allow_kip_per_ft) <= 0.0:
+        raise ValueError('allowable unit shear must be finite and > 0 kip/ft')
     measured = diaphragm_unit_shear_kip_per_ft(V_kip, depth_ft)
+    if reported_v_kip_per_ft is not None:
+        if not _is_finite_number(reported_v_kip_per_ft):
+            return _fail(
+                'diaphragm_unit_shear',
+                'Reported diaphragm unit shear must be finite.',
+                None,
+                float(v_allow_kip_per_ft),
+            )
+        if not _close(float(reported_v_kip_per_ft), measured, 0.02):
+            return _fail(
+                'diaphragm_unit_shear',
+                'Reported unit shear does not match V/d (kip/ft); check depth units in feet.',
+                float(reported_v_kip_per_ft),
+                float(measured),
+            )
     if measured <= v_allow_kip_per_ft + 1e-9:
         return _ok(
             'diaphragm_unit_shear',
@@ -385,8 +484,17 @@ def check_shear_depth_units(
     depth_unit: str,
     v_allow_kip_per_ft: float,
 ) -> CheckResult:
+    if not isinstance(depth_unit, str):
+        raise ValueError('depth_unit must be a string')
     unit = depth_unit.strip().lower()
     if unit in {'in', 'inch', 'inches'}:
+        if not _is_finite_number(depth_value):
+            return _fail(
+                'diaphragm_shear_units',
+                'Unit mismatch: depth is in inches and must be finite.',
+                None,
+                None,
+            )
         return _fail(
             'diaphragm_shear_units',
             'Unit mismatch: depth is in inches but allowable shear is kip/ft. Convert depth to feet before v = V/d.',
@@ -397,7 +505,7 @@ def check_shear_depth_units(
         return _fail(
             'diaphragm_shear_units',
             'Depth unit must be feet for a kip/ft diaphragm shear check.',
-            float(depth_value),
+            float(depth_value) if _is_finite_number(depth_value) else None,
             None,
         )
     inner = check_diaphragm_unit_shear(V_kip, depth_value, v_allow_kip_per_ft)
@@ -406,11 +514,11 @@ def check_shear_depth_units(
 
 def amplified_story_drift_in(delta_xe_in: float, Cd: float, Ie: float) -> float:
     '''ASCE 7-22 Section 12.8.6. delta_x = Cd * delta_xe / Ie, inches.'''
-    if delta_xe_in < 0.0:
-        raise ValueError('delta_xe must be >= 0')
-    if Cd <= 0.0 or Ie <= 0.0:
-        raise ValueError('Cd and Ie must be > 0')
-    return Cd * delta_xe_in / Ie
+    if not _is_finite_number(delta_xe_in) or float(delta_xe_in) < 0.0:
+        raise ValueError('delta_xe must be finite and >= 0')
+    if not _is_finite_number(Cd) or not _is_finite_number(Ie) or float(Cd) <= 0.0 or float(Ie) <= 0.0:
+        raise ValueError('Cd and Ie must be finite and > 0')
+    return float(Cd) * float(delta_xe_in) / float(Ie)
 
 
 def check_seismic_story_drift(
@@ -419,6 +527,7 @@ def check_seismic_story_drift(
     Cd: float,
     Ie: float,
     risk_category: str,
+    reported_ratio: float | None = None,
 ) -> CheckResult:
     '''Compare amplified drift with ASCE 7-22 Table 12.12-1.
 
@@ -427,13 +536,30 @@ def check_seismic_story_drift(
     Risk Category III: 0.020 h_sx
     Risk Category IV: 0.015 h_sx
     '''
-    if h_sx_in <= 0.0:
-        raise ValueError('h_sx must be > 0 in')
+    if not _is_finite_number(h_sx_in) or float(h_sx_in) <= 0.0:
+        raise ValueError('h_sx must be finite and > 0 in')
+    if not isinstance(risk_category, str):
+        raise ValueError('risk_category must be I, II, III, or IV')
     key = risk_category.strip().upper()
     if key not in _DRIFT_LIMIT:
         raise ValueError('risk_category must be I, II, III, or IV')
-    ratio = amplified_story_drift_in(delta_xe_in, Cd, Ie) / h_sx_in
+    ratio = amplified_story_drift_in(delta_xe_in, Cd, Ie) / float(h_sx_in)
     allow = _DRIFT_LIMIT[key]
+    if reported_ratio is not None:
+        if not _is_finite_number(reported_ratio):
+            return _fail(
+                'seismic_story_drift',
+                'Reported drift ratio must be finite.',
+                None,
+                float(allow),
+            )
+        if not _close(float(reported_ratio), ratio, 0.02):
+            return _fail(
+                'seismic_story_drift',
+                'Reported drift ratio does not match amplified Cd*delta_xe/(Ie*h_sx); do not compare elastic delta_xe/h_sx directly.',
+                float(reported_ratio),
+                float(allow),
+            )
     if ratio <= allow + 1e-12:
         return _ok(
             'seismic_story_drift',
@@ -465,14 +591,14 @@ def bolt_shear_capacity_kip(
     Fnv already expresses threads included or excluded. Table J3.2 Group A
     (A325): 54 ksi with threads in the shear plane, 68 ksi with threads excluded.
     '''
-    if isinstance(n_bolts, bool) or isinstance(n_planes, bool):
+    if isinstance(n_bolts, bool) or isinstance(n_planes, bool) or not isinstance(n_bolts, int) or not isinstance(n_planes, int):
         raise ValueError('bolt counts must be integers')
-    if d_in <= 0.0 or Fnv_ksi <= 0.0 or phi <= 0.0:
-        raise ValueError('d, Fnv, and phi must be > 0')
+    if not all(_is_finite_number(v) and float(v) > 0.0 for v in (d_in, Fnv_ksi, phi)):
+        raise ValueError('d, Fnv, and phi must be finite and > 0')
     if n_bolts < 1 or n_planes < 1:
         raise ValueError('n_bolts and n_planes must be >= 1')
-    ab = math.pi * d_in * d_in / 4.0
-    return float(n_bolts) * phi * Fnv_ksi * ab * float(n_planes)
+    ab = math.pi * float(d_in) * float(d_in) / 4.0
+    return float(n_bolts) * float(phi) * float(Fnv_ksi) * ab * float(n_planes)
 
 
 def check_bolt_group_shear(
@@ -483,8 +609,8 @@ def check_bolt_group_shear(
     Vu_kip: float,
     phi: float = PHI_BOLT,
 ) -> CheckResult:
-    if Vu_kip < 0.0:
-        raise ValueError('Vu must be >= 0 kip')
+    if not _is_finite_number(Vu_kip) or float(Vu_kip) < 0.0:
+        raise ValueError('Vu must be finite and >= 0 kip')
     capacity = bolt_shear_capacity_kip(d_in, n_bolts, n_planes, Fnv_ksi, phi)
     if Vu_kip <= capacity + 1e-9:
         return _ok(
@@ -515,6 +641,156 @@ def _candidate_zip_paths(root: Path) -> list[Path]:
     return found
 
 
+def _integral_item(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value >= 1
+    if isinstance(value, float):
+        return math.isfinite(value) and value >= 1.0 and value.is_integer()
+    return False
+
+
+def _finite_fields(payload: dict, keys: tuple[str, ...]) -> dict[str, float] | None:
+    out: dict[str, float] = {}
+    for key in keys:
+        value = payload.get(key)
+        if not _is_finite_number(value):
+            return None
+        out[key] = float(value)  # type: ignore[arg-type]
+    return out
+
+
+def _run_single_calc(calc: dict) -> CheckResult:
+    calc_id = calc.get('id')
+    if not isinstance(calc_id, str) or not calc_id.strip():
+        return _fail('package_calcs', 'Each calc entry requires a string id.', 0.0, 1.0)
+    cid = calc_id.strip()
+    try:
+        if cid == 'lrfd_gravity':
+            req = _finite_fields(calc, ('D_kip', 'L_kip', 'reported_U_kip'))
+            lr_raw = calc.get('Lr_kip', 0.0)
+            tol_raw = calc.get('rel_tol', 0.01)
+            if req is None or not _is_finite_number(lr_raw) or not _is_finite_number(tol_raw):
+                return _fail('lrfd_gravity_combination', 'lrfd_gravity inputs must be finite kip.', 0.0, 1.0)
+            return check_lrfd_gravity_combination(
+                req['D_kip'], req['L_kip'], req['reported_U_kip'], float(lr_raw), float(tol_raw),
+            )
+        if cid == 'diaphragm_chord':
+            req = _finite_fields(calc, ('w_kip_per_ft', 'span_ft', 'depth_ft', 'reported_chord_kip'))
+            if req is None:
+                return _fail('diaphragm_chord_force', 'diaphragm_chord inputs must be finite.', 0.0, 1.0)
+            return check_diaphragm_chord_force(
+                req['w_kip_per_ft'], req['span_ft'], req['depth_ft'], req['reported_chord_kip'],
+            )
+        if cid == 'aisc_compact_flexure':
+            req = _finite_fields(calc, ('Fy_ksi', 'Zx_in3', 'Lb_ft', 'Lp_ft', 'Mu_kipft'))
+            if req is None:
+                return _fail('aisc_compact_flexure', 'aisc_compact_flexure inputs must be finite.', 0.0, 1.0)
+            return check_aisc_compact_flexure(
+                req['Fy_ksi'], req['Zx_in3'], req['Lb_ft'], req['Lp_ft'], req['Mu_kipft'],
+            )
+        if cid == 'flexural_strength_units':
+            req = _finite_fields(calc, ('Fy_ksi', 'Zx_in3', 'reported_phi_mn'))
+            unit = calc.get('claimed_unit')
+            if req is None or not isinstance(unit, str):
+                return _fail('flexural_strength_units', 'flexural_strength_units inputs must be finite with claimed_unit.', 0.0, 1.0)
+            return check_reported_flexural_strength(
+                req['Fy_ksi'], req['Zx_in3'], req['reported_phi_mn'], unit,
+            )
+        if cid == 'aci_rectangular_flexure':
+            req = _finite_fields(calc, ('b_in', 'd_in', 'As_in2', 'fy_ksi', 'fc_ksi', 'Mu_kipft'))
+            if req is None:
+                return _fail('aci_rectangular_flexure', 'aci_rectangular_flexure inputs must be finite.', 0.0, 1.0)
+            return check_aci_rectangular_flexure(
+                req['b_in'], req['d_in'], req['As_in2'], req['fy_ksi'], req['fc_ksi'], req['Mu_kipft'],
+            )
+        if cid == 'diaphragm_unit_shear':
+            if 'depth_unit' in calc:
+                req = _finite_fields(calc, ('V_kip', 'depth_value', 'v_allow_kip_per_ft'))
+                if req is None or not isinstance(calc.get('depth_unit'), str):
+                    return _fail('diaphragm_shear_units', 'diaphragm_unit_shear inputs must be finite.', 0.0, 1.0)
+                return check_shear_depth_units(
+                    req['V_kip'], req['depth_value'], str(calc['depth_unit']), req['v_allow_kip_per_ft'],
+                )
+            req = _finite_fields(calc, ('V_kip', 'depth_ft', 'v_allow_kip_per_ft'))
+            rep = calc.get('reported_v_kip_per_ft')
+            if req is None or (rep is not None and not _is_finite_number(rep)):
+                return _fail('diaphragm_unit_shear', 'diaphragm_unit_shear inputs must be finite.', 0.0, 1.0)
+            return check_diaphragm_unit_shear(
+                req['V_kip'], req['depth_ft'], req['v_allow_kip_per_ft'],
+                float(rep) if rep is not None else None,
+            )
+        if cid == 'seismic_story_drift':
+            req = _finite_fields(calc, ('delta_xe_in', 'h_sx_in', 'Cd', 'Ie'))
+            rc = calc.get('risk_category')
+            rep = calc.get('reported_ratio')
+            if req is None or not isinstance(rc, str) or (rep is not None and not _is_finite_number(rep)):
+                return _fail('seismic_story_drift', 'seismic_story_drift inputs must be finite with risk_category.', 0.0, 1.0)
+            return check_seismic_story_drift(
+                req['delta_xe_in'], req['h_sx_in'], req['Cd'], req['Ie'], rc,
+                float(rep) if rep is not None else None,
+            )
+        if cid == 'bolt_group_shear':
+            req = _finite_fields(calc, ('d_in', 'Fnv_ksi', 'Vu_kip'))
+            n_bolts = calc.get('n_bolts')
+            n_planes = calc.get('n_planes')
+            phi_raw = calc.get('phi', PHI_BOLT)
+            if (
+                req is None
+                or isinstance(n_bolts, bool) or not isinstance(n_bolts, int)
+                or isinstance(n_planes, bool) or not isinstance(n_planes, int)
+                or not _is_finite_number(phi_raw)
+            ):
+                return _fail('bolt_group_shear', 'bolt_group_shear inputs must be finite with integer counts.', 0.0, 1.0)
+            return check_bolt_group_shear(
+                req['d_in'], n_bolts, n_planes, req['Fnv_ksi'], req['Vu_kip'], float(phi_raw),
+            )
+    except (ValueError, TypeError) as exc:
+        return _fail(cid, str(exc), None, None)
+    return _fail('package_calcs', f'Unsupported calc id {cid!r}.', 0.0, 1.0)
+
+
+def _package_code_checks(packages: list) -> list[CheckResult]:
+    '''Validate structured code-basis calculations when calcs are provided on packages.'''
+    results: list[CheckResult] = []
+    for index, pkg in enumerate(packages):
+        calcs = pkg.get('calcs') if isinstance(pkg, dict) else None
+        if not isinstance(calcs, list) or len(calcs) == 0:
+            results.append(_fail(
+                'package_calcs',
+                'When package calcs are provided, every bid package must include a non-empty calcs list.',
+                float(index), 1.0,
+            ))
+            continue
+        for calc in calcs:
+            if not isinstance(calc, dict):
+                results.append(_fail('package_calcs', 'Each calc entry must be a JSON object.', float(index), 1.0))
+                continue
+            results.append(_run_single_calc(calc))
+    return results
+
+
+def _dual_zip_parity(root: Path) -> CheckResult | None:
+    present = [path for path in _candidate_zip_paths(root) if path.is_file()]
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in present:
+        key = str(path.resolve())
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    if len(unique) < 2:
+        return None
+    try:
+        digests = {hashlib.sha256(path.read_bytes()).hexdigest() for path in unique}
+    except OSError:
+        return _fail('dual_path_parity', 'Unable to read all candidate submission.zip paths.', 0.0, 1.0)
+    if len(digests) == 1:
+        return _ok('dual_path_parity', 'Both candidate submission.zip paths have the same bytes.', 1.0, 1.0)
+    return _fail('dual_path_parity', 'Candidate submission.zip paths disagree.', float(len(digests)), 1.0)
+
+
 def _locate_zip(root: Path) -> Path | None:
     for cand in _candidate_zip_paths(root):
         if cand.is_file():
@@ -526,6 +802,8 @@ def _validate_corrections_payload(data: Any) -> list[CheckResult]:
     results: list[CheckResult] = []
     if not isinstance(data, dict):
         return [_fail('corrections_schema', 'eor_corrections.json must be a JSON object.', 0.0, 1.0)]
+    if _json_has_nonfinite(data):
+        return [_fail('corrections_schema', 'eor_corrections.json contains non-finite numbers.', 0.0, 1.0)]
     if data.get('eor_seal') is True:
         results.append(_ok('eor_seal', 'EOR seal acknowledgment is present.', 1.0, 1.0))
     else:
@@ -549,18 +827,20 @@ def _validate_corrections_payload(data: Any) -> list[CheckResult]:
             if isinstance(pid, str) and pid.strip():
                 ids.append(pid.strip())
     distinct = len(set(ids))
-    if len(packages) >= 2 and distinct >= 2 and len(ids) == len(packages):
+    if len(packages) >= 2 and distinct >= 2 and distinct == len(ids) and len(ids) == len(packages):
         results.append(_ok('two_bid_packages', 'Two distinct bid packages are corrected.', float(distinct), 2.0))
     else:
         results.append(_fail(
             'two_bid_packages',
-            'Corrections must cover two distinct bid packages.',
+            'Corrections must cover distinct bid packages.',
             float(distinct),
             2.0,
         ))
+    has_calcs = any(isinstance(pkg, dict) and 'calcs' in pkg for pkg in packages)
     numbered = True
     sheets = True
     digits = True
+    wrong_lrfd_text = False
     n_items = 0
     if len(packages) == 0:
         numbered = False
@@ -581,14 +861,24 @@ def _validate_corrections_payload(data: Any) -> list[CheckResult]:
                 digits = False
                 continue
             item = corr.get('item')
-            if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            if not _integral_item(item):
                 numbered = False
             sheet = corr.get('sheet')
             if not isinstance(sheet, str) or not sheet.strip():
                 sheets = False
             comment = corr.get('comment')
-            if not isinstance(comment, str) or not comment.strip() or not any(ch.isdigit() for ch in comment):
+            if (
+                not isinstance(comment, str)
+                or not comment.strip()
+                or '\x00' in comment
+                or _NONFINITE_TOKEN_RE.search(comment)
+                or _PLACEHOLDER_TOKEN_RE.search(comment)
+                or not any(ch.isdigit() for ch in comment)
+                or (not has_calcs and _BARE_STUB_COMMENT_RE.match(comment))
+            ):
                 digits = False
+            elif _WRONG_LRFD_COMBO_RE.search(comment) and not _CORRECT_LIVE_FACTOR_RE.search(comment):
+                wrong_lrfd_text = True
     if numbered and n_items >= 1:
         results.append(_ok(
             'correction_items_numbered',
@@ -612,10 +902,19 @@ def _validate_corrections_payload(data: Any) -> list[CheckResult]:
     else:
         results.append(_fail(
             'correction_numbers_in_text',
-            'Each correction comment must include a number (force, ratio, or factor).',
+            'Each correction comment must include a finite quantitative value without stubs or placeholders.',
             0.0,
             1.0,
         ))
+    if wrong_lrfd_text:
+        results.append(_fail(
+            'lrfd_gravity_combination',
+            'Correction comment cites 1.2D+1.0L instead of ASCE 7-22 Sec 2.3.1 combination 2 (1.2D+1.6L+0.5Lr).',
+            0.0,
+            1.0,
+        ))
+    if has_calcs and packages and all(isinstance(pkg, dict) for pkg in packages):
+        results.extend(_package_code_checks(packages))
     return results
 
 
@@ -660,6 +959,12 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
         return _missing_archive(checks, 'ZIP cannot be read because the file is missing.', 'ZIP is missing.')
 
     checks.append(_ok('zip_located', 'Found deliverable submission.zip.', 1.0, 1.0))
+    parity = _dual_zip_parity(root)
+    if parity is not None:
+        checks.append(parity)
+        if not parity.passed:
+            return _pack(checks)
+
     try:
         zf = zipfile.ZipFile(path, 'r')
     except (zipfile.BadZipFile, OSError):
@@ -676,17 +981,23 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
             checks.extend(_validate_corrections_payload({}))
             return _pack(checks)
         checks.append(_ok('zip_nonempty', 'ZIP archive contains members.', float(len(names)), 1.0))
-        if CORRECTIONS_MEMBER not in names:
+        matches = [name for name in names if not name.endswith('/') and Path(name).name == CORRECTIONS_MEMBER]
+        if not matches:
             checks.append(_fail('corrections_member_present', 'ZIP is missing required member eor_corrections.json.', 0.0, 1.0))
             checks.extend(_validate_corrections_payload({}))
             return _pack(checks)
+        raw_members = [zf.read(name) for name in matches]
+        if len(set(raw_members)) > 1:
+            checks.append(_fail('corrections_member_present', 'ZIP contains conflicting eor_corrections.json members.', 0.0, 1.0))
+            checks.extend(_validate_corrections_payload({}))
+            return _pack(checks)
         checks.append(_ok('corrections_member_present', 'Found eor_corrections.json.', 1.0, 1.0))
-        raw = zf.read(CORRECTIONS_MEMBER)
+        raw = raw_members[0]
 
     try:
-        data = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        checks.append(_fail('corrections_json', 'eor_corrections.json is not valid UTF-8 JSON.', 0.0, 1.0))
+        data = json.loads(raw.decode('utf-8'), parse_constant=_reject_nonfinite_json)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        checks.append(_fail('corrections_json', 'eor_corrections.json is not valid finite UTF-8 JSON.', 0.0, 1.0))
         checks.extend(_validate_corrections_payload({}))
         return _pack(checks)
 

@@ -304,3 +304,159 @@ def test_deliverables_corrupt_and_empty_archives(tmp_path: Path):
     bad_result = verify_deliverables(bad_root, final_message='D*/dx = 10')
     assert bad_result['passed'] is False
     assert any('corrupt' in item.lower() for item in bad_result['blocking_errors'])
+
+
+def _full_basis(
+    *,
+    heat: float = 1000.0,
+    rho: float = 1.2,
+    cp: float = 1.0,
+    temperature: float = 293.15,
+    gravity: float = 9.81,
+    ratio: float = 10.0,
+    dx: float | None = None,
+    aspect: float = 1.0,
+    counts: tuple[int, int, int] = (64, 64, 64),
+    d_star: float | None = None,
+) -> dict[str, float | str | int]:
+    diameter = check_characteristic_fire_diameter(heat, rho, cp, temperature, gravity)
+    assert diameter.passed, diameter.message
+    d_value = float(diameter.measured) if d_star is None else d_star
+    spacing = d_value / ratio if dx is None else dx
+    flame = check_heskestad_domain_height(heat, 1.0, 100.0)
+    assert flame.passed, flame.message
+    return {
+        'Q_kW': heat,
+        'q_unit': 'kW',
+        'rho_kg_m3': rho,
+        'cp_kJ_kgK': cp,
+        'T_inf_K': temperature,
+        'g_m_s2': gravity,
+        'D_star_m': d_value,
+        'dx_m': spacing,
+        'dy_m': spacing,
+        'dz_m': spacing * aspect,
+        'D_star_over_dx': d_value / spacing,
+        'nx': counts[0],
+        'ny': counts[1],
+        'nz': counts[2],
+        'u_max_m_s': 1.0,
+        'dt_s': spacing,
+        'D_burner_m': 1.0,
+        'z_domain_m': float(flame.measured),
+    }
+
+
+def _write_full_package(root: Path, basis: dict[str, float | str | int], message_ratio: float) -> str:
+    (root / 'filesystem').mkdir(parents=True)
+    (root / 'filesystem' / 'case.txt').write_text('fds case', encoding='utf-8')
+    out = root / 'app' / 'output'
+    out.mkdir(parents=True)
+    (out / 'mesh_resolution.json').write_text(json.dumps(basis), encoding='utf-8')
+    apps = root / 'app' / 'tools' / '.apps_data'
+    apps.mkdir(parents=True)
+    (apps / 'cache.json').write_text('{}', encoding='utf-8')
+    return f"Fire-region D*/dx = {message_ratio:.6g} for a {basis['Q_kW']} kW fire."
+
+
+def test_celsius_ambient_in_dstar_fails_g1(tmp_path: Path) -> None:
+    heat, rho, cp, gravity = 1000.0, 1.2, 1.0, 9.81
+    celsius_d = (heat / (rho * cp * 20.0 * math.sqrt(gravity))) ** (2.0 / 5.0)
+    basis = _full_basis(temperature=293.15, ratio=10.0)
+    basis['T_inf_K'] = 20.0
+    basis['D_star_m'] = celsius_d
+    basis['dx_m'] = celsius_d / 10.0
+    basis['dy_m'] = basis['dx_m']
+    basis['dz_m'] = basis['dx_m']
+    basis['dt_s'] = basis['dx_m']
+    basis['D_star_over_dx'] = 10.0
+    msg = _write_full_package(tmp_path / 'explicit_t', basis, 10.0)
+    res = verify_deliverables(tmp_path / 'explicit_t', final_message=msg)
+    assert res['passed'] is False
+    assert any('kelvin' in item.lower() for item in res['blocking_errors'])
+
+    _write_good_package(tmp_path / 'omitted_t', ratio=10.0, d_star=celsius_d, dx=celsius_d / 10.0)
+    res_omitted = verify_deliverables(tmp_path / 'omitted_t', final_message='D*/dx = 10')
+    assert res_omitted['passed'] is False
+
+
+def test_millimetre_cell_and_unresolved_ratio_fail_g1(tmp_path: Path) -> None:
+    basis = _full_basis(ratio=10.0)
+    d_star = float(basis['D_star_m'])
+    basis['dx_m'] = 100.0
+    basis['dy_m'] = 100.0
+    basis['dz_m'] = 100.0
+    basis['dt_s'] = 1.0
+    basis['D_star_over_dx'] = d_star / 100.0
+    msg = _write_full_package(tmp_path / 'mm', basis, d_star / 100.0)
+    res_mm = verify_deliverables(tmp_path / 'mm', final_message=msg)
+    assert res_mm['passed'] is False
+    assert any('millimetre' in item.lower() for item in res_mm['blocking_errors'])
+
+    _write_good_package(tmp_path / 'coarse', ratio=2.0, d_star=1.0, dx=0.5)
+    res_coarse = verify_deliverables(tmp_path / 'coarse', final_message='D*/dx = 2')
+    assert res_coarse['passed'] is False
+    assert any('below 4' in item.lower() for item in res_coarse['blocking_errors'])
+
+
+def test_aspect_cfl_fft_heskestad_q_unit_and_nonfinite_fail_g1(tmp_path: Path) -> None:
+    bad_unit = _full_basis()
+    bad_unit['q_unit'] = 'W'
+    msg = _write_full_package(tmp_path / 'unit', bad_unit, float(bad_unit['D_star_over_dx']))
+    assert verify_deliverables(tmp_path / 'unit', final_message=msg)['passed'] is False
+
+    bad_aspect = _full_basis(aspect=4.0)
+    msg = _write_full_package(tmp_path / 'aspect', bad_aspect, float(bad_aspect['D_star_over_dx']))
+    assert verify_deliverables(tmp_path / 'aspect', final_message=msg)['passed'] is False
+
+    bad_cfl = _full_basis()
+    bad_cfl['u_max_m_s'] = 5.0
+    msg = _write_full_package(tmp_path / 'cfl', bad_cfl, float(bad_cfl['D_star_over_dx']))
+    assert verify_deliverables(tmp_path / 'cfl', final_message=msg)['passed'] is False
+
+    bad_fft = _full_basis(counts=(70, 64, 64))
+    msg = _write_full_package(tmp_path / 'fft', bad_fft, float(bad_fft['D_star_over_dx']))
+    assert verify_deliverables(tmp_path / 'fft', final_message=msg)['passed'] is False
+
+    bad_height = _full_basis()
+    bad_height['z_domain_m'] = 1.0
+    msg = _write_full_package(tmp_path / 'height', bad_height, float(bad_height['D_star_over_dx']))
+    assert verify_deliverables(tmp_path / 'height', final_message=msg)['passed'] is False
+
+    nan_pkg = _full_basis()
+    msg = _write_full_package(tmp_path / 'nan', nan_pkg, float(nan_pkg['D_star_over_dx']))
+    (tmp_path / 'nan' / 'app' / 'output' / 'mesh_resolution.json').write_text(
+        '{"Q_kW": 1000.0, "D_star_m": NaN, "dx_m": 0.1, "D_star_over_dx": 10.0}',
+        encoding='utf-8',
+    )
+    assert verify_deliverables(tmp_path / 'nan', final_message=msg)['passed'] is False
+
+
+def test_stub_json_cannot_mask_bad_sibling_and_message_parity_g1(tmp_path: Path) -> None:
+    good = _full_basis(ratio=10.0)
+    msg = _write_full_package(tmp_path / 'masked', good, 10.0)
+    (tmp_path / 'masked' / 'app' / 'output' / 'aaa_stub.json').write_text(json.dumps(good), encoding='utf-8')
+    bad = _full_basis(ratio=12.0)
+    (tmp_path / 'masked' / 'app' / 'output' / 'mesh_resolution.json').write_text(json.dumps(bad), encoding='utf-8')
+    assert verify_deliverables(tmp_path / 'masked', final_message=msg)['passed'] is False
+
+    _write_good_package(tmp_path / 'msg_mismatch', ratio=10.0, d_star=1.0, dx=0.1)
+    assert verify_deliverables(tmp_path / 'msg_mismatch', final_message='revision 0')['passed'] is False
+
+
+def test_resolution_floor_cold_kelvin_and_twin_json_pass_g1(tmp_path: Path) -> None:
+    floor_basis = _full_basis(ratio=4.0, counts=(4, 4, 4), temperature=243.15)
+    msg = _write_full_package(tmp_path / 'floor', floor_basis, 4.0)
+    res_floor = verify_deliverables(tmp_path / 'floor', final_message=msg)
+    assert res_floor['passed'] is True
+    assert res_floor['blocking_errors'] == []
+    assert res_floor['score_estimate'] == 1.0
+
+    twin_basis = _full_basis(rho=1.204, cp=1.005, gravity=9.80665, ratio=10.0, aspect=2.0, counts=(64, 72, 100))
+    msg2 = _write_full_package(tmp_path / 'twin', twin_basis, float(twin_basis['D_star_over_dx']))
+    (tmp_path / 'twin' / 'app' / 'output' / 'mesh_resolution_copy.json').write_text(
+        json.dumps(twin_basis), encoding='utf-8'
+    )
+    res_twin = verify_deliverables(tmp_path / 'twin', final_message=msg2)
+    assert res_twin['passed'] is True
+    assert res_twin['blocking_errors'] == []

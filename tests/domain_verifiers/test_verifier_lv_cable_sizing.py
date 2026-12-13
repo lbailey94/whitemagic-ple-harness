@@ -208,3 +208,109 @@ def test_deliverable_missing_empty_corrupt_and_over_drop(tmp_path: Path):
     absent = verify_deliverables(tmp_path)
     assert absent["passed"] is False
     assert any("schedule" in msg for msg in absent["blocking_errors"])
+
+
+G1_HEADER = "circuit_id,current_a,length_ft,circular_mils,voltage_v,ampacity_a,phases,vd_pct,conductor,n_ccc\n"
+
+
+def _pct(phases: int, current: float, length: float, cmil: float, volts: float, k_const: float) -> float:
+    return voltage_drop_percent(voltage_drop_volts(phases, current, length, cmil, k_const), volts)
+
+
+def test_infinite_and_bool_values_fail_g1(tmp_path: Path) -> None:
+    good = _pct(3, 100.0, 150.0, 105600.0, 480.0, K_COPPER_75C)
+    _write_schedule(tmp_path / "submission.zip", G1_HEADER + f"F1,100,150,inf,480,inf,3,{good:.6f},Cu,3\n")
+    result = verify_deliverables(tmp_path)
+    assert result["passed"] is False
+    assert any("finite" in item.lower() for item in result["blocking_errors"])
+
+    assert check_voltage_drop(3, 100.0, 150.0, float("inf"), 480.0).passed is False
+    assert check_duct_bank_ampacity(100.0, float("inf"), 75.0, 30.0, 3).passed is False
+    assert check_area_unit_trap(float("nan"), "cmil").passed is False
+    assert check_voltage_drop(True, 100.0, 150.0, 105600.0, 480.0).passed is False  # type: ignore[arg-type]
+
+
+def test_second_circuit_factor_two_and_aluminum_k_fail_g1(tmp_path: Path) -> None:
+    cmil = 105600.0
+    good = _pct(3, 100.0, 150.0, cmil, 480.0, K_COPPER_75C)
+    forged = _pct(1, 100.0, 150.0, cmil, 480.0, K_COPPER_75C)
+    _write_schedule(
+        tmp_path / "submission.zip",
+        G1_HEADER + f"F1,100,150,{cmil},480,150,3,{good:.8f},Cu,3\nF2,100,150,{cmil},480,150,3,{forged:.8f},Cu,3\n",
+    )
+    res_factor2 = verify_deliverables(tmp_path)
+    assert res_factor2["passed"] is False
+    assert any("sqrt(3)" in item or "multiplier" in item for item in res_factor2["blocking_errors"])
+
+    al_dir = tmp_path / "al_cu_k"
+    al_dir.mkdir()
+    cu_pct = _pct(3, 100.0, 900.0, cmil, 480.0, K_COPPER_75C)
+    _write_schedule(al_dir / "submission.zip", G1_HEADER + f"F1,100,900,{cmil},480,150,3,{cu_pct:.8f},Al,3\n")
+    res_al = verify_deliverables(al_dir)
+    assert res_al["passed"] is False
+
+
+def test_ln_voltage_base_metres_mm2_and_fractional_phases_fail_g1(tmp_path: Path) -> None:
+    cmil = 105600.0
+    pct_277 = _pct(3, 50.0, 100.0, cmil, 277.0, K_COPPER_75C)
+    _write_schedule(tmp_path / "submission.zip", G1_HEADER + f"F1,50,100,{cmil},277,150,3,{pct_277:.8f},Cu,3\n")
+    res_ln = verify_deliverables(tmp_path)
+    assert res_ln["passed"] is False
+    assert any("l-n" in item.lower() for item in res_ln["blocking_errors"])
+
+    extra_hdr = "circuit_id,current_a,length_ft,circular_mils,voltage_v,ampacity_a,phases,vd_pct,length_unit,area_unit\n"
+    pct_480 = _pct(3, 50.0, 100.0, cmil, 480.0, K_COPPER_75C)
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    _write_schedule(unit_dir / "submission.zip", extra_hdr + f"F1,50,100,53.49,480,150,3,{pct_480:.8f},m,mm2\n")
+    res_units = verify_deliverables(unit_dir)
+    assert res_units["passed"] is False
+    assert any("length_unit" in item for item in res_units["blocking_errors"])
+    assert any("mm^2" in item for item in res_units["blocking_errors"])
+
+    frac_dir = tmp_path / "frac"
+    frac_dir.mkdir()
+    _write_schedule(frac_dir / "submission.zip", G1_HEADER + f"F1,50,100,{cmil},480,150,3.9,{pct_480:.8f},Cu,3\n")
+    assert verify_deliverables(frac_dir)["passed"] is False
+
+
+def test_dual_path_zip_mismatch_and_corrupt_sidecar_json_g1(tmp_path: Path) -> None:
+    cmil = 105600.0
+    good = _pct(3, 100.0, 150.0, cmil, 480.0, K_COPPER_75C)
+    p1 = tmp_path / "submission.zip"
+    p2 = tmp_path / "output" / "submission.zip"
+    p2.parent.mkdir(parents=True)
+    _write_schedule(p1, G1_HEADER + f"F1,100,150,{cmil},480,150,3,{good:.8f},Cu,3\n")
+    _write_schedule(p2, G1_HEADER + f"F1,110,150,{cmil},480,150,3,{good:.8f},Cu,3\n")
+    res_dual = verify_deliverables(tmp_path)
+    assert res_dual["passed"] is False
+    assert any("differ" in item for item in res_dual["blocking_errors"])
+
+    sidecar_dir = tmp_path / "sidecar"
+    sidecar_dir.mkdir()
+    with zipfile.ZipFile(sidecar_dir / "submission.zip", "w") as zf:
+        zf.writestr("wire_schedule.csv", G1_HEADER + f"F1,100,150,{cmil},480,150,3,{good:.8f},Cu,3\n")
+        zf.writestr("notes.json", "{corrupt sidecar")
+    assert verify_deliverables(sidecar_dir)["passed"] is True
+
+
+def test_percent_drop_five_percent_and_derated_ampacity_equality_pass_g1(tmp_path: Path) -> None:
+    volts = 480.0
+    cmil = required_circular_mils(3, 100.0, 200.0, 0.05 * volts, K_COPPER_75C)
+    pct = _pct(3, 100.0, 200.0, cmil, volts, K_COPPER_75C)
+    assert math.isclose(pct, 5.0, rel_tol=0.0, abs_tol=1e-9)
+    _write_schedule(tmp_path / "submission.zip", G1_HEADER + f"F1,100,200,{cmil:.8f},{volts},100,3,{pct:.8f},Cu,3\n")
+    res_vd = verify_deliverables(tmp_path, final_message="combined drop at 5 percent")
+    assert res_vd["passed"] is True
+    assert res_vd["blocking_errors"] == []
+
+    amp_dir = tmp_path / "amp_eq"
+    amp_dir.mkdir()
+    pct_al = _pct(3, 100.0, 50.0, 105600.0, 480.0, K_ALUMINUM_75C)
+    _write_schedule(amp_dir / "submission.zip", G1_HEADER + f"F1,100,50,105600,480,125,3,{pct_al:.8f},Al,6\n")
+    res_amp = verify_deliverables(amp_dir)
+    assert res_amp["passed"] is True
+    assert res_amp["blocking_errors"] == []
+    amp = next(item for item in res_amp["checks"] if item["name"] == "duct_bank_ampacity")
+    assert math.isclose(amp["expected"], 100.0, rel_tol=0.0, abs_tol=1e-9)
+    assert amp["passed"] is True

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -89,42 +90,74 @@ class CheckResult:
         return asdict(self)
 
 
+def _finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError("non-finite JSON constant %r is not allowed" % token)
+
+
+_NEC_CITE = re.compile(r"\bNEC\b|\bNFPA\s*70\b|\bNational\s+Electrical\s+Code\b", re.IGNORECASE)
+_CALC_BASIS_KEYS = (
+    "phases",
+    "material",
+    "length_unit",
+    "current_a",
+    "one_way_length",
+    "circular_mils",
+    "source_voltage_v",
+    "circuit_role",
+    "awg",
+    "n_ccc",
+    "ambient_c",
+    "continuous_a",
+    "noncontinuous_a",
+)
+
+
 def _ccc_adjustment(n_ccc: int) -> float:
     """NEC current-carrying conductor adjustment, fraction of table ampacity."""
-    if n_ccc < 1:
+    if isinstance(n_ccc, bool) or not _finite_number(n_ccc) or not float(n_ccc).is_integer():
+        raise ValueError("n_ccc must be an integer >= 1")
+    n_val = int(n_ccc)
+    if n_val < 1:
         raise ValueError("n_ccc must be >= 1")
-    if n_ccc <= 3:
+    if n_val <= 3:
         return 1.0
-    if n_ccc <= 6:
+    if n_val <= 6:
         return 0.80
-    if n_ccc <= 9:
+    if n_val <= 9:
         return 0.70
-    if n_ccc <= 20:
+    if n_val <= 20:
         return 0.50
-    if n_ccc <= 30:
+    if n_val <= 30:
         return 0.45
-    if n_ccc <= 40:
+    if n_val <= 40:
         return 0.40
     return 0.35
 
 
 def _ambient_factor_90c(ambient_c: float) -> float:
     """90 C insulation correction from a 30 C ambient basis, upper edge of each bin."""
-    if ambient_c <= 30:
+    if not _finite_number(ambient_c):
+        raise ValueError("ambient_c must be a finite number")
+    amb = float(ambient_c)
+    if amb <= 30:
         return 1.00
-    if ambient_c <= 35:
+    if amb <= 35:
         return 0.96
-    if ambient_c <= 40:
+    if amb <= 40:
         return 0.91
-    if ambient_c <= 45:
+    if amb <= 45:
         return 0.87
-    if ambient_c <= 50:
+    if amb <= 50:
         return 0.82
-    if ambient_c <= 55:
+    if amb <= 55:
         return 0.76
-    if ambient_c <= 60:
+    if amb <= 60:
         return 0.71
-    if ambient_c <= 70:
+    if amb <= 70:
         return 0.58
     raise ValueError("ambient above 70 C is outside this correction table")
 
@@ -143,9 +176,11 @@ def voltage_drop_volts(
     number directly. length_unit 'm' converts with METERS_TO_FEET before the
     customary formula is applied.
     """
+    if not (_finite_number(current_a) and _finite_number(one_way_length) and _finite_number(circular_mils)):
+        raise ValueError("current, length, and circular mils must be finite numbers")
     if current_a < 0 or one_way_length < 0 or circular_mils <= 0:
         raise ValueError("current and length must be >= 0 and circular mils must be > 0")
-    if phases not in (1, 3):
+    if isinstance(phases, bool) or phases not in (1, 3):
         raise ValueError("phases must be 1 or 3")
     mat = material.lower().strip()
     if mat == "copper":
@@ -177,33 +212,43 @@ def check_branch_voltage_drop(
 ) -> CheckResult:
     """Pass when percent voltage drop does not exceed the branch limit."""
     name = "branch_voltage_drop"
+    limit = float(limit_percent) if _finite_number(limit_percent) else BRANCH_VD_LIMIT_PERCENT
+    if not _finite_number(limit_percent) or limit <= 0:
+        return CheckResult(name, False, "fatal", "voltage drop limit must be finite and positive", -1.0, BRANCH_VD_LIMIT_PERCENT)
     try:
         drop_v = voltage_drop_volts(
             current_a, one_way_length, circular_mils, phases, material, length_unit
         )
     except ValueError as exc:
-        return CheckResult(name, False, "fatal", str(exc), -1.0, float(limit_percent))
-    if source_voltage_v <= 0:
-        return CheckResult(name, False, "fatal", "source voltage must be positive", -1.0, float(limit_percent))
+        return CheckResult(name, False, "fatal", str(exc), -1.0, limit)
+    if not _finite_number(source_voltage_v) or float(source_voltage_v) <= 0:
+        return CheckResult(name, False, "fatal", "source voltage must be finite and positive", -1.0, limit)
     percent = drop_v / float(source_voltage_v) * 100.0
-    passed = percent <= float(limit_percent) + 1e-9
+    if not math.isfinite(percent):
+        return CheckResult(name, False, "fatal", "computed voltage drop is not finite", -1.0, limit)
+    passed = percent <= limit + 1e-9
     message = (
         "VD=%.4f V (%.4f%%) versus limit %.2f%% on %.1f V, %d-phase %s, unit %s."
-        % (drop_v, percent, limit_percent, source_voltage_v, phases, material, length_unit)
+        % (drop_v, percent, limit, float(source_voltage_v), phases, material, length_unit)
     )
-    return CheckResult(name, passed, "info" if passed else "fatal", message, percent, float(limit_percent))
+    return CheckResult(name, passed, "info" if passed else "fatal", message, percent, limit)
 
 
 def allowable_ampacity_cu(awg: int, n_ccc: int, ambient_c: float) -> float:
     """Allowable copper ampacity after 90 C derating and the 75 C termination cap."""
-    if awg not in AMPACITY_CU_90C or awg not in AMPACITY_CU_75C:
+    if isinstance(awg, bool) or not _finite_number(awg) or not float(awg).is_integer():
         raise ValueError("unsupported copper AWG")
-    derated_90 = AMPACITY_CU_90C[awg] * _ccc_adjustment(n_ccc) * _ambient_factor_90c(ambient_c)
-    return min(derated_90, float(AMPACITY_CU_75C[awg]))
+    awg_int = int(awg)
+    if awg_int not in AMPACITY_CU_90C or awg_int not in AMPACITY_CU_75C:
+        raise ValueError("unsupported copper AWG")
+    derated_90 = AMPACITY_CU_90C[awg_int] * _ccc_adjustment(n_ccc) * _ambient_factor_90c(ambient_c)
+    return min(derated_90, float(AMPACITY_CU_75C[awg_int]))
 
 
 def required_conductor_ampacity(continuous_a: float, noncontinuous_a: float = 0.0) -> float:
     """NEC continuous-load ampacity, amperes."""
+    if not (_finite_number(continuous_a) and _finite_number(noncontinuous_a)):
+        raise ValueError("loads must be finite numbers")
     if continuous_a < 0 or noncontinuous_a < 0:
         raise ValueError("loads must be non-negative")
     return CONTINUOUS_FACTOR * float(continuous_a) + float(noncontinuous_a)
@@ -226,7 +271,7 @@ def check_ampacity(
     passed = allowable + 1e-9 >= required
     message = (
         "allowable %.3f A versus required %.3f A for AWG %s, %s CCC, %.1f C ambient."
-        % (allowable, required, awg, n_ccc, ambient_c)
+        % (allowable, required, awg, n_ccc, float(ambient_c))
     )
     return CheckResult(name, passed, "info" if passed else "fatal", message, allowable, required)
 
@@ -238,15 +283,155 @@ def check_ocpd(continuous_a: float, noncontinuous_a: float, ocpd_a: float) -> Ch
         required = required_conductor_ampacity(continuous_a, noncontinuous_a)
     except ValueError as exc:
         return CheckResult(name, False, "fatal", str(exc), -1.0, -1.0)
-    is_standard = any(abs(float(ocpd_a) - float(rating)) < 1e-6 for rating in STANDARD_OCPD_A)
-    passed = is_standard and (float(ocpd_a) + 1e-9 >= required)
+    if not _finite_number(ocpd_a):
+        return CheckResult(name, False, "fatal", "OCPD rating must be a finite number.", -1.0, required)
+    ocpd_val = float(ocpd_a)
+    is_standard = any(abs(ocpd_val - float(rating)) < 1e-6 for rating in STANDARD_OCPD_A)
+    passed = is_standard and (ocpd_val + 1e-9 >= required)
     if not is_standard:
-        message = "OCPD %.3f A is not a standard rating; minimum required is %.3f A." % (ocpd_a, required)
+        message = "OCPD %.3f A is not a standard rating; minimum required is %.3f A." % (ocpd_val, required)
     elif not passed:
-        message = "OCPD %.3f A is below 125 percent continuous plus noncontinuous (%.3f A)." % (ocpd_a, required)
+        message = "OCPD %.3f A is below 125 percent continuous plus noncontinuous (%.3f A)." % (ocpd_val, required)
     else:
-        message = "OCPD %.3f A covers required %.3f A." % (ocpd_a, required)
-    return CheckResult(name, passed, "info" if passed else "fatal", message, float(ocpd_a), required)
+        message = "OCPD %.3f A covers required %.3f A." % (ocpd_val, required)
+    return CheckResult(name, passed, "info" if passed else "fatal", message, ocpd_val, required)
+
+
+def _basis_number(data: dict, key: str) -> float:
+    value = data.get(key)
+    if not _finite_number(value):
+        raise ValueError("calc basis field must be a finite number: %s" % key)
+    return float(value)
+
+
+def _basis_int(data: dict, key: str) -> int:
+    num = _basis_number(data, key)
+    if not num.is_integer():
+        raise ValueError("calc basis field must be an integer: %s" % key)
+    return int(num)
+
+
+def check_calc_record(data: dict) -> list[CheckResult]:
+    """Recompute VD, copper ampacity, and OCPD from the calc record when basis fields are present."""
+    results: list[CheckResult] = []
+    for key in ("voltage_drop_percent", "allowable_ampacity_a", "ocpd_a"):
+        value = data.get(key)
+        ok = _finite_number(value) and float(value) > 0.0
+        results.append(
+            CheckResult(
+                "calc_%s" % key,
+                ok,
+                "info" if ok else "fatal",
+                key,
+                float(value) if ok else 0.0,
+                1.0,
+            )
+        )
+        if not ok:
+            return results
+
+    has_basis = any(key in data for key in _CALC_BASIS_KEYS)
+    if not has_basis:
+        reported_vd = float(data["voltage_drop_percent"])
+        vd_limit_ok = reported_vd <= TOTAL_VD_LIMIT_PERCENT + 1e-9
+        results.append(
+            CheckResult(
+                "calc_voltage_drop_limit",
+                vd_limit_ok,
+                "info" if vd_limit_ok else "fatal",
+                "reported voltage drop must not exceed 5 percent total limit",
+                reported_vd,
+                TOTAL_VD_LIMIT_PERCENT,
+            )
+        )
+        ocpd_val = float(data["ocpd_a"])
+        is_standard = any(abs(ocpd_val - float(rating)) < 1e-6 for rating in STANDARD_OCPD_A)
+        results.append(
+            CheckResult(
+                "calc_ocpd_standard",
+                is_standard,
+                "info" if is_standard else "fatal",
+                "OCPD rating %.3f A must be a standard NEC 240.6(A) rating" % ocpd_val,
+                ocpd_val,
+                float(STANDARD_OCPD_A[0]),
+            )
+        )
+        return results
+
+    try:
+        phases = _basis_int(data, "phases")
+        material = str(data.get("material") or "").lower().strip()
+        length_unit = str(data.get("length_unit") or "").lower().strip()
+        role = str(data.get("circuit_role") or "").lower().strip()
+        if role not in ("branch", "feeder"):
+            raise ValueError("circuit_role must be branch or feeder")
+        current_a = _basis_number(data, "current_a")
+        one_way = _basis_number(data, "one_way_length")
+        cmil = _basis_number(data, "circular_mils")
+        volts = _basis_number(data, "source_voltage_v")
+        continuous_a = _basis_number(data, "continuous_a")
+        noncontinuous_a = _basis_number(data, "noncontinuous_a")
+        if volts <= 0.0:
+            raise ValueError("source voltage must be positive")
+        drop_v = voltage_drop_volts(current_a, one_way, cmil, phases, material, length_unit)
+        percent = drop_v / volts * 100.0
+        required_a = required_conductor_ampacity(continuous_a, noncontinuous_a)
+        if material == "copper":
+            awg = _basis_int(data, "awg")
+            n_ccc = _basis_int(data, "n_ccc")
+            ambient_c = _basis_number(data, "ambient_c")
+    except ValueError as exc:
+        results.append(CheckResult("calc_basis", False, "fatal", str(exc), -1.0, 1.0))
+        return results
+
+    reported = float(data["voltage_drop_percent"])
+    vd_match = math.isfinite(percent) and abs(reported - percent) <= max(0.02, 1e-3 * abs(percent))
+    limit = BRANCH_VD_LIMIT_PERCENT if role == "branch" else TOTAL_VD_LIMIT_PERCENT
+    vd_ok = vd_match and percent <= limit + 1e-9 and reported <= limit + 1e-9
+    results.append(
+        CheckResult(
+            "calc_voltage_drop_formula",
+            vd_ok,
+            "info" if vd_ok else "fatal",
+            "reported %%VD must match phase_factor*K*I*L/cmil on the stated base and stay within the %s limit" % role,
+            reported,
+            percent,
+        )
+    )
+
+    allowable_reported = float(data["allowable_ampacity_a"])
+    if material == "copper":
+        try:
+            allowable = allowable_ampacity_cu(awg, n_ccc, ambient_c)
+        except ValueError as exc:
+            results.append(CheckResult("calc_ampacity_formula", False, "fatal", str(exc), -1.0, required_a))
+        else:
+            amp_ok = abs(allowable_reported - allowable) <= 0.05 and allowable + 1e-9 >= required_a
+            results.append(
+                CheckResult(
+                    "calc_ampacity_formula",
+                    amp_ok,
+                    "info" if amp_ok else "fatal",
+                    "allowable ampacity must match the 90 C derate capped at the 75 C column",
+                    allowable_reported,
+                    allowable,
+                )
+            )
+    else:
+        amp_ok = allowable_reported + 1e-9 >= required_a
+        results.append(
+            CheckResult(
+                "calc_ampacity_formula",
+                amp_ok,
+                "info" if amp_ok else "fatal",
+                "aluminum allowable ampacity must cover 125 percent continuous plus noncontinuous",
+                allowable_reported,
+                required_a,
+            )
+        )
+
+    results.append(check_ocpd(continuous_a, noncontinuous_a, float(data["ocpd_a"])))
+    return results
 
 
 def _resolve_deliverable(root: Path, deliverable: str) -> Path:
@@ -303,45 +488,42 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                     ).to_dict()
                 )
                 interior = archive.read("specs/26_20_00_interior_distribution.txt").decode("utf-8")
-                cites = ("NFPA 70" in interior) or ("NEC" in interior)
+                cites = _NEC_CITE.search(interior) is not None
                 checks.append(
                     CheckResult(
                         "spec_cites_nec",
                         cites,
                         "info" if cites else "fatal",
-                        "interior spec cites NFPA 70 or NEC",
+                        "interior spec cites NFPA 70, NEC, or National Electrical Code",
                         1.0 if cites else 0.0,
                         1.0,
                     ).to_dict()
                 )
                 if not cites:
-                    blocking.append("26 20 00 does not cite NFPA 70 or NEC")
+                    blocking.append("26 20 00 does not cite NFPA 70, NEC, or National Electrical Code")
                 raw = archive.read("calcs/electrical_calcs.json").decode("utf-8")
                 try:
-                    data = json.loads(raw)
-                except json.JSONDecodeError:
-                    blocking.append("electrical_calcs.json is not valid JSON")
+                    data = json.loads(raw, parse_constant=_reject_nonfinite_json_constant)
+                except (json.JSONDecodeError, ValueError):
+                    blocking.append("electrical_calcs.json is not valid finite JSON")
                     checks.append(CheckResult("calc_json", False, "fatal", "invalid json", 0.0, 1.0).to_dict())
                     continue
                 if not isinstance(data, dict):
                     blocking.append("electrical_calcs.json must be an object")
                     checks.append(CheckResult("calc_json", False, "fatal", "json object required", 0.0, 1.0).to_dict())
                     continue
-                for key in ("voltage_drop_percent", "allowable_ampacity_a", "ocpd_a"):
-                    value = data.get(key)
-                    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and float(value) > 0.0
-                    checks.append(
-                        CheckResult(
-                            "calc_%s" % key,
-                            ok,
-                            "info" if ok else "fatal",
-                            key,
-                            float(value) if ok else 0.0,
-                            1.0,
-                        ).to_dict()
-                    )
-                    if not ok:
-                        blocking.append("calc field missing or non-positive: %s" % key)
+                presence_names = {
+                    "calc_voltage_drop_percent",
+                    "calc_allowable_ampacity_a",
+                    "calc_ocpd_a",
+                }
+                for item in check_calc_record(data):
+                    checks.append(item.to_dict())
+                    if not item.passed:
+                        if item.name in presence_names:
+                            blocking.append("calc field missing or non-finite or non-positive: %s" % item.message)
+                        else:
+                            blocking.append(item.message)
                 for member in REQUIRED_ZIP_MEMBERS:
                     if not member.endswith(".txt"):
                         continue
@@ -359,7 +541,10 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                     )
                     if not ok:
                         blocking.append("section too short: %s" % member)
-        except zipfile.BadZipFile:
+        except UnicodeDecodeError:
+            blocking.append("zip member is not utf-8 text")
+            checks.append(CheckResult("zip_text_encoding", False, "fatal", "utf-8 required", 0.0, 1.0).to_dict())
+        except (zipfile.BadZipFile, OSError):
             blocking.append("bad zip file")
             checks.append(CheckResult("zip_integrity", False, "fatal", "BadZipFile", 0.0, 1.0).to_dict())
     if final_message.strip():

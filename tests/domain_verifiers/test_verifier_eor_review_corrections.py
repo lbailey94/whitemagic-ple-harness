@@ -313,3 +313,155 @@ def test_verify_single_package_fails(tmp_path):
     report = verify_deliverables(tmp_path)
     assert report['passed'] is False
     assert any(item['name'] == 'two_bid_packages' and item['passed'] is False for item in report['checks'])
+
+
+def _twin(root):
+    return root / 'filesystem' / 'filesystem' / 'dc_structural__eor_revision__blind' / 'output' / 'submission.zip'
+
+
+def _eor_payload_with_calcs(reported_factor_on_live: float) -> dict:
+    dead, live, roof = 100.0, 40.0, 20.0
+    reported = 1.2 * dead + reported_factor_on_live * live + 0.5 * roof
+    calc = {
+        'id': 'lrfd_gravity',
+        'D_kip': dead,
+        'L_kip': live,
+        'Lr_kip': roof,
+        'reported_U_kip': reported,
+    }
+    return {
+        'eor_seal': True,
+        'packages': [
+            {
+                'package_id': 'BP-STRUCT-01',
+                'calcs': [calc],
+                'corrections': [{'item': 1, 'sheet': 'S-201', 'comment': 'Gravity combo item 1.'}],
+            },
+            {
+                'package_id': 'BP-STRUCT-02',
+                'calcs': [dict(calc)],
+                'corrections': [{'item': 1.0, 'sheet': 'S-301', 'comment': 'Matching combo item 1.'}],
+            },
+        ],
+    }
+
+
+def test_nonfinite_inputs_rejected_by_eor_helpers():
+    inf = float('inf')
+    nan = float('nan')
+    with pytest.raises(ValueError):
+        factored_gravity_demand_kip(inf, 10.0, 0.0)
+    with pytest.raises(ValueError):
+        diaphragm_chord_force_kip(0.5, nan, 30.0)
+    with pytest.raises(ValueError):
+        phi_mn_kip_ft(inf, 120.0)
+    with pytest.raises(ValueError):
+        aci_phi_mn_kip_ft(12.0, nan, 1.32, 60.0, 4.0)
+    with pytest.raises(ValueError):
+        bolt_shear_capacity_kip(0.75, True, 1, 54.0)  # type: ignore[arg-type]
+
+    assert check_lrfd_gravity_combination(100.0, 40.0, inf, 20.0).passed is False
+    assert check_diaphragm_chord_force(0.5, 60.0, 30.0, nan).passed is False
+    assert check_reported_flexural_strength(50.0, 120.0, inf, 'kip-ft').passed is False
+
+
+def test_drift_and_shear_reported_ratio_traps():
+    # Unamplified elastic drift ratio delta_xe/h_sx = 1/180 = 0.00556 vs amplified 5*1/(1.5*180) = 0.0185
+    unamplified = check_seismic_story_drift(1.0, 180.0, 5.0, 1.5, 'IV', reported_ratio=1.0 / 180.0)
+    assert unamplified.passed is False
+    assert 'amplified' in unamplified.message.lower()
+
+    wrong_v = check_diaphragm_unit_shear(90.0, 30.0, 3.5, reported_v_kip_per_ft=90.0 / 360.0)
+    assert wrong_v.passed is False
+    assert 'V/d' in wrong_v.message
+
+
+def test_verify_rejects_wrong_lrfd_comment_digit_stub_and_nonfinite(tmp_path):
+    bad_lrfd = _two_packages()
+    bad_lrfd['packages'][0]['corrections'][0]['comment'] = 'Use 1.2D+1.0L for gravity beam check.'
+    _write(_primary(tmp_path), bad_lrfd)
+    r_lrfd = verify_deliverables(tmp_path)
+    assert r_lrfd['passed'] is False
+    assert any(c['name'] == 'lrfd_gravity_combination' and c['passed'] is False for c in r_lrfd['checks'])
+
+    stub_dir = tmp_path / 'stub_case'
+    stub = _two_packages()
+    stub['packages'][0]['corrections'][0]['comment'] = 'item 1'
+    _write(_primary(stub_dir), stub)
+    r_stub = verify_deliverables(stub_dir)
+    assert r_stub['passed'] is False
+    assert any(c['name'] == 'correction_numbers_in_text' and c['passed'] is False for c in r_stub['checks'])
+
+    inf_dir = tmp_path / 'inf_case'
+    inf_zip = _primary(inf_dir)
+    inf_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(inf_zip, 'w') as zf:
+        zf.writestr(
+            'eor_corrections.json',
+            '{"eor_seal": true, "packages": [{"package_id": "BP-1", "corrections": [{"item": NaN, "sheet": "S1", "comment": "10 kip"}]}]}',
+        )
+    r_inf = verify_deliverables(inf_dir)
+    assert r_inf['passed'] is False
+    assert any(c['name'] == 'corrections_json' and c['passed'] is False for c in r_inf['checks'])
+
+
+def test_verify_lrfd_calcs_at_1_0_is_g0_and_1_6_passes(tmp_path):
+    bad_dir = tmp_path / 'bad_lrfd'
+    _write(_primary(bad_dir), _eor_payload_with_calcs(1.0))
+    bad_report = verify_deliverables(bad_dir)
+    assert bad_report['passed'] is False
+    assert any(c['name'] == 'lrfd_gravity_combination' and c['passed'] is False for c in bad_report['checks'])
+
+    ok_dir = tmp_path / 'ok_lrfd'
+    payload = _eor_payload_with_calcs(1.6)
+    assert payload['packages'][0]['calcs'][0]['reported_U_kip'] == pytest.approx(
+        factored_gravity_demand_kip(100.0, 40.0, 20.0),
+    )
+    _write(_primary(ok_dir), payload)
+    ok_report = verify_deliverables(ok_dir)
+    assert ok_report['passed'] is True
+    assert ok_report['blocking_errors'] == []
+
+
+def test_verify_dual_path_parity_and_nested_member(tmp_path):
+    div_dir = tmp_path / 'divergent'
+    _write(_primary(div_dir), _eor_payload_with_calcs(1.6))
+    _write(_twin(div_dir), _eor_payload_with_calcs(1.0))
+    div_report = verify_deliverables(div_dir)
+    assert div_report['passed'] is False
+    assert any(c['name'] == 'dual_path_parity' and c['passed'] is False for c in div_report['checks'])
+
+    same_dir = tmp_path / 'identical'
+    payload = _eor_payload_with_calcs(1.6)
+    _write(_primary(same_dir), payload)
+    _write(_twin(same_dir), payload)
+    same_report = verify_deliverables(same_dir)
+    assert same_report['passed'] is True
+    assert any(c['name'] == 'dual_path_parity' and c['passed'] is True for c in same_report['checks'])
+
+    nested_dir = tmp_path / 'nested'
+    nested_zip = _primary(nested_dir)
+    nested_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(nested_zip, 'w') as zf:
+        zf.writestr('output/eor_corrections.json', json.dumps(payload))
+    nested_report = verify_deliverables(nested_dir)
+    assert nested_report['passed'] is True
+
+
+def test_verify_invalid_calc_inputs_fail_cleanly_without_crashing(tmp_path):
+    payload = _eor_payload_with_calcs(1.6)
+    payload['packages'][0]['calcs'][0]['D_kip'] = -10.0
+    payload['packages'][1]['calcs'].append({
+        'id': 'aci_rectangular_flexure',
+        'b_in': 12.0,
+        'd_in': 16.0,
+        'As_in2': 6.0,
+        'fy_ksi': 60.0,
+        'fc_ksi': 4.0,
+        'Mu_kipft': 100.0,
+    })
+    _write(_primary(tmp_path), payload)
+    report = verify_deliverables(tmp_path)
+    assert report['passed'] is False
+    assert any(c['name'] == 'lrfd_gravity' and c['passed'] is False for c in report['checks'])
+    assert any(c['name'] == 'aci_rectangular_flexure' and c['passed'] is False for c in report['checks'])

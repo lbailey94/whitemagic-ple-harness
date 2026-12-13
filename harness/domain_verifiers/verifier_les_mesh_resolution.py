@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -68,6 +69,7 @@ TASK_SPEC: dict[str, Any] = {
         'Vertical domain shorter than the Heskestad mean flame height L = -1.02*D + 0.235*Q**(2/5) (metres, Q in kW), so the flame intersects a boundary.',
         'Empty or corrupt deliverable archive, or app/output JSON whose D_star_m/dx_m does not match the reported D_star_over_dx.',
         'D*/dx computed from a coarse far-field cell instead of the fire-region cell that spans the plume.',
+        'Non-finite mesh numbers, or q_unit other than kW, accepted as a fire-mesh basis.',
     ],
 }
 
@@ -86,6 +88,8 @@ class CheckResult:
 
 
 def _finite(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -153,13 +157,13 @@ def check_characteristic_fire_diameter(
             heat,
             'Q in kW',
         )
-    if temperature < 250.0 or temperature > 400.0:
+    if temperature < 220.0 or temperature > 400.0:
         return _fail(
             name,
             'FATAL',
             'Ambient temperature must be absolute kelvin, not Celsius (use about 293.15 K, not 20).',
             temperature,
-            '250 K to 400 K ambient',
+            '220 K to 400 K ambient',
         )
     if cp < 0.7 or cp > 1.3:
         return _fail(
@@ -228,7 +232,7 @@ def check_mesh_resolution_ratio(D_star_m: float, dx_fire_m: float) -> CheckResul
         )
     ratio = d_star / dx
     expected = '>= 4 floor, >= 10 engineering target, >= 16 near-field preference'
-    if ratio < 4.0:
+    if ratio < 4.0 - 1.0e-9:
         return _fail(
             name,
             'FATAL',
@@ -236,7 +240,7 @@ def check_mesh_resolution_ratio(D_star_m: float, dx_fire_m: float) -> CheckResul
             ratio,
             expected,
         )
-    if ratio < 10.0:
+    if ratio < 10.0 - 1.0e-9:
         return CheckResult(
             name,
             True,
@@ -245,7 +249,7 @@ def check_mesh_resolution_ratio(D_star_m: float, dx_fire_m: float) -> CheckResul
             ratio,
             '>= 10 engineering target',
         )
-    if ratio < 16.0:
+    if ratio < 16.0 - 1.0e-9:
         return CheckResult(
             name,
             True,
@@ -475,20 +479,107 @@ def _loose_has_payload(root: Path, prefix: str) -> bool:
     return False
 
 
+class _NonFiniteJsonError(ValueError):
+    pass
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise _NonFiniteJsonError('Non-finite JSON constant ' + repr(token) + ' is not allowed.')
+
+
+def _mesh_like(data: dict[str, Any]) -> bool:
+    return any(
+        key in data
+        for key in ('Q_kW', 'q_unit', 'rho_kg_m3', 'cp_kJ_kgK', 'T_inf_K', 'g_m_s2', 'D_star_m', 'dx_m', 'D_star_over_dx')
+    )
+
+
+def _require_finite_field(data: dict[str, Any], key: str, name: str, *, positive: bool = True) -> tuple[float | None, CheckResult | None]:
+    if key not in data:
+        return None, _fail(name, 'FATAL', 'Mesh basis is missing key ' + key + '.', None, key)
+    number = _finite(data[key])
+    if number is None:
+        return None, _fail(name, 'FATAL', 'Mesh basis key ' + key + ' must be a finite number.', None, key)
+    if positive and number <= 0.0:
+        return None, _fail(name, 'FATAL', 'Mesh basis key ' + key + ' must be positive.', number, '> 0')
+    return number, None
+
+
 def _evaluate_mesh_document(data: dict[str, Any]) -> CheckResult:
     name = 'mesh_resolution_numbers'
     keys = ('Q_kW', 'D_star_m', 'dx_m', 'D_star_over_dx')
     values: dict[str, float] = {}
     for key in keys:
-        if key not in data:
-            return _fail(name, 'FATAL', 'Mesh basis is missing key ' + key + '.', None, key)
-        raw = data[key]
-        number = _finite(raw)
-        if isinstance(raw, bool) or number is None:
-            return _fail(name, 'FATAL', 'Mesh basis key ' + key + ' must be a finite number.', None, key)
-        if number <= 0.0:
-            return _fail(name, 'FATAL', 'Mesh basis key ' + key + ' must be positive.', number, '> 0')
+        number, err = _require_finite_field(data, key, name, positive=True)
+        if err is not None:
+            return err
+        assert number is not None
         values[key] = number
+
+    if 'q_unit' in data:
+        raw_unit = data['q_unit']
+        q_unit = raw_unit.strip().lower().replace(' ', '') if isinstance(raw_unit, str) else ''
+        if q_unit not in {'kw', 'kj/s'}:
+            return _fail(name, 'FATAL', 'Heat-release unit must be kW.', str(raw_unit), 'kW')
+
+    if values['Q_kW'] > 1.0e7:
+        return _fail(
+            name,
+            'FATAL',
+            'Q_kW exceeds 1e7 kW; watts may have been passed as kilowatts.',
+            values['Q_kW'],
+            'Q in kW',
+        )
+
+    si_keys = ('rho_kg_m3', 'cp_kJ_kgK', 'T_inf_K', 'g_m_s2')
+    if any(k in data for k in si_keys):
+        si_vals: dict[str, float] = {
+            'rho_kg_m3': 1.2,
+            'cp_kJ_kgK': 1.0,
+            'T_inf_K': 293.15,
+            'g_m_s2': 9.81,
+        }
+        for skey in si_keys:
+            if skey in data:
+                sval, err = _require_finite_field(data, skey, name, positive=True)
+                if err is not None:
+                    return err
+                assert sval is not None
+                si_vals[skey] = sval
+        diameter = check_characteristic_fire_diameter(
+            values['Q_kW'],
+            si_vals['rho_kg_m3'],
+            si_vals['cp_kJ_kgK'],
+            si_vals['T_inf_K'],
+            si_vals['g_m_s2'],
+        )
+        if not diameter.passed:
+            return diameter
+        calc_d = float(diameter.measured)
+        if abs(values['D_star_m'] - calc_d) > max(1.0e-6, 1.0e-3 * abs(calc_d)):
+            return _fail(
+                name,
+                'FATAL',
+                'D_star_m does not match D* = (Q/(rho*cp*T*sqrt(g)))**(2/5) with the submitted SI inputs.',
+                values['D_star_m'],
+                calc_d,
+            )
+    else:
+        d_min = (values['Q_kW'] / (1.6 * 1.3 * 400.0 * math.sqrt(10.1))) ** (2.0 / 5.0)
+        d_max = (values['Q_kW'] / (0.7 * 0.7 * 220.0 * math.sqrt(9.4))) ** (2.0 / 5.0)
+        if values['D_star_m'] < d_min * (1.0 - 1.0e-3) or values['D_star_m'] > d_max * (1.0 + 1.0e-3):
+            return _fail(
+                name,
+                'FATAL',
+                'D_star_m is outside the physical SI D* band for the stated Q_kW; check kelvin, kJ/(kg*K), kW, m/s^2, and 2/5 exponent.',
+                values['D_star_m'],
+                f'{d_min:.4g} to {d_max:.4g} m',
+            )
+
+    resolution = check_mesh_resolution_ratio(values['D_star_m'], values['dx_m'])
+    if not resolution.passed:
+        return resolution
+
     calc = values['D_star_m'] / values['dx_m']
     reported = values['D_star_over_dx']
     tolerance = max(1.0e-6, 1.0e-3 * abs(calc))
@@ -500,11 +591,62 @@ def _evaluate_mesh_document(data: dict[str, Any]) -> CheckResult:
             reported,
             calc,
         )
+
+    if any(k in data for k in ('dy_m', 'dz_m')):
+        dy_val, err = _require_finite_field(data, 'dy_m', name, positive=True)
+        if err is not None:
+            return err
+        dz_val, err = _require_finite_field(data, 'dz_m', name, positive=True)
+        if err is not None:
+            return err
+        assert dy_val is not None and dz_val is not None
+        aspect = check_cell_aspect_ratio(values['dx_m'], dy_val, dz_val)
+        if not aspect.passed:
+            return aspect
+
+    if any(k in data for k in ('u_max_m_s', 'dt_s')):
+        u_val, err = _require_finite_field(data, 'u_max_m_s', name, positive=False)
+        if err is not None:
+            return err
+        dt_val, err = _require_finite_field(data, 'dt_s', name, positive=True)
+        if err is not None:
+            return err
+        assert u_val is not None and dt_val is not None
+        if u_val < 0.0:
+            return _fail(name, 'FATAL', 'u_max_m_s must be zero or positive.', u_val, '>= 0 m/s')
+        cfl = check_advective_cfl(u_val, dt_val, values['dx_m'])
+        if not cfl.passed:
+            return cfl
+
+    if any(k in data for k in ('nx', 'ny', 'nz')):
+        n_vals: list[float] = []
+        for nkey in ('nx', 'ny', 'nz'):
+            n_val, err = _require_finite_field(data, nkey, name, positive=True)
+            if err is not None:
+                return err
+            assert n_val is not None
+            n_vals.append(n_val)
+        fft = check_fft_poisson_cell_counts(n_vals[0], n_vals[1], n_vals[2])
+        if not fft.passed:
+            return fft
+
+    if any(k in data for k in ('D_burner_m', 'z_domain_m')):
+        d_b, err = _require_finite_field(data, 'D_burner_m', name, positive=True)
+        if err is not None:
+            return err
+        z_dom, err = _require_finite_field(data, 'z_domain_m', name, positive=True)
+        if err is not None:
+            return err
+        assert d_b is not None and z_dom is not None
+        hesk = check_heskestad_domain_height(values['Q_kW'], d_b, z_dom)
+        if not hesk.passed:
+            return hesk
+
     return CheckResult(
         name,
         True,
         'INFO',
-        'Mesh basis numbers are present and algebraically consistent.',
+        'Mesh basis numbers are present and consistent with the SI LES checks.',
         reported,
         calc,
     )
@@ -524,7 +666,7 @@ def _mesh_numbers_check(
             try:
                 blobs.append((str(path), path.read_text(encoding='utf-8')))
             except (OSError, UnicodeError):
-                blobs.append((str(path), ''))
+                return _fail(name, 'FATAL', 'Unreadable JSON mesh basis in app/output.', str(path), 'UTF-8 JSON object')
     for zp, infos in zip_reports:
         try:
             with zipfile.ZipFile(zp) as archive:
@@ -539,10 +681,10 @@ def _mesh_numbers_check(
                     try:
                         text = archive.read(info).decode('utf-8')
                     except UnicodeError:
-                        text = ''
+                        return _fail(name, 'FATAL', 'Unreadable JSON mesh basis in app/output.', member, 'UTF-8 JSON object')
                     blobs.append((zp.name + ':' + member, text))
         except (zipfile.BadZipFile, OSError):
-            continue
+            return _fail(name, 'FATAL', 'Unreadable archive while checking app/output mesh JSON.', zp.name, 'readable zip')
     if not blobs:
         return _fail(
             name,
@@ -551,21 +693,34 @@ def _mesh_numbers_check(
             None,
             'consistent positive mesh numbers',
         )
-    last = _fail(name, 'FATAL', 'Corrupt JSON mesh basis in app/output.', None, 'JSON object')
+    passed_docs: list[CheckResult] = []
     for label, text in blobs:
         try:
-            data = json.loads(text)
+            data = json.loads(text, parse_constant=_reject_nonfinite_json_constant)
+        except _NonFiniteJsonError:
+            return _fail(name, 'FATAL', 'Non-finite JSON constant in app/output mesh basis.', label, 'finite JSON numbers')
         except json.JSONDecodeError:
-            last = _fail(name, 'FATAL', 'Corrupt JSON mesh basis in app/output.', label, 'JSON object')
-            continue
+            return _fail(name, 'FATAL', 'Corrupt JSON mesh basis in app/output.', label, 'JSON object')
         if not isinstance(data, dict):
-            last = _fail(name, 'FATAL', 'Corrupt JSON mesh basis in app/output.', label, 'JSON object')
+            return _fail(name, 'FATAL', 'Corrupt JSON mesh basis in app/output.', label, 'JSON object')
+        if not _mesh_like(data):
             continue
         evaluated = _evaluate_mesh_document(data)
-        if evaluated.passed:
+        if not evaluated.passed:
             return evaluated
-        last = evaluated
-    return last
+        passed_docs.append(evaluated)
+    if not passed_docs:
+        return _fail(
+            name,
+            'FATAL',
+            'app/output is missing a JSON mesh basis with Q_kW, D_star_m, dx_m, and D_star_over_dx.',
+            None,
+            'consistent positive mesh numbers',
+        )
+    ratios = [float(item.measured) for item in passed_docs]
+    if max(ratios) - min(ratios) > max(1.0e-6, 1.0e-3 * max(abs(item) for item in ratios)):
+        return _fail(name, 'FATAL', 'app/output mesh JSON files disagree on D_star_over_dx.', max(ratios), min(ratios))
+    return passed_docs[0]
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[str, Any]:
@@ -666,14 +821,19 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
     checks.append(_mesh_numbers_check(root, zip_reports))
 
     message = '' if final_message is None else str(final_message)
-    if message.strip() == '' or not any(ch.isdigit() for ch in message):
+    mesh_check = checks[-1]
+    digits_ok = message.strip() != '' and any(ch.isdigit() for ch in message)
+    parity_ok = True
+    if mesh_check.passed and isinstance(mesh_check.measured, (int, float)):
+        parity_ok = _message_mentions_value(message, float(mesh_check.measured))
+    if not digits_ok or not parity_ok:
         checks.append(
             _fail(
                 'final_message',
                 'FATAL',
-                'final_message must include a quantitative mesh conclusion (a number).',
+                'final_message must include the reported D*/dx.' if digits_ok else 'final_message must include a quantitative mesh conclusion (a number).',
                 message.strip(),
-                'non-empty quantitative final_message',
+                'non-empty quantitative final_message matching reported D*/dx',
             )
         )
     else:
@@ -688,3 +848,21 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
             )
         )
     return _finish(checks)
+
+
+_NUMERIC_TOKEN_RE = re.compile(
+    r'(?<![A-Za-z0-9_.+-])[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?'
+)
+
+
+def _message_mentions_value(message: str, target: float) -> bool:
+    cleaned = re.sub(r'(?<=\d),(?=\d)', '', message)
+    span = max(1.0e-6, 1.0e-3 * abs(target))
+    for match in _NUMERIC_TOKEN_RE.finditer(cleaned):
+        try:
+            value = float(match.group(0))
+        except ValueError:
+            continue
+        if math.isfinite(value) and abs(value - target) <= span:
+            return True
+    return False

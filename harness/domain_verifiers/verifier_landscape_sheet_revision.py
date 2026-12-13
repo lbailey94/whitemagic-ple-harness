@@ -159,6 +159,10 @@ def _result(name: str, passed: bool, message: str, measured: Optional[float], ex
     )
 
 
+def _is_finite(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def _norm_unit(unit: str) -> str:
     return unit.strip().lower().replace(' ', '').replace('_', '').replace('.', '').replace('^', '')
 
@@ -167,8 +171,8 @@ def _proctor_family(reference: str) -> str:
     if not isinstance(reference, str) or not reference.strip():
         return 'unknown'
     token = reference.upper().replace(' ', '').replace('_', '').replace('-', '')
-    modified = ('D1557' in token) or ('MODIFIED' in token)
-    standard = ('D698' in token) or ('STANDARD' in token)
+    modified = ('D1557' in token) or ('MODIFIEDPROCTOR' in token)
+    standard = ('D698' in token) or ('STANDARDPROCTOR' in token)
     if modified and standard:
         return 'ambiguous'
     if modified:
@@ -180,13 +184,15 @@ def _proctor_family(reference: str) -> str:
 
 def crown_area_ft2(span_ft: float, span_kind: str = 'diameter') -> float:
     """Crown projection area in ft2. span_kind is diameter (default) or radius, in feet."""
-    if span_ft <= 0:
+    if not _is_finite(span_ft) or span_ft <= 0:
         raise ValueError('crown span must be positive feet')
+    if not isinstance(span_kind, str):
+        raise ValueError('span_kind must be diameter or radius')
     kind = span_kind.strip().lower()
     if kind == 'diameter':
-        radius = span_ft / 2.0
+        radius = float(span_ft) / 2.0
     elif kind == 'radius':
-        radius = span_ft
+        radius = float(span_ft)
     else:
         raise ValueError('span_kind must be diameter or radius')
     return math.pi * radius * radius
@@ -194,19 +200,21 @@ def crown_area_ft2(span_ft: float, span_kind: str = 'diameter') -> float:
 
 def required_soil_volume_ft3(crown_diameter_ft: float, factor_ft3_per_ft2: float = SOIL_FT3_PER_FT2) -> float:
     """Required rooting soil in ft3. crown_diameter_ft is a diameter, not a radius."""
-    if crown_diameter_ft <= 0:
+    if not _is_finite(crown_diameter_ft) or crown_diameter_ft <= 0:
         raise ValueError('crown_diameter_ft must be a positive diameter in feet')
-    if factor_ft3_per_ft2 <= 0:
+    if not _is_finite(factor_ft3_per_ft2) or factor_ft3_per_ft2 <= 0:
         raise ValueError('soil volume factor must be positive')
-    return factor_ft3_per_ft2 * crown_area_ft2(crown_diameter_ft, 'diameter')
+    return float(factor_ft3_per_ft2) * crown_area_ft2(crown_diameter_ft, 'diameter')
 
 
 def convert_volume_to_ft3(value: float, unit: str) -> float:
     """Convert a soil volume to cubic feet. 1 cy = 27 ft3. 1 m3 = (1/0.3048)^3 ft3."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError('soil volume must be numeric')
+    if not _is_finite(value):
+        raise ValueError('soil volume must be finite numeric')
     if value < 0:
         raise ValueError('soil volume cannot be negative')
+    if not isinstance(unit, str):
+        raise ValueError('unsupported soil volume unit: ' + str(unit))
     key = _norm_unit(unit)
     if key not in _VOLUME_FACTORS:
         raise ValueError('unsupported soil volume unit: ' + str(unit))
@@ -232,6 +240,10 @@ def check_soil_volume(
         'at %.1f ft3 per ft2 of crown area using diameter.'
         % (per_tree, required, factor_ft3_per_ft2)
     )
+    four = 4.0 * required
+    if four > 0.0 and abs(per_tree - four) / four <= CY_MISLABEL_REL_TOL:
+        passed = False
+        message = 'Soil volume matches crown area computed with diameter read as radius (4x).'
     return _result('urban_soil_volume', passed, message, per_tree, required)
 
 
@@ -241,35 +253,51 @@ def detect_cubic_yard_mislabel(
     unit: str = 'ft3',
     trees_sharing: int = 1,
 ) -> CheckResult:
-    """Flag a ft3 label whose value matches the required volume only if read as cubic yards."""
+    """Flag a ft3 label whose value matches the required volume only if read as cubic yards, or non-ft3 label carrying a ft3 value."""
     if isinstance(trees_sharing, bool) or not isinstance(trees_sharing, int) or trees_sharing < 1:
         raise ValueError('trees_sharing must be an integer >= 1')
-    if isinstance(reported_volume, bool) or not isinstance(reported_volume, (int, float)):
-        raise ValueError('soil volume must be numeric')
+    if not _is_finite(reported_volume):
+        raise ValueError('soil volume must be finite numeric')
+    if not isinstance(unit, str):
+        raise ValueError('unsupported soil volume unit: ' + str(unit))
     key = _norm_unit(unit)
     if key not in _VOLUME_FACTORS:
         raise ValueError('unsupported soil volume unit: ' + str(unit))
     required_total = required_soil_volume_ft3(crown_diameter_ft) * float(trees_sharing)
     mislabel = False
+    message = 'No cubic-yard-as-cubic-feet mislabel detected.'
     if key in _FT3_UNITS and reported_volume < required_total - 1e-6:
         as_cubic_yards = float(reported_volume) * 27.0
+        as_cubic_meters = float(reported_volume) * _M3_TO_FT3
         if abs(as_cubic_yards - required_total) / required_total <= CY_MISLABEL_REL_TOL:
             mislabel = True
-    if mislabel:
-        message = 'Reported ft3 value matches the required soil volume only if it is actually cubic yards (x27).'
-    else:
-        message = 'No cubic-yard-as-cubic-feet mislabel detected.'
+            message = 'Reported ft3 value matches the required soil volume only if it is actually cubic yards (x27).'
+        elif abs(as_cubic_meters - required_total) / required_total <= CY_MISLABEL_REL_TOL:
+            mislabel = True
+            message = 'Reported ft3 value matches the required soil volume only if it is actually cubic meters.'
+    elif key not in _FT3_UNITS and required_total > 0.0:
+        if abs(float(reported_volume) - required_total) / required_total <= CY_MISLABEL_REL_TOL:
+            mislabel = True
+            message = 'Volume number matches required ft3 but the unit is not ft3.'
     return _result('cubic_yard_mislabel', not mislabel, message, float(reported_volume), required_total)
 
 
 def check_sidewalk_dimension_units(sidewalk_width_ft: float) -> CheckResult:
     """Local streetscape sidewalks are at most 20 ft. Larger values are inches labeled as feet."""
+    if not _is_finite(sidewalk_width_ft):
+        return _result(
+            'sidewalk_dimension_units',
+            False,
+            'Sidewalk width must be a finite number in feet.',
+            None,
+            MAX_PLAUSIBLE_SIDEWALK_FT,
+        )
     if sidewalk_width_ft <= 0:
         return _result(
             'sidewalk_dimension_units',
             False,
             'Sidewalk width must be a positive width in feet.',
-            sidewalk_width_ft,
+            float(sidewalk_width_ft),
             MAX_PLAUSIBLE_SIDEWALK_FT,
         )
     if sidewalk_width_ft > MAX_PLAUSIBLE_SIDEWALK_FT:
@@ -277,14 +305,14 @@ def check_sidewalk_dimension_units(sidewalk_width_ft: float) -> CheckResult:
             'sidewalk_dimension_units',
             False,
             'Sidewalk width exceeds 20 ft. Inches were likely entered with a feet label.',
-            sidewalk_width_ft,
+            float(sidewalk_width_ft),
             MAX_PLAUSIBLE_SIDEWALK_FT,
         )
     return _result(
         'sidewalk_dimension_units',
         True,
         'Sidewalk width is inside the plausible feet range.',
-        sidewalk_width_ft,
+        float(sidewalk_width_ft),
         MAX_PLAUSIBLE_SIDEWALK_FT,
     )
 
@@ -306,12 +334,20 @@ def check_streetscape_section(
         tree_pit_width_ft,
         overhead_clearance_in,
     )
+    if not all(_is_finite(item) for item in dims):
+        return _result(
+            'streetscape_par_section',
+            False,
+            'Streetscape dimensions must be finite numbers.',
+            None,
+            MIN_PAR_CLEAR_FT,
+        )
     if any(item < 0 for item in dims) or sidewalk_width_ft == 0:
         return _result(
             'streetscape_par_section',
             False,
             'Streetscape dimensions must be non-negative and sidewalk width must be positive.',
-            par_clear_width_ft,
+            float(par_clear_width_ft),
             MIN_PAR_CLEAR_FT,
         )
     zone_sum = furnishing_zone_ft + par_clear_width_ft + frontage_zone_ft
@@ -321,22 +357,22 @@ def check_streetscape_section(
             False,
             'Furnishing zone, PAR, and frontage zone do not sum to the sidewalk width.',
             zone_sum,
-            sidewalk_width_ft,
+            float(sidewalk_width_ft),
         )
     if tree_pit_width_ft - furnishing_zone_ft > 1e-9:
         return _result(
             'streetscape_par_section',
             False,
             'Tree pit is wider than the furnishing zone and encroaches on the pedestrian access route.',
-            tree_pit_width_ft,
-            furnishing_zone_ft,
+            float(tree_pit_width_ft),
+            float(furnishing_zone_ft),
         )
     if par_clear_width_ft + 1e-9 < MIN_PAR_CLEAR_FT:
         return _result(
             'streetscape_par_section',
             False,
             'Pedestrian access route is below the 4.0 ft (48 in) PROWAG minimum.',
-            par_clear_width_ft,
+            float(par_clear_width_ft),
             MIN_PAR_CLEAR_FT,
         )
     if overhead_clearance_in + 1e-9 < MIN_HEADROOM_IN:
@@ -344,14 +380,14 @@ def check_streetscape_section(
             'streetscape_par_section',
             False,
             'Overhead clearance is below the 80 in PROWAG headroom minimum.',
-            overhead_clearance_in,
+            float(overhead_clearance_in),
             MIN_HEADROOM_IN,
         )
     return _result(
         'streetscape_par_section',
         True,
         'Streetscape section keeps a 4.0 ft PAR, 80 in headroom, and the pit in the furnishing zone.',
-        par_clear_width_ft,
+        float(par_clear_width_ft),
         MIN_PAR_CLEAR_FT,
     )
 
@@ -363,19 +399,23 @@ def stopping_sight_distance_ft(
     a_ft_s2: float = AASHTO_DECEL_FT_S2,
 ) -> float:
     """AASHTO stopping sight distance in feet. Upgrade grade is positive."""
+    if not all(_is_finite(v) for v in (speed_mph, grade, t_pr_s, a_ft_s2)):
+        raise ValueError('stopping sight distance inputs must be finite')
     if speed_mph <= 0 or t_pr_s <= 0 or a_ft_s2 <= 0:
         raise ValueError('speed, reaction time, and deceleration must be positive')
-    coef = (a_ft_s2 / AASHTO_G_FT_S2) + grade
+    coef = (float(a_ft_s2) / AASHTO_G_FT_S2) + float(grade)
     if coef <= 0:
         raise ValueError('downgrade is steeper than the braking term can overcome')
-    return 1.47 * speed_mph * t_pr_s + (speed_mph ** 2) / (30.0 * coef)
+    return 1.47 * float(speed_mph) * float(t_pr_s) + (float(speed_mph) ** 2) / (30.0 * coef)
 
 
 def intersection_sight_distance_ft(speed_mph: float, time_gap_s: float = AASHTO_TG_LEFT_S) -> float:
     """AASHTO Case B1 intersection sight distance in feet. ISD = 1.47 * V_mph * t_g."""
+    if not _is_finite(speed_mph) or not _is_finite(time_gap_s):
+        raise ValueError('major-street speed and time gap must be finite')
     if speed_mph <= 0 or time_gap_s <= 0:
         raise ValueError('major-street speed and time gap must be positive')
-    return 1.47 * speed_mph * time_gap_s
+    return 1.47 * float(speed_mph) * float(time_gap_s)
 
 
 def check_sight_triangle(
@@ -391,12 +431,36 @@ def check_sight_triangle(
     y_ft is distance from the major-road edge, measured along the minor road.
     Inside when x/ISD + y/decision_setback < 1.
     """
+    if not all(_is_finite(v) for v in (speed_mph, tree_x_ft, tree_y_ft, time_gap_s, decision_setback_ft)):
+        return _result(
+            'aashto_intersection_sight_triangle',
+            False,
+            'Sight triangle inputs must be finite numbers.',
+            None,
+            1.0,
+        )
     if decision_setback_ft <= 0:
         raise ValueError('decision setback must be positive feet')
     if tree_x_ft < 0 or tree_y_ft < 0:
         raise ValueError('tree sight coordinates must be >= 0 ft')
+    if abs(float(time_gap_s) - AASHTO_TG_LEFT_S) > 1e-6:
+        return _result(
+            'aashto_intersection_sight_triangle',
+            False,
+            'Case B1 left-turn time gap must be 7.5 s.',
+            float(time_gap_s),
+            AASHTO_TG_LEFT_S,
+        )
+    if abs(float(decision_setback_ft) - AASHTO_DECISION_SETBACK_FT) > 1e-6:
+        return _result(
+            'aashto_intersection_sight_triangle',
+            False,
+            'Case B1 decision setback must be 14.5 ft.',
+            float(decision_setback_ft),
+            AASHTO_DECISION_SETBACK_FT,
+        )
     isd = intersection_sight_distance_ft(speed_mph, time_gap_s)
-    ratio = tree_x_ft / isd + tree_y_ft / decision_setback_ft
+    ratio = float(tree_x_ft) / isd + float(tree_y_ft) / float(decision_setback_ft)
     passed = ratio + 1e-9 >= 1.0
     if passed:
         message = 'Tree center is outside or on the AASHTO Case B1 sight triangle.'
@@ -407,6 +471,14 @@ def check_sight_triangle(
 
 def check_planting_soil_compaction(percent: float, reference: str) -> CheckResult:
     """Root-zone acceptance is 75-85% of ASTM D698 standard Proctor, inclusive."""
+    if not _is_finite(percent):
+        return _result(
+            'planting_soil_proctor_window',
+            False,
+            'Planting soil compaction percent must be a finite number.',
+            None,
+            80.0,
+        )
     family = _proctor_family(reference)
     in_window = (percent + 1e-9 >= PLANTING_PROCTOR_MIN) and (percent - 1e-9 <= PLANTING_PROCTOR_MAX)
     passed = family == 'standard' and in_window
@@ -416,7 +488,7 @@ def check_planting_soil_compaction(percent: float, reference: str) -> CheckResul
         message = 'Planting soil compaction is outside 75-85% of ASTM D698.'
     else:
         message = 'Planting soil compaction is inside 75-85% of ASTM D698.'
-    return _result('planting_soil_proctor_window', passed, message, percent, 80.0)
+    return _result('planting_soil_proctor_window', passed, message, float(percent), 80.0)
 
 
 def check_planting_moisture(
@@ -425,8 +497,16 @@ def check_planting_moisture(
     window_percent: float = MOISTURE_WINDOW_POINTS,
 ) -> CheckResult:
     """Moisture is percent of dry weight and must sit within window_percent of optimum."""
-    if window_percent < 0:
+    if not _is_finite(window_percent) or window_percent < 0:
         raise ValueError('moisture window cannot be negative')
+    if not _is_finite(moisture_percent) or not _is_finite(optimum_moisture_percent):
+        return _result(
+            'planting_soil_moisture_window',
+            False,
+            'Moisture values must be finite numbers.',
+            None,
+            None,
+        )
     fraction_trap = (
         moisture_percent <= MOISTURE_FRACTION_TRAP_MAX or optimum_moisture_percent <= MOISTURE_FRACTION_TRAP_MAX
     )
@@ -435,8 +515,8 @@ def check_planting_moisture(
             'planting_soil_moisture_window',
             False,
             'Moisture looks like a decimal fraction. Use percent of dry weight, such as 18, not 0.18.',
-            moisture_percent,
-            optimum_moisture_percent,
+            float(moisture_percent),
+            float(optimum_moisture_percent),
         )
     low = optimum_moisture_percent - window_percent
     high = optimum_moisture_percent + window_percent
@@ -445,11 +525,19 @@ def check_planting_moisture(
         message = 'Planting moisture is within the optimum moisture window.'
     else:
         message = 'Planting moisture is outside plus or minus 3 percentage points of optimum.'
-    return _result('planting_soil_moisture_window', passed, message, moisture_percent, optimum_moisture_percent)
+    return _result('planting_soil_moisture_window', passed, message, float(moisture_percent), float(optimum_moisture_percent))
 
 
 def check_sidewalk_subgrade(percent: float, reference: str) -> CheckResult:
     """Sidewalk subgrade must be at least 95% of ASTM D1557 modified Proctor."""
+    if not _is_finite(percent):
+        return _result(
+            'sidewalk_subgrade_modified_proctor',
+            False,
+            'Sidewalk subgrade compaction percent must be a finite number.',
+            None,
+            SUBGRADE_PROCTOR_MIN,
+        )
     family = _proctor_family(reference)
     passed = family == 'modified' and (percent + 1e-9 >= SUBGRADE_PROCTOR_MIN)
     if family != 'modified':
@@ -458,7 +546,7 @@ def check_sidewalk_subgrade(percent: float, reference: str) -> CheckResult:
         message = 'Sidewalk subgrade is below 95% of ASTM D1557.'
     else:
         message = 'Sidewalk subgrade meets 95% of ASTM D1557.'
-    return _result('sidewalk_subgrade_modified_proctor', passed, message, percent, SUBGRADE_PROCTOR_MIN)
+    return _result('sidewalk_subgrade_modified_proctor', passed, message, float(percent), SUBGRADE_PROCTOR_MIN)
 
 
 def _as_float(value: object, key: str) -> float:
@@ -489,6 +577,10 @@ def _load_packets(root: Path) -> tuple[list[dict], list[str]]:
     for zip_path in sorted(root.rglob('*.zip')):
         try:
             with zipfile.ZipFile(zip_path, 'r') as archive:
+                bad_member = archive.testzip()
+                if bad_member is not None:
+                    errors.append('corrupt archive member: ' + bad_member)
+                    continue
                 names = [name for name in archive.namelist() if name and not name.endswith('/')]
                 if not names:
                     errors.append('empty archive: ' + zip_path.name)
@@ -628,7 +720,8 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict:
     for err in errors:
         add(_result('deliverable_package', False, err, None, None))
     if packets:
-        _evaluate_packet(packets[0], add)
+        for packet in packets:
+            _evaluate_packet(packet, add)
     elif not errors:
         add(_result('deliverable_package', False, 'no landscape revision packet found', None, None))
 

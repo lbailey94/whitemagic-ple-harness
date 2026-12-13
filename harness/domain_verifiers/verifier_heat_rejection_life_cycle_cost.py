@@ -67,6 +67,18 @@ REQUIRED_LCC_KEYS = (
     'heat_rejection_tons',
 )
 
+BASIS_KEYS = (
+    'dollar_basis',
+    'general_inflation',
+    'energy_escalation',
+)
+
+ANNUAL_COST_KEYS = (
+    'annual_energy_cost',
+    'annual_water_cost',
+    'annual_om_cost',
+)
+
 TASK_SPEC: dict[str, Any] = {
     'id': 'heat-rejection-life-cycle-cost',
     'title': 'Life-cycle cost of a condenser-water heat rejection replacement',
@@ -114,6 +126,13 @@ def _finite(value: float) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 def _require_year_count(years: int, label: str) -> int:
     if isinstance(years, bool) or not isinstance(years, int):
         raise ValueError(f'{label} must be an int')
@@ -157,6 +176,8 @@ def check_condenser_heat_rejection(
             float(range_f),
             40.0,
         )
+    if not _finite(ton_rtol) or ton_rtol <= 0.0:
+        return CheckResult(name, False, 'critical', 'ton_rtol must be positive and finite.', None, None)
     if claimed_tons is None:
         return CheckResult(
             name,
@@ -202,6 +223,8 @@ def check_tower_approach(
     min_approach_f: float = MIN_PRACTICAL_APPROACH_F,
 ) -> CheckResult:
     name = 'tower_approach'
+    if not _finite(min_approach_f) or min_approach_f <= 0.0:
+        return CheckResult(name, False, 'critical', 'min_approach_f must be positive and finite.', None, None)
     try:
         approach = approach_f(leaving_water_f, wet_bulb_f)
     except ValueError as exc:
@@ -274,6 +297,8 @@ def makeup_gpm(
 
 def check_range_temperature_unit(range_value: float, unit: str) -> CheckResult:
     name = 'evaporation_range_unit'
+    if not isinstance(unit, str):
+        return CheckResult(name, False, 'critical', 'Temperature unit must be text.', None, None)
     normalized = ''.join(ch for ch in unit.strip().lower() if ch.isalpha())
     fahrenheit = {'f', 'degf', 'fahrenheit'}
     other = {'c', 'degc', 'celsius', 'k', 'kelvin'}
@@ -420,6 +445,8 @@ def check_discount_escalation_basis(
     basis: str,
 ) -> CheckResult:
     name = 'discount_escalation_basis'
+    if not isinstance(basis, str):
+        return CheckResult(name, False, 'critical', 'basis must be real or nominal.', None, None)
     label = basis.strip().lower()
     if label not in {'real', 'nominal'}:
         return CheckResult(name, False, 'critical', 'basis must be real or nominal.', None, None)
@@ -570,8 +597,13 @@ def check_life_cycle_cost(
     replacement_year: int | None = None,
     residual_value: float = 0.0,
     operating_hours: float | None = None,
+    claimed_lcc_total: float | None = None,
 ) -> CheckResult:
     name = 'life_cycle_cost'
+    if operating_hours is not None and (not _finite(operating_hours) or operating_hours < 0.0 or operating_hours > HOURS_PER_YEAR):
+        return CheckResult(name, False, 'critical', 'operating_hours must be finite and in [0, 8760].', None, None)
+    if claimed_lcc_total is not None and not _finite(claimed_lcc_total):
+        return CheckResult(name, False, 'critical', 'claimed_lcc_total must be finite.', None, None)
     try:
         lcc = life_cycle_cost(
             initial_cost,
@@ -621,6 +653,18 @@ def check_life_cycle_cost(
                 lcc,
                 lcc_without,
             )
+        if claimed_lcc_total is not None:
+            pw_residual = lcc_without - lcc
+            added_residual_lcc = lcc_without + pw_residual
+            if pw_residual > 0.01 * max(abs(lcc), 1.0) and abs(float(claimed_lcc_total) - added_residual_lcc) <= 0.02 * max(abs(added_residual_lcc), 1.0):
+                return CheckResult(
+                    name,
+                    False,
+                    'critical',
+                    'Claimed LCC added residual value instead of subtracting its present-worth credit.',
+                    float(claimed_lcc_total),
+                    lcc,
+                )
     return CheckResult(name, True, 'info', 'LCC present-worth total is internally consistent.', lcc, lcc)
 
 
@@ -632,6 +676,15 @@ def _resolve_deliverable(root: Path, deliverable: str) -> Path:
             return under_root
         return raw
     return root / raw
+
+
+def _opt_finite(payload: dict[str, Any], key: str) -> tuple[bool, float | None]:
+    if key not in payload:
+        return True, None
+    val = _finite_number(payload[key])
+    if val is None:
+        return False, None
+    return True, val
 
 
 def _check_lcc_payload(payload: dict[str, Any]) -> list[CheckResult]:
@@ -650,18 +703,27 @@ def _check_lcc_payload(payload: dict[str, Any]) -> list[CheckResult]:
     results = [
         CheckResult('lcc_summary_schema', True, 'info', 'lcc_summary.json has the required keys.', 1.0, 1.0)
     ]
-    try:
-        initial = float(payload['initial_cost'])
-        total = float(payload['lcc_total'])
-        years = float(payload['study_period_years'])
-        rate = float(payload['discount_rate'])
-        tons = float(payload['heat_rejection_tons'])
-    except (TypeError, ValueError):
-        results.append(CheckResult('lcc_summary_numbers', False, 'critical', 'LCC summary values are not numeric.', None, None))
-        return results
-    if not all(math.isfinite(value) for value in (initial, total, years, rate, tons)):
-        results.append(CheckResult('lcc_summary_numbers', False, 'critical', 'LCC summary contains a non-finite number.', None, None))
-        return results
+    parsed: dict[str, float] = {}
+    for key in REQUIRED_LCC_KEYS:
+        val = _finite_number(payload[key])
+        if val is None:
+            results.append(
+                CheckResult(
+                    'lcc_summary_numbers',
+                    False,
+                    'critical',
+                    f'LCC summary field {key} must be a finite number (not boolean).',
+                    None,
+                    None,
+                )
+            )
+            return results
+        parsed[key] = val
+    initial = parsed['initial_cost']
+    total = parsed['lcc_total']
+    years = parsed['study_period_years']
+    rate = parsed['discount_rate']
+    tons = parsed['heat_rejection_tons']
     results.append(check_discount_rate_decimal(rate))
     years_ok = 1.0 <= years <= float(STUDY_YEARS_MAX) and abs(years - round(years)) < 1e-9
     results.append(
@@ -696,6 +758,178 @@ def _check_lcc_payload(payload: dict[str, Any]) -> list[CheckResult]:
             initial,
         )
     )
+    if any(key in payload for key in BASIS_KEYS):
+        basis = payload.get('dollar_basis')
+        ok_inf, general_inf = _opt_finite(payload, 'general_inflation')
+        ok_esc, energy_esc = _opt_finite(payload, 'energy_escalation')
+        if not isinstance(basis, str) or not ok_inf or general_inf is None or not ok_esc:
+            results.append(
+                CheckResult(
+                    'discount_escalation_basis',
+                    False,
+                    'critical',
+                    'dollar_basis, general_inflation, and energy_escalation must be valid when basis is specified.',
+                    None,
+                    None,
+                )
+            )
+        else:
+            esc = general_inf if energy_esc is None else energy_esc
+            results.append(check_discount_escalation_basis(rate, esc, general_inf, basis))
+
+    ok_res, res_val = _opt_finite(payload, 'residual_value')
+    if not ok_res or (res_val is not None and res_val < 0.0):
+        results.append(CheckResult('life_cycle_cost', False, 'critical', 'residual_value must be finite and >= 0.', None, None))
+        res_val = None
+
+    present_annuals: dict[str, float] = {}
+    if any(key in payload for key in ANNUAL_COST_KEYS):
+        annual_invalid = False
+        for key in ANNUAL_COST_KEYS:
+            if key in payload:
+                ok_a, val_a = _opt_finite(payload, key)
+                if not ok_a or val_a is None or val_a < 0.0:
+                    annual_invalid = True
+                else:
+                    present_annuals[key] = val_a
+        if annual_invalid:
+            results.append(
+                CheckResult(
+                    'lcc_operating_present_worth',
+                    False,
+                    'critical',
+                    'Annual energy, water, and O&M costs must be finite and non-negative.',
+                    None,
+                    None,
+                )
+            )
+        else:
+            has_operating = any(v > 0.0 for v in present_annuals.values())
+            exceeds_first_cost = (res_val is not None and res_val > 0.0) or initial <= 0.0 or total > initial
+            operating_ok = has_operating and exceeds_first_cost
+            results.append(
+                CheckResult(
+                    'lcc_operating_present_worth',
+                    operating_ok,
+                    'info' if operating_ok else 'critical',
+                    'Energy, water, or O&M annual cost is present.' if operating_ok else 'LCC omits energy, water, and O&M (first cost only).',
+                    sum(present_annuals.values()),
+                    None,
+                )
+            )
+    elif initial > 0.0 and (res_val is None or res_val == 0.0) and total <= initial:
+        results.append(
+            CheckResult(
+                'lcc_operating_present_worth',
+                False,
+                'critical',
+                'LCC omits energy, water, and O&M (first cost only).',
+                total,
+                initial,
+            )
+        )
+
+    if 'flow_gpm' in payload and 'range_f' in payload:
+        ok_flow, flow_gpm = _opt_finite(payload, 'flow_gpm')
+        ok_range, range_f = _opt_finite(payload, 'range_f')
+        if not ok_flow or not ok_range or flow_gpm is None or range_f is None:
+            results.append(CheckResult('condenser_heat_rejection', False, 'critical', 'flow_gpm and range_f must be finite numbers.', None, None))
+        else:
+            results.append(check_condenser_heat_rejection(flow_gpm, range_f, claimed_tons=tons))
+
+    if 'range_unit' in payload and ('range_f' in payload or 'range' in payload):
+        rkey = 'range_f' if 'range_f' in payload else 'range'
+        ok_r, rval = _opt_finite(payload, rkey)
+        runit = payload.get('range_unit')
+        if not ok_r or rval is None or not isinstance(runit, str):
+            results.append(CheckResult('evaporation_range_unit', False, 'critical', 'Range and range_unit must be valid.', None, None))
+        else:
+            results.append(check_range_temperature_unit(rval, runit))
+
+    if 'leaving_water_f' in payload and 'wet_bulb_f' in payload:
+        ok_lw, lwf = _opt_finite(payload, 'leaving_water_f')
+        ok_wb, wbf = _opt_finite(payload, 'wet_bulb_f')
+        if not ok_lw or not ok_wb or lwf is None or wbf is None:
+            results.append(CheckResult('tower_approach', False, 'critical', 'leaving_water_f and wet_bulb_f must be finite numbers.', None, None))
+        else:
+            results.append(check_tower_approach(lwf, wbf))
+
+    if 'flow_gpm' in payload and 'range_f' in payload and 'cycles' in payload:
+        ok_flow, flow_gpm = _opt_finite(payload, 'flow_gpm')
+        ok_range, range_f = _opt_finite(payload, 'range_f')
+        ok_cyc, cycles = _opt_finite(payload, 'cycles')
+        ok_drift, drift = _opt_finite(payload, 'drift_fraction')
+        mkey = 'claimed_makeup_gpm' if 'claimed_makeup_gpm' in payload else 'makeup_gpm'
+        ok_mk, claimed_mk = _opt_finite(payload, mkey)
+        if not ok_flow or not ok_range or not ok_cyc or not ok_drift or not ok_mk or flow_gpm is None or range_f is None or cycles is None:
+            results.append(CheckResult('makeup_water_balance', False, 'critical', 'Makeup water balance inputs must be finite numbers.', None, None))
+        else:
+            results.append(
+                check_makeup_water_balance(
+                    flow_gpm,
+                    range_f,
+                    cycles,
+                    drift_fraction=0.00005 if drift is None else drift,
+                    claimed_makeup_gpm=claimed_mk,
+                )
+            )
+
+    if all(k in payload for k in ('flow_gpm', 'head_ft', 'eta_pump', 'eta_motor', 'equivalent_full_load_hours')):
+        ok_flow, flow_gpm = _opt_finite(payload, 'flow_gpm')
+        ok_head, head_ft = _opt_finite(payload, 'head_ft')
+        ok_ep, eta_p = _opt_finite(payload, 'eta_pump')
+        ok_em, eta_m = _opt_finite(payload, 'eta_motor')
+        ok_hr, eflh = _opt_finite(payload, 'equivalent_full_load_hours')
+        ok_sg, sg = _opt_finite(payload, 'specific_gravity')
+        if not all((ok_flow, ok_head, ok_ep, ok_em, ok_hr, ok_sg)) or None in (flow_gpm, head_ft, eta_p, eta_m, eflh):
+            results.append(CheckResult('pump_power_and_runtime', False, 'critical', 'Pump and runtime inputs must be finite numbers.', None, None))
+        else:
+            results.append(
+                check_pump_and_runtime(
+                    flow_gpm,
+                    head_ft,
+                    eta_p,
+                    eta_m,
+                    eflh,
+                    specific_gravity=1.0 if sg is None else sg,
+                )
+            )
+
+    if len(present_annuals) == len(ANNUAL_COST_KEYS) and years_ok and rate > 0.0 and (
+        'residual_value' in payload or 'replacement_cost' in payload or 'equivalent_full_load_hours' in payload or 'water_escalation' in payload
+    ):
+        ok_ee, ee = _opt_finite(payload, 'energy_escalation')
+        ok_we, we = _opt_finite(payload, 'water_escalation')
+        ok_rc, rc = _opt_finite(payload, 'replacement_cost')
+        ok_ry, ry = _opt_finite(payload, 'replacement_year')
+        ok_oh, oh = _opt_finite(payload, 'equivalent_full_load_hours')
+        if not all((ok_ee, ok_we, ok_rc, ok_ry, ok_oh)):
+            results.append(CheckResult('life_cycle_cost', False, 'critical', 'LCC component inputs must be finite numbers.', None, None))
+        else:
+            ry_int: int | None = None
+            if ry is not None:
+                if abs(ry - round(ry)) >= 1e-9:
+                    results.append(CheckResult('life_cycle_cost', False, 'critical', 'replacement_year must be an integer.', ry, None))
+                else:
+                    ry_int = int(round(ry))
+            if ry is None or ry_int is not None:
+                results.append(
+                    check_life_cycle_cost(
+                        initial,
+                        present_annuals['annual_energy_cost'],
+                        present_annuals['annual_water_cost'],
+                        present_annuals['annual_om_cost'],
+                        rate,
+                        0.0 if ee is None else ee,
+                        0.0 if we is None else we,
+                        int(round(years)),
+                        replacement_cost=0.0 if rc is None else rc,
+                        replacement_year=ry_int,
+                        residual_value=0.0 if res_val is None else res_val,
+                        operating_hours=oh,
+                        claimed_lcc_total=total,
+                    )
+                )
     return results
 
 
@@ -741,7 +975,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
                     continue
                 checks.append(CheckResult('zip_integrity', True, 'info', 'Archive integrity check passed.', float(len(names)), 1.0))
                 summary_name = None
-                for name in names:
+                for name in sorted(names):
                     if Path(name).name == 'lcc_summary.json':
                         summary_name = name
                         break

@@ -13,8 +13,10 @@ US customary units unless a parameter name states otherwise:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -50,9 +52,24 @@ TASK_SPEC: dict[str, Any] = {
 }
 
 REQUIRED_MEMBER = "foundation_strategy.json"
+REGISTER_MEMBER = "constraint_register.json"
+REQUIRED_REGISTER_FAMILIES = (
+    "bearing_fs",
+    "settlement_total",
+    "settlement_differential",
+    "pressure_units",
+    "frost_embedment",
+    "kern",
+    "self_weight",
+    "strength_model",
+)
 TOTAL_SETTLEMENT_LIMIT_IN = 1.0
 DIFFERENTIAL_LIMIT_IN = 0.50
 BEARING_FS_MIN = 3.0
+KSF_PER_KPA = 1.0 / 47.880
+_NONFINITE_TOKENS = frozenset({"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan"})
+_TEXT_NONFINITE_RE = re.compile(r"(?i)(?:=|:)\s*[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_])")
+_FINAL_MSG_FS_RE = re.compile(r"(?i)\bfs\s*(?:=|:|\bof\b|\bis\b)?\s*([0-9]+(?:\.[0-9]+)?)")
 
 
 @dataclass
@@ -76,8 +93,8 @@ def meyerhof_bearing_factors(phi_deg: float) -> dict[str, float]:
     Ngamma = 2 * (Nq + 1) * tan phi
     phi_deg is in degrees and must lie in [0, 45].
     """
-    if phi_deg < 0.0 or phi_deg > 45.0:
-        raise ValueError("phi_deg must be in [0, 45]")
+    if not math.isfinite(phi_deg) or phi_deg < 0.0 or phi_deg > 45.0:
+        raise ValueError("phi_deg must be finite and in [0, 45]")
     if phi_deg == 0.0:
         return {"Nc": 5.14, "Nq": 1.0, "Ngamma": 0.0}
     phi = math.radians(phi_deg)
@@ -95,6 +112,8 @@ def skempton_undrained_q_ult_ksf(
     Nc = 5.14 * (1 + 0.2 * B/L) * (1 + 0.2 * Df/B), with Df/B capped at 2.5.
     q_ult = c * Nc + gamma * Df. Nq = 1 and Ngamma = 0. B is the shorter side, ft.
     """
+    if not all(math.isfinite(v) for v in (c_ksf, B_ft, L_ft, Df_ft, gamma_kcf)):
+        raise ValueError("undrained bearing inputs must be finite")
     if B_ft <= 0.0 or L_ft <= 0.0:
         raise ValueError("footing plan dimensions must be positive")
     if c_ksf < 0.0 or Df_ft < 0.0 or gamma_kcf < 0.0:
@@ -123,7 +142,11 @@ def drained_meyerhof_q_ult_ksf(
     dc = dq - (1 - dq)/(Nc*tan phi). The depth ratio used in dq is capped at 1.
     phi = 0 delegates to the Skempton undrained expression. B is the shorter side.
     """
-    if phi_deg <= 0.0:
+    if not all(math.isfinite(v) for v in (c_ksf, phi_deg, gamma_kcf, Df_ft, B_ft, L_ft)):
+        raise ValueError("drained bearing inputs must be finite")
+    if phi_deg < 0.0:
+        raise ValueError("phi_deg must be >= 0")
+    if phi_deg == 0.0:
         return skempton_undrained_q_ult_ksf(c_ksf, B_ft, L_ft, Df_ft, gamma_kcf)
     if B_ft <= 0.0 or L_ft <= 0.0 or Df_ft < 0.0 or c_ksf < 0.0 or gamma_kcf < 0.0:
         raise ValueError("invalid drained bearing inputs")
@@ -151,16 +174,30 @@ def check_static_bearing_fs(
     q_ult_ksf: float, q_service_ksf: float, fs_min: float = BEARING_FS_MIN
 ) -> CheckResult:
     """Static factor of safety FS = q_ult / q_service. Require FS >= 3.0."""
-    if q_service_ksf <= 0.0 or q_ult_ksf <= 0.0:
+    if (
+        not (math.isfinite(q_ult_ksf) and math.isfinite(q_service_ksf) and math.isfinite(fs_min))
+        or q_service_ksf <= 0.0
+        or q_ult_ksf <= 0.0
+        or fs_min <= 0.0
+    ):
         return CheckResult(
             "static_bearing_fs",
             False,
             "fatal",
-            "Ultimate and service pressures must be positive ksf.",
-            q_service_ksf,
-            fs_min,
+            "Ultimate and service pressures and fs_min must be positive finite ksf.",
+            q_service_ksf if math.isfinite(q_service_ksf) else None,
+            fs_min if math.isfinite(fs_min) else BEARING_FS_MIN,
         )
     fs = q_ult_ksf / q_service_ksf
+    if not math.isfinite(fs):
+        return CheckResult(
+            "static_bearing_fs",
+            False,
+            "fatal",
+            "Static bearing FS is not finite.",
+            None,
+            fs_min,
+        )
     passed = fs + 1e-9 >= fs_min
     return CheckResult(
         "static_bearing_fs",
@@ -181,10 +218,12 @@ def elastic_settlement_in(
     delta_in = 12 * delta_ft
     q and E use the same force unit (ksf). B is in feet. nu and I are dimensionless.
     """
+    if not all(math.isfinite(v) for v in (q_ksf, B_ft, nu, influence_factor, E_ksf)):
+        raise ValueError("elastic settlement inputs must be finite")
     if B_ft <= 0.0 or E_ksf <= 0.0:
         raise ValueError("B and E must be positive")
-    if not (0.0 <= nu < 0.5):
-        raise ValueError("Poisson ratio must be in [0, 0.5)")
+    if not (0.0 <= nu <= 0.5):
+        raise ValueError("Poisson ratio must be in [0, 0.5]")
     if influence_factor <= 0.0:
         raise ValueError("influence factor must be positive")
     if q_ksf < 0.0:
@@ -202,15 +241,19 @@ def check_elastic_settlement(
     limit_in: float = TOTAL_SETTLEMENT_LIMIT_IN,
 ) -> CheckResult:
     """Pass when elastic settlement does not exceed the data-campus total limit."""
+    if not math.isfinite(limit_in) or limit_in <= 0.0:
+        return CheckResult("elastic_settlement", False, "fatal", "Settlement limit must be finite and positive.", None, TOTAL_SETTLEMENT_LIMIT_IN)
     try:
         delta = elastic_settlement_in(q_ksf, B_ft, nu, influence_factor, E_ksf)
     except ValueError as exc:
         return CheckResult("elastic_settlement", False, "fatal", str(exc), None, limit_in)
+    if not math.isfinite(delta):
+        return CheckResult("elastic_settlement", False, "fatal", "Elastic settlement is not finite.", None, limit_in)
     passed = delta <= limit_in + 1e-9
     return CheckResult(
         "elastic_settlement",
         passed,
-        "info" if passed else "major",
+        "info" if passed else "fatal",
         f"Elastic settlement {delta:.4f} in compared with limit {limit_in:.2f} in.",
         delta,
         limit_in,
@@ -226,6 +269,8 @@ def aggregate_pier_improved_settlement_in(
     delta_improved = delta_untreated * mu
     ar = Apier / Afooting, n = Epier / Esoil.
     """
+    if not all(math.isfinite(v) for v in (settlement_untreated_in, area_replacement, stiffness_ratio)):
+        raise ValueError("aggregate pier inputs must be finite")
     if settlement_untreated_in < 0.0:
         raise ValueError("untreated settlement must be >= 0")
     if not (0.0 < area_replacement < 1.0):
@@ -250,6 +295,21 @@ def check_aggregate_pier_design(
     q_soil = q_service / (1 + ar*(n-1)), q_pier = n * q_soil, both in ksf.
     """
     name = "aggregate_pier_design"
+    if not all(
+        math.isfinite(v)
+        for v in (
+            settlement_untreated_in,
+            area_replacement,
+            stiffness_ratio,
+            q_service_ksf,
+            q_soil_allow_ksf,
+            q_pier_allow_ksf,
+            settlement_limit_in,
+        )
+    ):
+        return CheckResult(name, False, "fatal", "Aggregate-pier inputs must be finite.", None, TOTAL_SETTLEMENT_LIMIT_IN)
+    if q_soil_allow_ksf <= 0.0 or q_pier_allow_ksf <= 0.0 or settlement_limit_in <= 0.0:
+        return CheckResult(name, False, "fatal", "Allowable stresses and settlement limit must be positive.", None, TOTAL_SETTLEMENT_LIMIT_IN)
     if not (0.05 <= area_replacement <= 0.35):
         return CheckResult(
             name,
@@ -263,7 +323,7 @@ def check_aggregate_pier_design(
         return CheckResult(
             name,
             False,
-            "major",
+            "fatal",
             f"Stiffness ratio n={stiffness_ratio:.2f} is outside 2 to 40.",
             stiffness_ratio,
             "2..40",
@@ -277,6 +337,8 @@ def check_aggregate_pier_design(
     denom = 1.0 + area_replacement * (stiffness_ratio - 1.0)
     q_soil = q_service_ksf / denom
     q_pier = stiffness_ratio * q_soil
+    if not (math.isfinite(delta) and math.isfinite(q_soil) and math.isfinite(q_pier)):
+        return CheckResult(name, False, "fatal", "Aggregate-pier result is not finite.", None, settlement_limit_in)
     stress_ok = (q_soil <= q_soil_allow_ksf + 1e-9) and (q_pier <= q_pier_allow_ksf + 1e-9)
     settle_ok = delta <= settlement_limit_in + 1e-9
     passed = bool(stress_ok and settle_ok and q_service_ksf > 0.0)
@@ -303,6 +365,11 @@ def check_kern_and_bearing(
     q = P/(B*L) * (1 +/- 6*ex/B +/- 6*ey/L) in ksf.
     """
     name = "kern_bearing"
+    if not all(
+        math.isfinite(v)
+        for v in (P_kip, B_ft, L_ft, M_about_x_kipft, M_about_y_kipft, q_allow_ksf)
+    ):
+        return CheckResult(name, False, "fatal", "Kern and bearing inputs must be finite.", None, "finite")
     if P_kip <= 0.0 or B_ft <= 0.0 or L_ft <= 0.0 or q_allow_ksf <= 0.0:
         return CheckResult(name, False, "fatal", "P, B, L, and q_allow must be positive.", None, "positive")
     ex = abs(M_about_y_kipft) / P_kip
@@ -322,11 +389,13 @@ def check_kern_and_bearing(
     q_avg = P_kip / (B_ft * L_ft)
     q_max = q_avg * (1.0 + 6.0 * ex / B_ft + 6.0 * ey / L_ft)
     q_min = q_avg * (1.0 - 6.0 * ex / B_ft - 6.0 * ey / L_ft)
+    if not (math.isfinite(q_max) and math.isfinite(q_min)):
+        return CheckResult(name, False, "fatal", "Computed bearing pressure is not finite.", None, q_allow_ksf)
     passed = q_min >= -1e-8 and q_max <= q_allow_ksf + 1e-9
     return CheckResult(
         name,
         passed,
-        "info" if passed else "major",
+        "info" if passed else "fatal",
         f"q_max={q_max:.4f} ksf, q_min={q_min:.4f} ksf, q_allow={q_allow_ksf:.4f} ksf.",
         q_max,
         q_allow_ksf,
@@ -335,6 +404,8 @@ def check_kern_and_bearing(
 
 def check_frost_embedment(Df_in: float, frost_depth_in: float, interior_heated: bool) -> CheckResult:
     """Exterior footings must extend to at least the frost depth, in inches."""
+    if not (math.isfinite(Df_in) and math.isfinite(frost_depth_in)):
+        return CheckResult("frost_embedment", False, "fatal", "Depths must be finite inches.", None, ">=0")
     required = 0.0 if interior_heated else frost_depth_in
     if Df_in < 0.0 or frost_depth_in < 0.0:
         return CheckResult("frost_embedment", False, "fatal", "Depths must be non-negative inches.", Df_in, required)
@@ -342,7 +413,7 @@ def check_frost_embedment(Df_in: float, frost_depth_in: float, interior_heated: 
     return CheckResult(
         "frost_embedment",
         passed,
-        "info" if passed else "major",
+        "info" if passed else "fatal",
         f"Footing depth {Df_in:.2f} in vs required {required:.2f} in (interior_heated={interior_heated}).",
         Df_in,
         required,
@@ -351,6 +422,8 @@ def check_frost_embedment(Df_in: float, frost_depth_in: float, interior_heated: 
 
 def check_pressure_unit_label(q_allow: float, stated_unit: str) -> CheckResult:
     """Reject unit mixups using plausible allowable-bearing windows."""
+    if not math.isfinite(q_allow):
+        return CheckResult("pressure_unit_label", False, "fatal", "Allowable pressure must be finite.", None, stated_unit)
     unit = stated_unit.strip().lower()
     windows = {
         "ksf": (0.5, 40.0),
@@ -380,9 +453,16 @@ def check_six_pad_settlements(
 ) -> CheckResult:
     """Require six pads, each <= 1.0 in, and max-min <= 0.50 in."""
     name = "six_pad_settlement"
-    vals = [float(v) for v in settlements_in]
+    if not (math.isfinite(total_limit_in) and math.isfinite(diff_limit_in)) or total_limit_in <= 0.0 or diff_limit_in < 0.0:
+        return CheckResult(name, False, "fatal", "Settlement limits must be finite.", None, DIFFERENTIAL_LIMIT_IN)
+    try:
+        vals = [float(v) for v in settlements_in]
+    except (TypeError, ValueError):
+        return CheckResult(name, False, "fatal", "Pad settlements must be numeric.", None, total_limit_in)
     if len(vals) != 6:
         return CheckResult(name, False, "fatal", f"Expected 6 pad settlements, found {len(vals)}.", len(vals), 6)
+    if not all(math.isfinite(v) for v in vals):
+        return CheckResult(name, False, "fatal", "Pad settlements must be finite.", None, total_limit_in)
     if any(v < 0.0 for v in vals):
         return CheckResult(name, False, "fatal", "Settlement cannot be negative.", min(vals), total_limit_in)
     peak = max(vals)
@@ -403,6 +483,8 @@ def check_gross_pressure_includes_self_weight(
 ) -> CheckResult:
     """Gross allowable bearing must include footing self-weight. Net allowable does not."""
     name = "gross_vs_net_bearing"
+    if not (math.isfinite(P_service_kip) and math.isfinite(footing_weight_kip)):
+        return CheckResult(name, False, "fatal", "Loads must be finite.", None, ">=0 kip")
     if P_service_kip <= 0.0 or footing_weight_kip < 0.0:
         return CheckResult(
             name, False, "fatal", "Service load must be positive and footing weight non-negative.", footing_weight_kip, ">=0 kip"
@@ -421,7 +503,7 @@ def check_gross_pressure_includes_self_weight(
         return CheckResult(
             name,
             False,
-            "major",
+            "fatal",
             "Gross allowable bearing requires footing self-weight in the soil pressure.",
             0.0,
             ">0 kip",
@@ -462,16 +544,104 @@ def locate_submission_zip(root_dir: str | Path) -> Path | None:
     return None
 
 
-def _check_pad_records(pads: Any) -> list[CheckResult]:
+class _NonFiniteJsonError(ValueError):
+    pass
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise _NonFiniteJsonError(f"Non-finite JSON constant {token!r} is not allowed.")
+
+
+def _finite(value: Any, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be numeric, not bool")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} is not numeric") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite")
+    return number
+
+
+def _scan_json_nonfinite(obj: Any, prefix: str = "$") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            hits.extend(_scan_json_nonfinite(val, f"{prefix}.{key}"))
+            if len(hits) >= 5:
+                return hits
+    elif isinstance(obj, list):
+        for idx, val in enumerate(obj):
+            hits.extend(_scan_json_nonfinite(val, f"{prefix}[{idx}]"))
+            if len(hits) >= 5:
+                return hits
+    elif isinstance(obj, float) and not math.isfinite(obj):
+        hits.append(f"{prefix} is non-finite ({obj})")
+    elif isinstance(obj, str) and obj.strip().lower() in _NONFINITE_TOKENS:
+        hits.append(f"{prefix} has non-finite token {obj!r}")
+    return hits
+
+
+def _to_ksf(value: float, unit: str, *, check_allow_window: bool = False) -> float:
+    """Convert a labeled pressure into ksf, optionally enforcing the allowable-bearing window."""
+    if not math.isfinite(value):
+        raise ValueError("pressure must be finite")
+    if check_allow_window:
+        label = check_pressure_unit_label(value, unit)
+        if not label.passed:
+            raise ValueError(label.message)
+    key = unit.strip().lower()
+    if key == "ksf":
+        converted = value
+    elif key == "psf":
+        converted = value / 1000.0
+    elif key == "kpa":
+        converted = value * KSF_PER_KPA
+    else:
+        raise ValueError(f"unrecognized pressure unit '{unit}'")
+    if not math.isfinite(converted):
+        raise ValueError("converted pressure must be finite")
+    if check_allow_window:
+        window = check_pressure_unit_label(converted, "ksf")
+        if not window.passed:
+            raise ValueError(window.message)
+    return converted
+
+
+def _close(reported: float, expected: float, rel: float = 0.02, abs_tol: float = 0.02) -> bool:
+    scale = max(abs(expected), abs(reported), 1e-9)
+    return abs(reported - expected) <= max(abs_tol, rel * scale)
+
+
+def _member(names: list[str], required: str) -> str | None:
+    return next((name for name in names if name == required or name.endswith("/" + required)), None)
+
+
+def _canonical_zips(root: Path) -> list[Path]:
+    found: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for rel in _rel_candidates()[:3]:
+        cand = root / rel
+        if cand.is_file():
+            resolved = cand.resolve()
+            if resolved not in seen_resolved:
+                seen_resolved.add(resolved)
+                found.append(cand)
+    return found
+
+
+def _check_pad_records(pads: Any) -> tuple[list[CheckResult], list[float], list[float]]:
     results: list[CheckResult] = []
     if not isinstance(pads, list):
         results.append(CheckResult("pad_records", False, "fatal", "pads must be a list of 6 objects.", None, 6))
-        return results
+        return results, [], []
     if len(pads) != 6:
         results.append(CheckResult("pad_count", False, "fatal", f"Expected 6 building pads, found {len(pads)}.", len(pads), 6))
-        return results
+        return results, [], []
     ids: list[str] = []
     settlements: list[float] = []
+    fs_values: list[float] = []
     systems_ok = True
     pressure_ok = True
     size_ok = True
@@ -479,33 +649,165 @@ def _check_pad_records(pads: Any) -> list[CheckResult]:
     for i, pad in enumerate(pads):
         if not isinstance(pad, dict):
             results.append(CheckResult("pad_records", False, "fatal", f"Pad index {i} is not an object.", i, "object"))
-            return results
+            return results, settlements, fs_values
         for key in ("id", "system", "B_ft", "L_ft", "q_service_ksf", "q_allow_ksf", "settlement_in"):
             if key not in pad:
                 results.append(CheckResult("pad_schema", False, "fatal", f"Pad {i} missing {key}.", key, "present"))
-                return results
-        ids.append(str(pad["id"]))
+                return results, settlements, fs_values
+        pid = str(pad["id"])
+        ids.append(pid)
         system = pad["system"]
         if system not in ("spread_footing", "aggregate_pier"):
             systems_ok = False
+        unit = str(pad.get("pressure_unit") or "ksf")
         try:
-            breadth = float(pad["B_ft"])
-            length = float(pad["L_ft"])
-            q_service = float(pad["q_service_ksf"])
-            q_allow = float(pad["q_allow_ksf"])
-            settlement = float(pad["settlement_in"])
-        except (TypeError, ValueError):
-            results.append(
-                CheckResult("pad_schema", False, "fatal", f"Pad {pad.get('id')} has non-numeric values.", None, "numeric")
-            )
-            return results
+            breadth = _finite(pad["B_ft"], f"{pid}.B_ft")
+            length = _finite(pad["L_ft"], f"{pid}.L_ft")
+            q_service_raw = _finite(pad["q_service_ksf"], f"{pid}.q_service_ksf")
+            q_allow_raw = _finite(pad["q_allow_ksf"], f"{pid}.q_allow_ksf")
+            settlement = _finite(pad["settlement_in"], f"{pid}.settlement_in")
+            q_service = _to_ksf(q_service_raw, unit, check_allow_window=False)
+            q_allow = _to_ksf(q_allow_raw, unit, check_allow_window=True)
+        except ValueError as exc:
+            msg = str(exc)
+            if "window" in msg.lower() or "pressure unit" in msg.lower():
+                pressure_ok = False
+                results.append(CheckResult("pressure_unit_label", False, "fatal", f"Pad {pid}: {msg}", pad.get("q_allow_ksf"), unit))
+                settlements.append(0.0)
+                continue
+            results.append(CheckResult("pad_schema", False, "fatal", msg, None, "finite"))
+            return results, settlements, fs_values
         if not (2.0 <= breadth <= 80.0 and 2.0 <= length <= 80.0):
             size_ok = False
-        if q_allow <= 0.0 or q_service < 0.0 or q_service > q_allow + 1e-9:
+        if q_allow <= 0.0 or q_service <= 0.0 or q_service > q_allow + 1e-9:
             pressure_ok = False
-        if not check_pressure_unit_label(q_allow, "ksf").passed:
-            pressure_ok = False
-        settlements.append(settlement)
+
+        # Optional strength-model consistency (undrained phi=0/Ngamma=0 vs drained Meyerhof)
+        strength_keys = ("strength_model", "phi_deg", "Ngamma", "c_u_ksf")
+        if any(k in pad for k in strength_keys):
+            model = pad.get("strength_model")
+            if model not in ("undrained", "drained"):
+                results.append(CheckResult("strength_model", False, "fatal", f"Pad {pid} strength_model must be undrained or drained.", model, "undrained|drained"))
+                return results, settlements, fs_values
+            try:
+                phi = _finite(pad["phi_deg"], f"{pid}.phi_deg") if "phi_deg" in pad else 0.0
+                ng = _finite(pad.get("Ngamma", 0.0), f"{pid}.Ngamma")
+                cu = _finite(pad.get("c_u_ksf", 0.0), f"{pid}.c_u_ksf") if pad.get("c_u_ksf") is not None else 0.0
+            except ValueError as exc:
+                results.append(CheckResult("strength_model", False, "fatal", str(exc), None, "finite"))
+                return results, settlements, fs_values
+            if model == "undrained" and (abs(phi) > 1e-9 or abs(ng) > 1e-9):
+                results.append(CheckResult("strength_model", False, "fatal", f"Pad {pid}: undrained phi=0 must use Ngamma=0.", ng, 0.0))
+                return results, settlements, fs_values
+            if model == "drained":
+                if "phi_deg" not in pad or phi <= 0.0:
+                    results.append(CheckResult("strength_model", False, "fatal", f"Pad {pid}: drained model requires phi_deg > 0.", phi, ">0"))
+                    return results, settlements, fs_values
+                if cu > 0.0:
+                    results.append(CheckResult("strength_model", False, "fatal", f"Pad {pid}: drained phi combined with undrained c_u_ksf.", cu, 0.0))
+                    return results, settlements, fs_values
+                if "Ngamma" in pad:
+                    try:
+                        expect_ng = meyerhof_bearing_factors(phi)["Ngamma"]
+                    except ValueError as exc:
+                        results.append(CheckResult("strength_model", False, "fatal", str(exc), phi, "[0, 45]"))
+                        return results, settlements, fs_values
+                    if not _close(ng, expect_ng, rel=0.02, abs_tol=0.05):
+                        results.append(CheckResult("strength_model", False, "fatal", f"Pad {pid}: reported Ngamma does not match Meyerhof.", ng, expect_ng))
+                        return results, settlements, fs_values
+
+        # Optional kern + self-weight block
+        kern_keys = ("P_service_kip", "footing_weight_kip", "q_allow_is_net", "M_about_x_kipft", "M_about_y_kipft")
+        p_used: float | None = None
+        q_demand_ksf = q_service
+        if any(k in pad for k in kern_keys):
+            for k in kern_keys:
+                if k not in pad:
+                    results.append(CheckResult("pad_schema", False, "fatal", f"Pad {pid} missing {k}.", k, "present"))
+                    return results, settlements, fs_values
+            if not isinstance(pad["q_allow_is_net"], bool):
+                results.append(CheckResult("pad_schema", False, "fatal", f"Pad {pid}.q_allow_is_net must be a JSON boolean.", pad["q_allow_is_net"], "bool"))
+                return results, settlements, fs_values
+            try:
+                p_kip = _finite(pad["P_service_kip"], f"{pid}.P_service_kip")
+                weight = _finite(pad["footing_weight_kip"], f"{pid}.footing_weight_kip")
+                mx = _finite(pad["M_about_x_kipft"], f"{pid}.M_about_x_kipft")
+                my = _finite(pad["M_about_y_kipft"], f"{pid}.M_about_y_kipft")
+            except ValueError as exc:
+                results.append(CheckResult("pad_schema", False, "fatal", str(exc), None, "finite"))
+                return results, settlements, fs_values
+            p_used = p_kip if pad["q_allow_is_net"] else p_kip + weight
+            kern = check_kern_and_bearing(p_used, breadth, length, mx, my, q_allow)
+            results.append(kern)
+            if not kern.passed or not isinstance(kern.measured, float):
+                pressure_ok = False
+            else:
+                q_demand_ksf = float(kern.measured)
+                if not _close(q_service, q_demand_ksf, rel=0.02, abs_tol=0.05):
+                    results.append(CheckResult("pad_bearing_pressure", False, "fatal", f"Pad {pid} q_service_ksf must match computed q_max.", q_service, q_demand_ksf))
+                    pressure_ok = False
+            results.append(check_gross_pressure_includes_self_weight(p_kip, weight, pad["q_allow_is_net"]))
+
+        # Optional static bearing FS / q_ult verification
+        if "q_ult_ksf" in pad:
+            try:
+                q_ult = _to_ksf(_finite(pad["q_ult_ksf"], f"{pid}.q_ult_ksf"), unit, check_allow_window=False)
+            except ValueError as exc:
+                results.append(CheckResult("static_bearing_fs", False, "fatal", str(exc), None, BEARING_FS_MIN))
+                return results, settlements, fs_values
+            fs_res = check_static_bearing_fs(q_ult, q_demand_ksf)
+            results.append(fs_res)
+            if fs_res.passed and isinstance(fs_res.measured, float):
+                fs_values.append(float(fs_res.measured))
+        if "bearing_fs" in pad or "fs" in pad:
+            raw_fs = pad.get("bearing_fs") if "bearing_fs" in pad else pad.get("fs")
+            try:
+                rep_fs = _finite(raw_fs, f"{pid}.bearing_fs")
+            except ValueError as exc:
+                results.append(CheckResult("static_bearing_fs", False, "fatal", str(exc), None, BEARING_FS_MIN))
+                return results, settlements, fs_values
+            if rep_fs + 1e-9 < BEARING_FS_MIN:
+                results.append(CheckResult("static_bearing_fs", False, "fatal", f"Pad {pid} bearing FS={rep_fs:.3f} < {BEARING_FS_MIN:.1f}.", rep_fs, BEARING_FS_MIN))
+            elif "q_ult_ksf" not in pad:
+                fs_values.append(rep_fs)
+
+        # Optional frost embedment verification
+        frost_keys = ("Df_in", "frost_depth_in", "interior_heated")
+        if any(k in pad for k in frost_keys):
+            for k in frost_keys:
+                if k not in pad:
+                    results.append(CheckResult("pad_schema", False, "fatal", f"Pad {pid} missing {k}.", k, "present"))
+                    return results, settlements, fs_values
+            if not isinstance(pad["interior_heated"], bool):
+                results.append(CheckResult("pad_schema", False, "fatal", f"Pad {pid}.interior_heated must be a JSON boolean.", pad["interior_heated"], "bool"))
+                return results, settlements, fs_values
+            try:
+                df_in = _finite(pad["Df_in"], f"{pid}.Df_in")
+                frost_in = _finite(pad["frost_depth_in"], f"{pid}.frost_depth_in")
+            except ValueError as exc:
+                results.append(CheckResult("frost_embedment", False, "fatal", str(exc), None, ">=0"))
+                return results, settlements, fs_values
+            results.append(check_frost_embedment(df_in, frost_in, pad["interior_heated"]))
+
+        # Optional elastic settlement recomputation
+        elastic_keys = ("nu", "influence_factor", "E_ksf")
+        elastic_val: float | None = None
+        if any(k in pad for k in elastic_keys):
+            for k in elastic_keys:
+                if k not in pad:
+                    results.append(CheckResult("pad_schema", False, "fatal", f"Pad {pid} missing {k}.", k, "present"))
+                    return results, settlements, fs_values
+            try:
+                nu_v = _finite(pad["nu"], f"{pid}.nu")
+                inf_v = _finite(pad["influence_factor"], f"{pid}.influence_factor")
+                e_v = _finite(pad["E_ksf"], f"{pid}.E_ksf")
+                q_avg = (p_used / (breadth * length)) if p_used is not None else q_service
+                elastic_val = elastic_settlement_in(q_avg, breadth, nu_v, inf_v, e_v)
+            except ValueError as exc:
+                results.append(CheckResult("elastic_settlement", False, "fatal", str(exc), None, TOTAL_SETTLEMENT_LIMIT_IN))
+                return results, settlements, fs_values
+
+        predicted_settlement = elastic_val if elastic_val is not None else settlement
         if system == "aggregate_pier":
             ar = pad.get("area_replacement")
             stiffness = pad.get("stiffness_ratio")
@@ -513,13 +815,41 @@ def _check_pad_records(pads: Any) -> list[CheckResult]:
                 pier_ok = False
             else:
                 try:
-                    ar_f = float(ar)
-                    n_f = float(stiffness)
-                except (TypeError, ValueError):
+                    ar_f = _finite(ar, f"{pid}.area_replacement")
+                    n_f = _finite(stiffness, f"{pid}.stiffness_ratio")
+                except ValueError:
                     pier_ok = False
                 else:
                     if not (0.05 <= ar_f <= 0.35 and 2.0 <= n_f <= 40.0):
                         pier_ok = False
+                    pier_detail_keys = ("settlement_untreated_in", "q_soil_allow_ksf", "q_pier_allow_ksf")
+                    if any(k in pad for k in pier_detail_keys):
+                        if any(k not in pad for k in pier_detail_keys):
+                            pier_ok = False
+                        else:
+                            try:
+                                untreated = _finite(pad["settlement_untreated_in"], f"{pid}.settlement_untreated_in")
+                                q_soil_allow = _to_ksf(_finite(pad["q_soil_allow_ksf"], f"{pid}.q_soil_allow_ksf"), unit, check_allow_window=False)
+                                q_pier_allow = _to_ksf(_finite(pad["q_pier_allow_ksf"], f"{pid}.q_pier_allow_ksf"), unit, check_allow_window=False)
+                            except ValueError as exc:
+                                results.append(CheckResult("aggregate_pier_parameters", False, "fatal", str(exc), None, "finite"))
+                                return results, settlements, fs_values
+                            q_avg = (p_used / (breadth * length)) if p_used is not None else q_service
+                            pier_res = check_aggregate_pier_design(untreated, ar_f, n_f, q_avg, q_soil_allow, q_pier_allow)
+                            results.append(pier_res)
+                            if not pier_res.passed:
+                                pier_ok = False
+                            else:
+                                predicted_settlement = aggregate_pier_improved_settlement_in(untreated, ar_f, n_f)
+                                if elastic_val is not None and not _close(elastic_val, untreated, rel=0.02, abs_tol=0.02):
+                                    results.append(CheckResult("elastic_settlement", False, "fatal", f"Pad {pid}: untreated settlement must match elastic settlement.", untreated, elastic_val))
+                                    pier_ok = False
+
+        if elastic_val is not None and not _close(settlement, predicted_settlement, rel=0.02, abs_tol=0.02):
+            results.append(CheckResult("elastic_settlement", False, "fatal", f"Pad {pid}: reported settlement does not match code-basis formula.", settlement, predicted_settlement))
+            pressure_ok = False
+
+        settlements.append(predicted_settlement)
     unique_ok = len(set(ids)) == 6
     results.append(
         CheckResult("pad_ids_unique", unique_ok, "info" if unique_ok else "fatal", f"Pad ids: {ids}", len(set(ids)), 6)
@@ -536,7 +866,7 @@ def _check_pad_records(pads: Any) -> list[CheckResult]:
     )
     results.append(
         CheckResult(
-            "pad_plan_size", size_ok, "info" if size_ok else "major", "Plan dimensions within 2 to 80 ft.", size_ok, True
+            "pad_plan_size", size_ok, "info" if size_ok else "fatal", "Plan dimensions within 2 to 80 ft.", size_ok, True
         )
     )
     results.append(
@@ -560,6 +890,45 @@ def _check_pad_records(pads: Any) -> list[CheckResult]:
         )
     )
     results.append(check_six_pad_settlements(settlements))
+    return results, settlements, fs_values
+
+
+def _check_register(
+    payload: bytes,
+    q_max_fs: float | None,
+    peak_in: float,
+    diff_in: float,
+) -> list[CheckResult]:
+    try:
+        rows = json.loads(payload.decode("utf-8"), parse_constant=_reject_nonfinite_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, _NonFiniteJsonError) as exc:
+        return [CheckResult("constraint_register", False, "fatal", f"Register is not valid finite JSON: {exc}", None, REGISTER_MEMBER)]
+    nonfinite_hits = _scan_json_nonfinite(rows, REGISTER_MEMBER)
+    if nonfinite_hits:
+        return [CheckResult("constraint_register", False, "fatal", "; ".join(nonfinite_hits), None, "finite")]
+    items = rows.get("rows") if isinstance(rows, dict) else rows
+    if not isinstance(items, list):
+        return [CheckResult("constraint_register", False, "fatal", "Register rows must be a list.", None, 8)]
+    families: dict[str, float] = {}
+    for row in items:
+        if not isinstance(row, dict) or "family" not in row or "value" not in row:
+            return [CheckResult("constraint_register", False, "fatal", "Each register row needs family and value.", None, "family,value")]
+        try:
+            families[str(row["family"])] = _finite(row["value"], str(row["family"]))
+        except ValueError as exc:
+            return [CheckResult("constraint_register", False, "fatal", str(exc), None, "finite")]
+    missing = [name for name in REQUIRED_REGISTER_FAMILIES if name not in families]
+    if missing or len(items) < 8:
+        return [CheckResult("constraint_register", False, "fatal", f"Register missing {missing or 'rows'}.", len(items), 8)]
+    results = [CheckResult("constraint_register", True, "info", "Eight finite register families present.", len(items), 8)]
+    if families["bearing_fs"] + 1e-9 < BEARING_FS_MIN:
+        results.append(CheckResult("constraint_register", False, "fatal", "Register bearing_fs is below 3.0.", families["bearing_fs"], BEARING_FS_MIN))
+    elif q_max_fs is not None and not _close(families["bearing_fs"], q_max_fs, rel=0.02, abs_tol=0.05):
+        results.append(CheckResult("constraint_register", False, "fatal", "Register bearing_fs disagrees with computed FS.", families["bearing_fs"], q_max_fs))
+    if not _close(families["settlement_total"], peak_in, rel=0.02, abs_tol=0.02):
+        results.append(CheckResult("constraint_register", False, "fatal", "Register settlement_total disagrees with recomputed peak.", families["settlement_total"], peak_in))
+    if not _close(families["settlement_differential"], diff_in, rel=0.02, abs_tol=0.02):
+        results.append(CheckResult("constraint_register", False, "fatal", "Register differential disagrees with recomputed pads.", families["settlement_differential"], diff_in))
     return results
 
 
@@ -597,14 +966,38 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
         return {"passed": False, "score_estimate": 0.0, "checks": checks, "blocking_errors": blocking}
 
     add(CheckResult("submission_zip_present", True, "info", f"Found {zpath.name}.", zpath.name, "submission.zip"))
+    canonical = _canonical_zips(Path(root_dir))
+    if len(canonical) >= 2:
+        digests: list[tuple[str | None, str | None]] = []
+        for path in canonical:
+            try:
+                with zipfile.ZipFile(path, "r") as archive:
+                    c_names = archive.namelist()
+                    m_name = _member(c_names, REQUIRED_MEMBER)
+                    r_name = _member(c_names, REGISTER_MEMBER)
+                    m_dig = None if m_name is None else hashlib.sha256(archive.read(m_name)).hexdigest()
+                    r_dig = None if r_name is None else hashlib.sha256(archive.read(r_name)).hexdigest()
+                    digests.append((m_dig, r_dig))
+            except zipfile.BadZipFile:
+                add(CheckResult("submission_zip_integrity", False, "fatal", f"Archive {path} is not a valid zip file.", None, "valid zip"))
+                return _finalize(checks, blocking)
+        if len(set(digests)) != 1:
+            add(CheckResult("dual_path_parity", False, "fatal", "Canonical submission zips disagree.", digests, "equal"))
+            return _finalize(checks, blocking)
+
     names: list[str] = []
     payload: bytes | None = None
+    register_payload: bytes | None = None
     try:
         with zipfile.ZipFile(zpath, "r") as archive:
             bad = archive.testzip()
             names = archive.namelist()
-            if REQUIRED_MEMBER in names:
-                payload = archive.read(REQUIRED_MEMBER)
+            member = _member(names, REQUIRED_MEMBER)
+            if member is not None:
+                payload = archive.read(member)
+            reg_member = _member(names, REGISTER_MEMBER)
+            if reg_member is not None:
+                register_payload = archive.read(reg_member)
     except zipfile.BadZipFile:
         add(CheckResult("submission_zip_integrity", False, "fatal", "Archive is not a valid zip file.", None, "valid zip"))
         return {"passed": False, "score_estimate": 0.0, "checks": checks, "blocking_errors": blocking}
@@ -625,26 +1018,54 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
     add(CheckResult("required_member", True, "info", f"{REQUIRED_MEMBER} present.", REQUIRED_MEMBER, REQUIRED_MEMBER))
 
     try:
-        data = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        add(CheckResult("strategy_json", False, "fatal", f"foundation_strategy.json is not UTF-8 JSON: {exc}", None, "json"))
+        data = json.loads(payload.decode("utf-8"), parse_constant=_reject_nonfinite_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, _NonFiniteJsonError) as exc:
+        add(CheckResult("strategy_json", False, "fatal", f"foundation_strategy.json is not finite UTF-8 JSON: {exc}", None, "json"))
+        return _finalize(checks, blocking)
+    nonfinite_hits = _scan_json_nonfinite(data, REQUIRED_MEMBER)
+    if nonfinite_hits:
+        add(CheckResult("strategy_json", False, "fatal", "; ".join(nonfinite_hits), None, "finite"))
         return _finalize(checks, blocking)
     if not isinstance(data, dict) or "pads" not in data:
         add(CheckResult("strategy_json", False, "fatal", "JSON must be an object with a pads array.", None, "pads"))
         return _finalize(checks, blocking)
     add(CheckResult("strategy_json", True, "info", "Parsed foundation strategy JSON.", "ok", "ok"))
 
-    for result in _check_pad_records(data["pads"]):
+    for cost_key in ("capex_usd", "installed_cost", "cost_usd"):
+        if cost_key in data and data[cost_key] is not None:
+            try:
+                cost_v = _finite(data[cost_key], cost_key)
+                if cost_v < 0.0:
+                    raise ValueError(f"{cost_key} must be >= 0")
+            except ValueError as exc:
+                add(CheckResult("capex_usd", False, "fatal", str(exc), data[cost_key], "finite >= 0"))
+                return _finalize(checks, blocking)
+
+    pad_results, recomputed_settlements, fs_values = _check_pad_records(data["pads"])
+    for result in pad_results:
         add(result)
+
+    if register_payload is not None:
+        settle_res = next((r for r in pad_results if r.name == "six_pad_settlement"), None)
+        if settle_res is None or len(recomputed_settlements) != 6 or not isinstance(settle_res.measured, float):
+            add(CheckResult("constraint_register", False, "fatal", "Register parity requires 6 valid pad settlements.", None, "parity"))
+        else:
+            q_max_fs = min(fs_values) if fs_values else None
+            for result in _check_register(register_payload, q_max_fs, max(recomputed_settlements), float(settle_res.measured)):
+                add(result)
 
     message = final_message or ""
     if message:
         lowered = message.lower()
+        fs_match = _FINAL_MSG_FS_RE.search(message)
+        low_fs_claim = bool(fs_match and float(fs_match.group(1)) + 1e-9 < BEARING_FS_MIN)
         contradiction = (
             ("zero settlement" in lowered)
             or ("fs=1" in lowered)
             or ("fs = 1" in lowered)
             or ("ignore frost" in lowered)
+            or low_fs_claim
+            or bool(_TEXT_NONFINITE_RE.search(message))
         )
         if contradiction:
             add(
@@ -652,7 +1073,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
                     "final_message_consistency",
                     False,
                     "fatal",
-                    "Final message contradicts foundation acceptance criteria.",
+                    "Final message contradicts foundation acceptance criteria or reports non-finite values.",
                     message,
                     "no contradiction",
                 )

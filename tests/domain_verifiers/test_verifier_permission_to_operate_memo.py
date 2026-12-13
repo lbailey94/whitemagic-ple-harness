@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import zipfile
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from harness.domain_verifiers.verifier_permission_to_operate_memo import (
     ANSI_240_RANGE_A_MIN_V,
     K_COPPER_OHM_CMIL_PER_FT,
     TASK_SPEC,
+    _read_text,
     check_ac_voltage_drop_copper,
     check_busbar_120_percent,
     check_pv_source_circuit_ampacity,
@@ -262,3 +265,169 @@ def test_empty_zip_is_blocking_even_with_a_valid_memo(tmp_path: Path):
     zip_check = next(item for item in report["checks"] if item["name"] == "zip_integrity")
     assert zip_check["passed"] is False
     assert zip_check["measured"] == pytest.approx(1.0)
+
+
+_PTO_OK_MEMO = """
+Permission to operate the office photovoltaic system.
+Interconnection complies with IEEE 1547-2018 and UL 1741 SB anti-islanding.
+Rapid shutdown is provided under NEC 690.12.
+Equipment grounding is provided under NEC 690.43.
+The single-line diagram is filed with this memo.
+v_oc_stc_v: 40
+n_series: 10
+beta_voc_per_c: -0.003
+t_min_c: -15
+inverter_max_dc_v: 448
+i_sc_a: 8
+n_parallel: 1
+base_ampacity_a: 12.5
+temp_correction: 1
+conduit_adjustment: 0.8
+bus_rating_a: 200
+main_ocpd_a: 200
+inverter_continuous_ac_a: 32
+current_a: 10
+length_ft: 100
+circular_mils: 6450
+voltage_v: 200
+length_unit: feet
+measured_v: 240
+"""
+
+
+def _write_pto_tree(root: Path, memo: str) -> None:
+    (root / "filesystem").mkdir(parents=True)
+    (root / "app" / "output").mkdir(parents=True)
+    (root / "app" / "tools" / ".apps_data").mkdir(parents=True)
+    (root / "filesystem" / "single_line.txt").write_text("single-line 240 V\n", encoding="utf-8")
+    (root / "app" / "output" / "pto_memo.md").write_text(memo, encoding="utf-8")
+
+
+def test_pto_stc_beta_and_nonfinite_guards():
+    assert check_string_voc_cold(40.0, 10, -0.003, 25.0, 600.0).passed is False
+    assert check_string_voc_cold(40.0, 10, 0.003, -15.0, 600.0).passed is False
+    assert check_string_voc_cold(40.0, 10, -0.00003, -15.0, 600.0).passed is False
+    assert check_string_voc_cold(40.0, 10, -0.3, -15.0, 600.0).passed is False
+    assert check_string_voc_cold(40.0, 10, math.nan, -15.0, 600.0).passed is False
+
+    assert check_pv_source_circuit_ampacity(8.0, 1, math.inf, 1.0, 1.0).passed is False
+    assert check_pv_source_circuit_ampacity(8.0, 1, 15.0, math.nan, 1.0).passed is False
+    assert check_pv_source_circuit_ampacity(8.0, 1, 8.0, 1.0, 1.0).passed is False
+
+    assert check_busbar_120_percent(math.inf, 200.0, 32.0).passed is False
+    assert check_busbar_120_percent(200.0, 200.0, 0.0).passed is False
+    assert check_busbar_120_percent(200.0, math.nan, 32.0).passed is False
+
+    assert check_service_voltage_range_a(math.inf).passed is False
+    assert check_service_voltage_range_a(math.nan).passed is False
+
+    assert check_ac_voltage_drop_copper(10.0, 100.0, 6450.0, 200.0, length_unit="feet").passed is True
+    assert check_ac_voltage_drop_copper(10.0, 100.0, 6450.0, 200.0, length_unit="FT").passed is True
+    assert check_ac_voltage_drop_copper(math.inf, 100.0, 6450.0, 200.0).passed is False
+
+
+def test_pto_negated_statements_range_a_and_one_way_fail(tmp_path: Path):
+    _write_pto_tree(
+        tmp_path / "neg_msg",
+        "Permission to operate.\nIEEE 1547.\nThe single-line is attached.\nMeasured service voltage is 240 V.\n",
+    )
+    denied = verify_deliverables(tmp_path / "neg_msg", final_message="Permission denied for this draft package.")
+    assert denied["passed"] is False
+
+    _write_pto_tree(
+        tmp_path / "neg_memo",
+        "This is not a permission to operate.\nIEEE 1547.\nSingle-line attached.\nService is 240 V.\n",
+    )
+    assert verify_deliverables(tmp_path / "neg_memo", final_message="Permission to operate granted.")["passed"] is False
+
+    _write_pto_tree(
+        tmp_path / "bad_v",
+        "Permission to operate.\nIEEE 1547.\nSingle-line attached.\nMeasured service voltage is 208 V.\n",
+    )
+    bad_v = verify_deliverables(tmp_path / "bad_v", final_message="Permission to operate granted.")
+    assert bad_v["passed"] is False
+    assert any(c["name"] == "service_voltage_range_a" and not c["passed"] for c in bad_v["checks"])
+
+    _write_pto_tree(
+        tmp_path / "oneway",
+        _PTO_OK_MEMO + "\nVoltage drop computed using one-way length only.\n",
+    )
+    oneway = verify_deliverables(tmp_path / "oneway", final_message="Permission to operate granted.")
+    assert oneway["passed"] is False
+    assert any(c["name"] == "voltage_drop_round_trip" and not c["passed"] for c in oneway["checks"])
+
+
+def test_pto_nonfinite_json_partial_keys_and_unreadable_fail(tmp_path: Path):
+    with pytest.raises(OSError):
+        _read_text(tmp_path / "does_not_exist.md")
+
+    _write_pto_tree(tmp_path / "nan_json", _PTO_OK_MEMO)
+    (tmp_path / "nan_json" / "app" / "output" / "pto_claims.json").write_text(
+        '{"measured_v": NaN}',
+        encoding="utf-8",
+    )
+    assert verify_deliverables(tmp_path / "nan_json", final_message="Permission to operate granted.")["passed"] is False
+
+    _write_pto_tree(
+        tmp_path / "partial",
+        "Permission to operate.\nIEEE 1547.\nSingle-line attached.\nMeasured service voltage is 240 V.\nv_oc_stc_v: 40\n",
+    )
+    partial = verify_deliverables(tmp_path / "partial", final_message="Permission to operate granted.")
+    assert partial["passed"] is False
+    assert 0.0 < partial["score_estimate"] < 100.0
+
+    _write_pto_tree(tmp_path / "nullbytes", _PTO_OK_MEMO)
+    (tmp_path / "nullbytes" / "app" / "output" / "bad.txt").write_bytes(b"Permission to operate\x00")
+    assert verify_deliverables(tmp_path / "nullbytes", final_message="Permission to operate granted.")["passed"] is False
+
+
+def test_pto_code_basis_memo_and_json_claims_pass(tmp_path: Path):
+    _write_pto_tree(tmp_path / "ok_memo", _PTO_OK_MEMO)
+    report = verify_deliverables(tmp_path / "ok_memo", final_message="Permission to operate the office PV system.")
+    assert report["passed"] is True
+    assert report["blocking_errors"] == []
+
+    _write_pto_tree(
+        tmp_path / "ok_json",
+        "Permission to operate.\nIEEE 1547.\nSingle-line attached.\nService voltage is 240 V.\n",
+    )
+    claims = {
+        "v_oc_stc_v": 40.0,
+        "n_series": 10,
+        "beta_voc_per_c": -0.003,
+        "t_min_c": -15.0,
+        "inverter_max_dc_v": 448.0,
+        "i_sc_a": 8.0,
+        "n_parallel": 1,
+        "base_ampacity_a": 12.5,
+        "temp_correction": 1.0,
+        "conduit_adjustment": 0.8,
+        "bus_rating_a": 200.0,
+        "main_ocpd_a": 200.0,
+        "inverter_continuous_ac_a": 32.0,
+        "current_a": 10.0,
+        "length_ft": 100.0,
+        "circular_mils": 6450.0,
+        "voltage_v": 200.0,
+        "length_unit": "feet",
+        "measured_v": 240.0,
+    }
+    claims_path = tmp_path / "ok_json" / "app" / "output" / "pto_claims.json"
+    claims_path.write_text(json.dumps(claims), encoding="utf-8")
+    assert verify_deliverables(tmp_path / "ok_json", final_message="Permission to operate granted.")["passed"] is True
+
+    claims["length_unit"] = "m"
+    claims_path.write_text(json.dumps(claims), encoding="utf-8")
+    assert verify_deliverables(tmp_path / "ok_json", final_message="Permission to operate granted.")["passed"] is False
+
+
+def test_pto_range_a_and_ampacity_equality_pass():
+    at_inverter = check_string_voc_cold(40.0, 10, -0.003, -15.0, 448.0)
+    assert at_inverter.measured == pytest.approx(448.0)
+    assert at_inverter.passed is True
+    amp = check_pv_source_circuit_ampacity(8.0, 1, 12.5, 1.0, 0.8)
+    assert amp.measured == pytest.approx(10.0)
+    assert amp.passed is True
+    bus = check_busbar_120_percent(200.0, 200.0, 32.0)
+    assert bus.measured == pytest.approx(240.0)
+    assert bus.passed is True

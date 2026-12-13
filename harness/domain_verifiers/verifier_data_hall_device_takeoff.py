@@ -16,7 +16,7 @@ import json
 import math
 import zipfile
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -107,9 +107,31 @@ class CheckResult:
         }
 
 
+def _finite(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _strict_float(value: Any, label: str = 'value') -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f'{label} must be a finite number')
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f'{label} must be finite')
+    return num
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f'non-finite JSON constant {token!r} is not allowed')
+
+
 def bundle_adjustment_factor(current_carrying_conductors: int) -> float:
     '''NEC Table 310.15(C)(1) adjustment, dimensionless.'''
-    if current_carrying_conductors < 1:
+    if isinstance(current_carrying_conductors, bool) or current_carrying_conductors < 1:
         raise ValueError('CCC count must be >= 1')
     if current_carrying_conductors <= 3:
         return 1.0
@@ -128,6 +150,8 @@ def bundle_adjustment_factor(current_carrying_conductors: int) -> float:
 
 def ambient_correction_90c(ambient_c: float) -> float:
     '''Ambient correction for the 90 C column, or ValueError if off the table.'''
+    if not _finite(ambient_c):
+        raise ValueError('ambient temperature must be finite')
     for lo, hi, factor in _TEMP_90C:
         if lo <= ambient_c <= hi:
             return factor
@@ -140,7 +164,7 @@ def code_required_ccc(ungrounded_count: int, neutral_present: bool, major_nonlin
     A 2-wire circuit counts both conductors. On a multiwire circuit the neutral
     counts only when it carries the major portion as a nonlinear harmonic current.
     '''
-    if ungrounded_count < 1:
+    if isinstance(ungrounded_count, bool) or ungrounded_count < 1:
         raise ValueError('ungrounded_count must be >= 1')
     if not neutral_present:
         return ungrounded_count
@@ -163,7 +187,9 @@ def three_phase_drop_volts(
     K is ohm-circular-mil per foot (12.9), I is amperes, L is one-way feet,
     CM is circular mils. Do not divide by 1000; the 12.9 already matches ohm/kft.
     '''
-    if circular_mils <= 0 or one_way_length_ft < 0 or current_a < 0:
+    if not all(_finite(v) for v in (current_a, one_way_length_ft, circular_mils, k)):
+        raise ValueError('voltage-drop inputs must be finite')
+    if circular_mils <= 0 or one_way_length_ft < 0 or current_a < 0 or k <= 0:
         raise ValueError('non-physical voltage-drop inputs')
     return (math.sqrt(3.0) * k * current_a * one_way_length_ft) / circular_mils
 
@@ -174,16 +200,27 @@ def whip_continuous_kw(voltage_ll: float, breaker_a: float, continuous_fraction:
     P_kW = sqrt(3) * V_ll * I_breaker * fraction / 1000.
     The default fraction 0.8 is the reciprocal of the 125 percent continuous rule.
     '''
+    if not all(_finite(v) for v in (voltage_ll, breaker_a, continuous_fraction)):
+        raise ValueError('whip inputs must be finite')
     if voltage_ll <= 0 or breaker_a <= 0 or not (0 < continuous_fraction <= 1):
         raise ValueError('non-physical whip inputs')
     return math.sqrt(3.0) * voltage_ll * breaker_a * continuous_fraction / 1000.0
 
 
 def _money(value: Decimal | str | int | float) -> Decimal:
-    return Decimal(str(value)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    if isinstance(value, bool):
+        raise InvalidOperation('boolean cannot be money')
+    if isinstance(value, float) and not math.isfinite(value):
+        raise InvalidOperation('non-finite money')
+    dec = Decimal(str(value))
+    if not dec.is_finite():
+        raise InvalidOperation('non-finite money')
+    return dec.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
 
 def _rack_count(it_load_kw: float, kw_per_rack: float) -> int:
+    if not _finite(it_load_kw) or not _finite(kw_per_rack) or kw_per_rack <= 0:
+        raise ValueError('IT load and positive rack density must be finite')
     if it_load_kw <= 0:
         return 0
     ratio = it_load_kw / kw_per_rack
@@ -199,12 +236,15 @@ def _strict_int(value: Any) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        if not value.is_integer():
-            raise ValueError('fractional count')
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError('fractional or non-finite count')
         return int(value)
-    dec = Decimal(str(value))
-    if dec != dec.to_integral_value():
-        raise ValueError('fractional count')
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError('count must be an integer') from exc
+    if not dec.is_finite() or dec != dec.to_integral_value():
+        raise ValueError('fractional or non-finite count')
     return int(dec)
 
 
@@ -228,11 +268,13 @@ def check_continuous_load_sizing(
     '''
     name = 'continuous_load_sizing'
     measured_in = {
-        'continuous_load_a': continuous_load_a,
-        'ocpd_rating_a': ocpd_rating_a,
-        'conductor_ampacity_a': conductor_ampacity_a,
-        'copper_awg': copper_awg,
+        'continuous_load_a': continuous_load_a if _finite(continuous_load_a) else None,
+        'ocpd_rating_a': ocpd_rating_a if _finite(ocpd_rating_a) else None,
+        'conductor_ampacity_a': conductor_ampacity_a if _finite(conductor_ampacity_a) else None,
+        'copper_awg': None if isinstance(copper_awg, bool) else copper_awg,
     }
+    if not all(_finite(v) for v in (continuous_load_a, ocpd_rating_a, conductor_ampacity_a)):
+        return _fail(name, 'Continuous load, OCPD, and ampacity must be finite.', measured_in, {'finite': True})
     if continuous_load_a < 0 or ocpd_rating_a <= 0 or conductor_ampacity_a <= 0:
         return _fail(name, 'Load, OCPD, and ampacity must be positive physical values.', measured_in, {
             'continuous_load_a': '>= 0',
@@ -246,7 +288,7 @@ def check_continuous_load_sizing(
     if conductor_ampacity_a + 1e-9 < required:
         problems.append('conductor ampacity below 125 percent of continuous load')
     small_cap = None
-    if copper_awg is not None:
+    if copper_awg is not None and not isinstance(copper_awg, bool):
         small_cap = SMALL_CONDUCTOR_MAX_OCPD_CU.get(copper_awg)
         if small_cap is not None and ocpd_rating_a > small_cap + 1e-9:
             problems.append('NEC 240.4(D) limits %s AWG copper OCPD to %s A' % (copper_awg, small_cap))
@@ -271,6 +313,7 @@ def check_three_phase_voltage_drop(
     max_drop_percent: float = 3.0,
     length_unit: str = 'ft',
     k: float = K_COPPER_75C,
+    reported_drop_percent: float | None = None,
 ) -> CheckResult:
     '''Percent drop versus a branch limit of 3 or a combined limit of 5.
 
@@ -278,22 +321,27 @@ def check_three_phase_voltage_drop(
     silently treated as feet.
     '''
     name = 'three_phase_voltage_drop'
+    if not isinstance(length_unit, str):
+        return _fail(name, 'Unsupported length unit. Use feet.', {'length_unit': None}, {'length_unit': 'ft'})
     unit = length_unit.strip().lower()
     if unit in {'m', 'meter', 'meters', 'metre', 'metres'}:
         return _fail(
             name,
             'Length unit is meters. The NEC K-factor formula uses one-way feet. Refusing to treat meters as feet.',
-            {'length_unit': length_unit, 'one_way_length': one_way_length},
+            {'length_unit': length_unit, 'one_way_length': one_way_length if _finite(one_way_length) else None},
             {'length_unit': 'ft'},
         )
     if unit not in {'ft', 'feet', 'foot'}:
         return _fail(name, 'Unsupported length unit. Use feet.', {'length_unit': length_unit}, {'length_unit': 'ft'})
-    if voltage_ll <= 0 or max_drop_percent <= 0 or circular_mils <= 0:
-        return _fail(name, 'Voltage, drop limit, and circular mils must be positive.', {
+    if not all(_finite(v) for v in (current_a, one_way_length, circular_mils, voltage_ll, max_drop_percent, k)):
+        return _fail(name, 'K and voltage-drop inputs must be finite.', {'k': k if _finite(k) else None}, {'k': K_COPPER_75C})
+    if voltage_ll <= 0 or max_drop_percent <= 0 or circular_mils <= 0 or k <= 0:
+        return _fail(name, 'Voltage, drop limit, K, and circular mils must be positive.', {
             'voltage_ll': voltage_ll,
             'max_drop_percent': max_drop_percent,
             'circular_mils': circular_mils,
-        }, {'voltage_ll': '> 0'})
+            'k': k,
+        }, {'voltage_ll': '> 0', 'k': K_COPPER_75C})
     if current_a < 0 or one_way_length < 0:
         return _fail(name, 'Current and length cannot be negative.', {
             'current_a': current_a,
@@ -301,6 +349,8 @@ def check_three_phase_voltage_drop(
         }, {'current_a': '>= 0', 'one_way_length_ft': '>= 0'})
     drop_v = three_phase_drop_volts(current_a, one_way_length, circular_mils, k)
     drop_percent = (drop_v / voltage_ll) * 100.0
+    if not _finite(drop_percent):
+        return _fail(name, 'Computed voltage drop is not finite.', {}, {'max_drop_percent': max_drop_percent})
     measured = {
         'drop_v': drop_v,
         'drop_percent': drop_percent,
@@ -310,6 +360,22 @@ def check_three_phase_voltage_drop(
         'k_ohm_cmil_per_ft': k,
     }
     expected = {'max_drop_percent': max_drop_percent}
+    if reported_drop_percent is not None:
+        if not _finite(reported_drop_percent) or reported_drop_percent < 0:
+            return _fail(name, 'Reported voltage drop percent must be finite and non-negative.', {'vd_percent': None}, expected)
+        reported_f = float(reported_drop_percent)
+        trap_percent = ((2.0 * k * current_a * one_way_length) / circular_mils) / voltage_ll * 100.0
+        if (
+            drop_percent > 0
+            and abs(reported_f - trap_percent) / max(abs(trap_percent), 1e-9) < 0.03
+            and abs(reported_f - drop_percent) / drop_percent > 0.08
+        ):
+            return _fail(
+                name,
+                'Reported drop matches single-phase 2*K*I*L instead of three-phase sqrt(3)*K*I*L.',
+                {'vd_percent': reported_f, 'single_phase_pct': trap_percent},
+                {'vd_percent': drop_percent},
+            )
     if drop_percent > max_drop_percent + 1e-9:
         return _fail(
             name,
@@ -346,15 +412,24 @@ def check_ampacity_derating(
         ccc = code_required_ccc(ungrounded_count, neutral_present, major_nonlinear_load)
         bundle = bundle_adjustment_factor(ccc)
     except ValueError as exc:
-        return _fail(name, str(exc), {'ambient_c': ambient_c, 'ungrounded_count': ungrounded_count}, {
+        return _fail(name, str(exc), {
+            'ambient_c': ambient_c if _finite(ambient_c) else None,
+            'ungrounded_count': None if isinstance(ungrounded_count, bool) else ungrounded_count,
+        }, {
             'ambient_c': '21-80 C table',
         })
+    if not all(_finite(v) for v in (base_ampacity_90c_a, termination_ampacity_75c_a, continuous_load_a)):
+        return _fail(name, 'Ampacity and load inputs must be finite.', {}, {'base_ampacity_90c_a': '> 0'})
     if base_ampacity_90c_a <= 0 or termination_ampacity_75c_a <= 0 or continuous_load_a < 0:
         return _fail(name, 'Base and termination ampacity must be positive and load cannot be negative.', {
             'base_ampacity_90c_a': base_ampacity_90c_a,
             'termination_ampacity_75c_a': termination_ampacity_75c_a,
             'continuous_load_a': continuous_load_a,
         }, {'base_ampacity_90c_a': '> 0'})
+    if designer_allowable_a is not None and not _finite(designer_allowable_a):
+        return _fail(name, 'Designer allowable ampacity must be finite.', {'designer_allowable_a': None}, {'finite': True})
+    if designer_ccc_count is not None and isinstance(designer_ccc_count, bool):
+        return _fail(name, 'Designer CCC count must be an integer.', {'designer_ccc_count': None}, {'ccc': ccc})
     derated = base_ampacity_90c_a * temp_factor * bundle
     allowable = min(derated, termination_ampacity_75c_a)
     required = 1.25 * continuous_load_a
@@ -387,7 +462,12 @@ def check_harmonic_neutral_ccc(
 ) -> CheckResult:
     '''Data-hall nonlinear neutral must be counted as a CCC.'''
     name = 'harmonic_neutral_ccc'
-    required = code_required_ccc(ungrounded_count, neutral_present, major_nonlinear_load)
+    try:
+        required = code_required_ccc(ungrounded_count, neutral_present, major_nonlinear_load)
+    except ValueError as exc:
+        return _fail(name, str(exc), {'ungrounded_count': None if isinstance(ungrounded_count, bool) else ungrounded_count}, {'ungrounded_count': '>= 1'})
+    if isinstance(designer_ccc_count, bool):
+        return _fail(name, 'Designer CCC count must be an integer.', {'designer_ccc_count': None}, {'ccc': required})
     measured = {'designer_ccc_count': designer_ccc_count}
     expected = {'ccc': required}
     if designer_ccc_count != required:
@@ -415,24 +495,37 @@ def check_data_hall_device_takeoff(
     A whip, when given, must carry the full rack kilowatts continuously.
     '''
     name = 'data_hall_device_takeoff'
-    if kw_per_rack <= 0 or pdus_per_rack < 1 or it_load_kw < 0:
-        return _fail(name, 'IT load must be >= 0, and rack density and PDUs per rack must be positive.', {
-            'it_load_kw': it_load_kw,
-            'kw_per_rack': kw_per_rack,
-            'pdus_per_rack': pdus_per_rack,
-        }, {'kw_per_rack': '> 0', 'pdus_per_rack': '>= 1'})
+    if (
+        not _finite(it_load_kw)
+        or not _finite(kw_per_rack)
+        or not _finite(voltage_ll)
+        or isinstance(pdus_per_rack, bool)
+        or isinstance(counted_pdu, bool)
+        or kw_per_rack <= 0
+        or pdus_per_rack < 1
+        or it_load_kw < 0
+        or voltage_ll <= 0
+    ):
+        return _fail(name, 'IT load must be >= 0, rack density, voltage, and PDUs per rack must be finite and positive.', {
+            'it_load_kw': it_load_kw if _finite(it_load_kw) else None,
+            'kw_per_rack': kw_per_rack if _finite(kw_per_rack) else None,
+            'pdus_per_rack': None if isinstance(pdus_per_rack, bool) else pdus_per_rack,
+        }, {'kw_per_rack': '> 0', 'pdus_per_rack': '>= 1', 'voltage_ll': '> 0'})
     racks = _rack_count(it_load_kw, kw_per_rack)
     expected_pdu = racks * pdus_per_rack
     problems: list[str] = []
     if counted_pdu != expected_pdu:
         problems.append('PDU quantity %s != racks %s x pdus_per_rack %s' % (counted_pdu, racks, pdus_per_rack))
-    if counted_racks is not None and counted_racks != racks:
+    if counted_racks is not None and (isinstance(counted_racks, bool) or counted_racks != racks):
         problems.append('rack quantity %s != ceil(IT kW / kW per rack) = %s' % (counted_racks, racks))
     whip_kw = None
     if whip_breaker_a is not None:
-        whip_kw = whip_continuous_kw(voltage_ll, whip_breaker_a)
-        if racks > 0 and whip_kw + 1e-9 < kw_per_rack:
-            problems.append('whip continuous capacity %.3f kW is below rack density %.3f kW' % (whip_kw, kw_per_rack))
+        if not _finite(whip_breaker_a) or whip_breaker_a <= 0:
+            problems.append('whip breaker amperes must be finite and positive')
+        else:
+            whip_kw = whip_continuous_kw(voltage_ll, whip_breaker_a)
+            if racks > 0 and whip_kw + 1e-9 < kw_per_rack:
+                problems.append('whip continuous capacity %.3f kW is below rack density %.3f kW' % (whip_kw, kw_per_rack))
     measured = {
         'racks': racks,
         'expected_pdu': expected_pdu,
@@ -452,9 +545,20 @@ def check_data_hall_device_takeoff(
 def check_path_redundancy_capacity(it_load_kw: float, path_count: int, kw_per_path: float) -> CheckResult:
     '''Each 2N path must carry the full IT load, not the IT load divided by N.'''
     name = 'path_redundancy_capacity'
-    measured = {'kw_per_path': kw_per_path, 'it_load_kw': it_load_kw, 'path_count': path_count}
-    if it_load_kw < 0 or path_count < 1 or kw_per_path < 0:
-        return _fail(name, 'Non-physical redundancy inputs.', measured, {'path_count': '>= 1', 'it_load_kw': '>= 0'})
+    measured = {
+        'kw_per_path': kw_per_path if _finite(kw_per_path) else None,
+        'it_load_kw': it_load_kw if _finite(it_load_kw) else None,
+        'path_count': None if isinstance(path_count, bool) else path_count,
+    }
+    if (
+        not _finite(it_load_kw)
+        or not _finite(kw_per_path)
+        or isinstance(path_count, bool)
+        or it_load_kw < 0
+        or path_count < 1
+        or kw_per_path < 0
+    ):
+        return _fail(name, 'Non-physical or non-finite redundancy inputs.', measured, {'path_count': '>= 1', 'it_load_kw': '>= 0'})
     expected = {'kw_per_path_min': it_load_kw}
     if kw_per_path + 1e-9 < it_load_kw:
         return _fail(
@@ -477,26 +581,36 @@ def check_priced_bom(
     tax_rate is a fraction: 0.08 means 8 percent. USD throughout.
     '''
     name = 'priced_bom'
-    if tax_rate < 0 or tax_rate >= 1:
+    if not lines:
+        return _fail(name, 'Priced BOM has no lines.', {'line_count': 0}, {'min_lines': 1})
+    if not _finite(tax_rate) or tax_rate < 0 or tax_rate >= 1:
         return _fail(
             name,
-            'tax_rate must be a fraction in [0, 1). A value such as 8 means the percent was not converted.',
-            {'tax_rate': tax_rate},
+            'tax_rate must be a finite fraction in [0, 1). A value such as 8 means the percent was not converted.',
+            {'tax_rate': tax_rate if _finite(tax_rate) else None},
             {'tax_rate': '[0, 1)'},
         )
-    if freight_usd < 0:
-        return _fail(name, 'Freight cannot be negative.', {'freight_usd': freight_usd}, {'freight_usd': '>= 0'})
+    if not _finite(freight_usd) or freight_usd < 0:
+        return _fail(name, 'Freight must be finite and non-negative.', {'freight_usd': freight_usd if _finite(freight_usd) else None}, {'freight_usd': '>= 0'})
+    if not _finite(stated_total_usd):
+        return _fail(name, 'BOM total must be a finite USD amount.', {'stated_total_usd': None}, {'total_usd': 'finite'})
     problems: list[str] = []
     subtotal = Decimal('0.00')
     for idx, row in enumerate(lines):
+        if not isinstance(row, dict):
+            return _fail(name, 'line %s is not an object' % idx, {'line': idx}, {'type': 'dict'})
         try:
+            if isinstance(row['qty'], bool):
+                raise ValueError('boolean qty')
             qty = Decimal(str(row['qty']))
+            if not qty.is_finite():
+                raise InvalidOperation('non-finite qty')
             unit = _money(row['unit_price_usd'])
             extended = _money(row['extended_price_usd'])
         except (KeyError, TypeError, ValueError, ArithmeticError):
             return _fail(
                 name,
-                'line %s is missing numeric qty, unit_price_usd, or extended_price_usd' % idx,
+                'line %s is missing finite numeric qty, unit_price_usd, or extended_price_usd' % idx,
                 {'line': idx},
                 {'keys': ['qty', 'unit_price_usd', 'extended_price_usd']},
             )
@@ -506,8 +620,11 @@ def check_priced_bom(
         if extended != expect_ext:
             problems.append('line %s extended %s != qty * unit %s' % (idx, extended, expect_ext))
         subtotal += expect_ext
-    expected_total = _money(subtotal * (Decimal('1') + Decimal(str(tax_rate))) + _money(freight_usd))
-    stated = _money(stated_total_usd)
+    try:
+        expected_total = _money(subtotal * (Decimal('1') + Decimal(str(tax_rate))) + _money(freight_usd))
+        stated = _money(stated_total_usd)
+    except (InvalidOperation, ValueError, ArithmeticError) as exc:
+        return _fail(name, 'BOM total is not a finite USD amount: %s' % exc, {'stated_total_usd': None}, {'total_usd': 'finite'})
     if stated != expected_total:
         problems.append('stated total %s != subtotal*(1+tax)+freight %s' % (stated, expected_total))
     measured = {
@@ -523,8 +640,6 @@ def check_priced_bom(
 
 def _resolve_deliverable(root: Path, spec: str) -> Path:
     spec_path = Path(spec)
-    if spec_path.is_file():
-        return spec_path
     name = spec_path.name
     direct = root / 'output' / name
     if direct.is_file():
@@ -536,6 +651,8 @@ def _resolve_deliverable(root: Path, spec: str) -> Path:
     matches = sorted(p for p in root.rglob(name) if p.is_file())
     if matches:
         return matches[0]
+    if spec_path.is_file():
+        return spec_path
     return direct
 
 
@@ -545,6 +662,172 @@ def _add(checks: list[CheckResult], blocking: list[str], result: CheckResult, fo
     checks.append(result)
     if not result.passed and result.severity == 'blocking':
         blocking.append(result.message)
+
+
+def _audit_bom_qty(
+    checks: list[CheckResult],
+    blocking: list[str],
+    lines: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> None:
+    if not lines:
+        return
+    try:
+        pdu_count = _strict_int(summary['pdu_count'])
+        racks = _strict_int(summary['rack_count'])
+        per = _strict_int(summary['pdus_per_rack'])
+    except (KeyError, TypeError, ValueError):
+        return
+
+    def _qty(needle: str) -> float:
+        total = 0.0
+        for row in lines:
+            blob = ' '.join(str(v) for v in row.values()).lower()
+            if needle in blob:
+                total += _strict_float(row.get('qty'), 'qty')
+        return total
+
+    try:
+        pdu_qty = _qty('pdu')
+        whip_qty = _qty('whip')
+    except (TypeError, ValueError):
+        return
+    if pdu_count > 0 and abs(pdu_qty - pdu_count) > 1e-6:
+        _add(checks, blocking, _fail(
+            'bom_pdu_parity', 'BOM PDU quantity does not match takeoff_summary pdu_count.',
+            {'bom_qty': pdu_qty}, {'pdu_count': pdu_count}, 'blocking',
+        ))
+    expected_whips = racks * per
+    if expected_whips > 0 and abs(whip_qty - expected_whips) > 1e-6:
+        _add(checks, blocking, _fail(
+            'bom_whip_parity', 'BOM whip quantity does not match racks times PDUs per rack.',
+            {'bom_qty': whip_qty}, {'whip_count': expected_whips}, 'blocking',
+        ))
+
+
+def _audit_circuits(
+    checks: list[CheckResult],
+    blocking: list[str],
+    summary: dict[str, Any],
+) -> None:
+    if 'circuits' not in summary:
+        return
+    it_raw = summary.get('it_load_kw')
+    circuits = summary.get('circuits')
+    loaded = _finite(it_raw) and float(it_raw) > 0
+    if not isinstance(circuits, list):
+        _add(checks, blocking, _fail(
+            'electrical_register',
+            'takeoff_summary.json circuits must be a list of circuit entries.',
+            {'circuits': type(circuits).__name__}, {'type': 'list'}, 'blocking',
+        ))
+        return
+    if loaded and len(circuits) == 0:
+        _add(checks, blocking, _fail(
+            'electrical_register',
+            'Circuit register is empty.',
+            {'circuits': 0}, {'min_circuits': 1}, 'blocking',
+        ))
+        return
+    for idx, row in enumerate(circuits):
+        if not isinstance(row, dict):
+            _add(checks, blocking, _fail(
+                'electrical_register',
+                'Circuit %s is not an object.' % idx,
+                {'index': idx}, {'type': 'object'}, 'blocking',
+            ))
+            continue
+        try:
+            cont_a = _strict_float(row['continuous_load_a'], 'continuous_load_a')
+            ocpd_a = _strict_float(row['ocpd_rating_a'], 'ocpd_rating_a')
+            amp_a = _strict_float(row['conductor_ampacity_a'], 'conductor_ampacity_a')
+            awg = _strict_int(row['copper_awg']) if row.get('copper_awg') is not None else None
+            sized = check_continuous_load_sizing(cont_a, ocpd_a, amp_a, copper_awg=awg)
+            length_raw = row['one_way_length_ft'] if 'one_way_length_ft' in row else row['one_way_length']
+            reported_raw = row.get('vd_percent', row.get('voltage_drop_percent'))
+            reported_vd = _strict_float(reported_raw, 'vd_percent') if reported_raw is not None else None
+            drop = check_three_phase_voltage_drop(
+                _strict_float(row['current_a'], 'current_a'),
+                _strict_float(length_raw, 'one_way_length_ft'),
+                _strict_float(row['circular_mils'], 'circular_mils'),
+                _strict_float(row['voltage_ll'], 'voltage_ll'),
+                max_drop_percent=_strict_float(row.get('max_drop_percent', 3.0), 'max_drop_percent'),
+                length_unit=str(row.get('length_unit', 'ft')),
+                reported_drop_percent=reported_vd,
+            )
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            _add(checks, blocking, _fail(
+                'electrical_register',
+                'Circuit %s is incomplete: %s' % (idx, exc),
+                {'index': idx},
+                {'fields': 'continuous_load_a, ocpd_rating_a, conductor_ampacity_a, current_a, one_way_length_ft, circular_mils, voltage_ll'},
+                'blocking',
+            ))
+            continue
+        _add(checks, blocking, sized, force_blocking=True)
+        _add(checks, blocking, drop, force_blocking=True)
+        if all(k in row for k in (
+            'base_ampacity_90c_a', 'ambient_c', 'ungrounded_count',
+            'neutral_present', 'major_nonlinear_load', 'termination_ampacity_75c_a',
+        )):
+            try:
+                derate = check_ampacity_derating(
+                    _strict_float(row['base_ampacity_90c_a'], 'base_ampacity_90c_a'),
+                    _strict_float(row['ambient_c'], 'ambient_c'),
+                    _strict_int(row['ungrounded_count']),
+                    bool(row['neutral_present']),
+                    bool(row['major_nonlinear_load']),
+                    _strict_float(row['termination_ampacity_75c_a'], 'termination_ampacity_75c_a'),
+                    cont_a,
+                    designer_allowable_a=(
+                        _strict_float(row['designer_allowable_a'], 'designer_allowable_a')
+                        if row.get('designer_allowable_a') is not None else None
+                    ),
+                    designer_ccc_count=(
+                        _strict_int(row['designer_ccc_count'])
+                        if row.get('designer_ccc_count') is not None else None
+                    ),
+                )
+            except (TypeError, ValueError, OverflowError) as exc:
+                derate = _fail('ampacity_derating', 'Circuit %s derating fields invalid: %s' % (idx, exc), {'index': idx}, {'valid': True}, 'blocking')
+            _add(checks, blocking, derate, force_blocking=True)
+        elif all(k in row for k in ('ungrounded_count', 'neutral_present', 'major_nonlinear_load', 'designer_ccc_count')):
+            try:
+                ccc_res = check_harmonic_neutral_ccc(
+                    _strict_int(row['ungrounded_count']),
+                    bool(row['neutral_present']),
+                    bool(row['major_nonlinear_load']),
+                    _strict_int(row['designer_ccc_count']),
+                )
+            except (TypeError, ValueError, OverflowError) as exc:
+                ccc_res = _fail('harmonic_neutral_ccc', 'Circuit %s CCC fields invalid: %s' % (idx, exc), {'index': idx}, {'valid': True}, 'blocking')
+            _add(checks, blocking, ccc_res, force_blocking=True)
+
+
+def _audit_utility_demand(
+    checks: list[CheckResult],
+    blocking: list[str],
+    summary: dict[str, Any],
+) -> None:
+    raw = summary.get('utility_it_kw', summary.get('utility_demand_kw'))
+    if raw is None:
+        return
+    if not _finite(raw) or float(raw) < 0:
+        _add(checks, blocking, _fail(
+            'utility_it_demand', 'Utility IT demand must be finite and non-negative.',
+            {'utility_it_kw': None}, {'finite': True}, 'blocking',
+        ))
+        return
+    if not _finite(summary.get('it_load_kw')):
+        return
+    it_load = float(summary['it_load_kw'])
+    raw_f = float(raw)
+    if it_load > 0 and abs(raw_f - 2.0 * it_load) / it_load < 0.02:
+        _add(checks, blocking, _fail(
+            'utility_it_demand',
+            'Utility IT demand counts both redundant paths. Demand is the single-path IT load.',
+            {'utility_it_kw': raw_f}, {'utility_it_kw': it_load}, 'blocking',
+        ))
 
 
 def _evaluate_archive(path: Path) -> tuple[list[CheckResult], list[str]]:
@@ -576,12 +859,15 @@ def _evaluate_archive(path: Path) -> tuple[list[CheckResult], list[str]]:
             _add(checks, blocking, _ok('required_members', 'Required takeoff members are present.', {'members': names}, {
                 'required': ['bom.csv', 'takeoff_summary.json'],
             }))
-            bom_text = zf.read(lower_map['bom.csv']).decode('utf-8')
-            summary = json.loads(zf.read(lower_map['takeoff_summary.json']).decode('utf-8'))
+            bom_text = zf.read(lower_map['bom.csv']).decode('utf-8-sig')
+            summary = json.loads(
+                zf.read(lower_map['takeoff_summary.json']).decode('utf-8-sig'),
+                parse_constant=_reject_nonfinite_json_constant,
+            )
     except zipfile.BadZipFile:
         _add(checks, blocking, _fail('zip_integrity', 'File is not a readable ZIP archive.', {'path': str(path)}, {'zip': True}, 'blocking'))
         return checks, blocking
-    except (UnicodeError, json.JSONDecodeError, KeyError) as exc:
+    except (UnicodeError, json.JSONDecodeError, KeyError, ValueError) as exc:
         _add(checks, blocking, _fail('zip_payload', 'Unreadable BOM or summary: %s' % exc, {'error': str(exc)}, {'parse': True}, 'blocking'))
         return checks, blocking
 
@@ -602,15 +888,28 @@ def _evaluate_archive(path: Path) -> tuple[list[CheckResult], list[str]]:
             lines.append({(k or '').strip(): (v.strip() if isinstance(v, str) else v) for k, v in raw.items()})
         _add(checks, blocking, _ok('bom_schema', 'BOM has pricing columns.', {'rows': len(lines)}, {'columns': sorted(needed)}))
         try:
-            freight = float(summary.get('freight_usd', 0) or 0)
-            price = check_priced_bom(lines, float(summary['tax_rate']), float(summary['total_usd']), freight)
-        except (KeyError, TypeError, ValueError) as exc:
+            freight_raw = summary.get('freight_usd', 0)
+            freight = _strict_float(0 if freight_raw is None else freight_raw, 'freight_usd')
+            price = check_priced_bom(
+                lines,
+                _strict_float(summary['tax_rate'], 'tax_rate'),
+                _strict_float(summary['total_usd'], 'total_usd'),
+                freight,
+            )
+        except (KeyError, TypeError, ValueError, OverflowError, InvalidOperation, ArithmeticError) as exc:
             price = _fail('priced_bom', 'Summary price fields are incomplete: %s' % exc, {}, {'keys': ['tax_rate', 'total_usd']}, 'blocking')
         _add(checks, blocking, price, force_blocking=True)
         try:
+            if not lines:
+                raise ValueError('empty BOM')
             calc = Decimal('0.00')
             for row in lines:
-                calc += _money(Decimal(str(row['qty'])) * _money(row['unit_price_usd']))
+                if isinstance(row['qty'], bool):
+                    raise ValueError('boolean qty')
+                qty_dec = Decimal(str(row['qty']))
+                if not qty_dec.is_finite():
+                    raise InvalidOperation('non-finite qty')
+                calc += _money(qty_dec * _money(row['unit_price_usd']))
             stated_sub = _money(summary['subtotal_usd'])
             if stated_sub == calc:
                 _add(checks, blocking, _ok('summary_subtotal', 'Summary subtotal matches BOM extensions.', {
@@ -624,18 +923,51 @@ def _evaluate_archive(path: Path) -> tuple[list[CheckResult], list[str]]:
             _add(checks, blocking, _fail('summary_subtotal', 'Subtotal could not be reconciled: %s' % exc, {}, {'subtotal_usd': 'present'}, 'blocking'))
 
     try:
+        per_rack = _strict_int(summary['pdus_per_rack'])
+        if per_rack < 2:
+            _add(checks, blocking, _fail(
+                'dual_cord_pdu',
+                'Dual-cord 2N takeoff requires at least two PDUs per rack.',
+                {'pdus_per_rack': per_rack}, {'pdus_per_rack': '>= 2'}, 'blocking',
+            ))
+        whip_val = summary.get('whip_breaker_a')
+        has_whip_key = 'whip_breaker_a' in summary
+        whip_arg = _strict_float(whip_val, 'whip_breaker_a') if (has_whip_key and whip_val is not None) else None
+        voltage_raw = summary.get('voltage_ll', 208.0)
+        voltage_arg = _strict_float(208.0 if voltage_raw is None else voltage_raw, 'voltage_ll')
         takeoff = check_data_hall_device_takeoff(
-            float(summary['it_load_kw']),
-            float(summary['kw_per_rack']),
-            _strict_int(summary['pdus_per_rack']),
+            _strict_float(summary['it_load_kw'], 'it_load_kw'),
+            _strict_float(summary['kw_per_rack'], 'kw_per_rack'),
+            per_rack,
             _strict_int(summary['pdu_count']),
             counted_racks=_strict_int(summary['rack_count']),
+            whip_breaker_a=whip_arg,
+            voltage_ll=voltage_arg,
         )
-    except (KeyError, TypeError, ValueError) as exc:
+        if has_whip_key and whip_val is None:
+            _add(checks, blocking, _fail(
+                'whip_declared',
+                'Whip breaker amperes cannot be null when declared.',
+                {'whip_breaker_a': None}, {'whip_breaker_a': 'finite A'}, 'blocking',
+            ))
+    except (KeyError, TypeError, ValueError, OverflowError, InvalidOperation, ArithmeticError) as exc:
         takeoff = _fail('data_hall_device_takeoff', 'Summary takeoff fields are incomplete: %s' % exc, {}, {
             'keys': ['it_load_kw', 'kw_per_rack', 'pdus_per_rack', 'pdu_count', 'rack_count'],
         }, 'blocking')
     _add(checks, blocking, takeoff, force_blocking=True)
+    if 'kw_per_path' in summary:
+        try:
+            redundancy = check_path_redundancy_capacity(
+                _strict_float(summary['it_load_kw'], 'it_load_kw'),
+                _strict_int(summary.get('path_count', 2)),
+                _strict_float(summary['kw_per_path'], 'kw_per_path'),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            redundancy = _fail('path_redundancy_capacity', 'Redundancy path fields invalid: %s' % exc, {}, {'kw_per_path': 'finite'}, 'blocking')
+        _add(checks, blocking, redundancy, force_blocking=True)
+    _audit_bom_qty(checks, blocking, lines, summary)
+    _audit_circuits(checks, blocking, summary)
+    _audit_utility_demand(checks, blocking, summary)
     return checks, blocking
 
 

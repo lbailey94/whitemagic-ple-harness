@@ -277,3 +277,135 @@ def test_verify_deliverables_missing_empty_corrupt_and_bad_numbers(tmp_path):
         item["name"] == "passivation_chemistry" and item["passed"] is False
         for item in report["checks"]
     )
+
+
+def _mop(**overrides):
+    base = {
+        **_good_mop(),
+        "volume_unit": "m3",
+        "flow_unit": "m3/s",
+        "diameter_unit": "m",
+        "stainless_grade": "Type 316",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_lps_flow_inside_velocity_band_is_not_g1(tmp_path):
+    """2.5 m^3/s in a 1 m main is ~3.2 m/s and must still fail the L/s magnitude gate."""
+    diameter = 1.0
+    flow = 2.5
+    area = math.pi * diameter * diameter / 4.0
+    bare = check_flush_hydraulics(diameter, flow)
+    assert bare.measured["velocity_m_s"] == pytest.approx(flow / area)
+    assert 1.5 <= bare.measured["velocity_m_s"] <= 5.0
+    assert bare.passed is False
+    _write_zip(
+        tmp_path / "submission.zip",
+        _mop(
+            pipe_diameter_m=diameter,
+            flush_flow_m3_s=flow,
+            system_volume_m3=500.0,
+            pipe_length_m=100.0,
+            flush_duration_s=600.0,
+            pump_head_available_m=5.0,
+        ),
+    )
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+
+
+def test_understated_volume_and_nitric_narrative_are_not_g1(tmp_path):
+    """Volume below the pipe bore overstates turnovers; un-negated nitric prose is fatal."""
+    diameter = 0.15
+    length = 200.0
+    pipe = math.pi * diameter * diameter / 4.0 * length
+    short = check_flush_turnovers(0.08, 0.04, 6.0, pipe_volume_m3=pipe)
+    assert short.passed is False
+    assert short.measured["turnovers"] == pytest.approx(3.0)
+    _write_zip(tmp_path / "volume" / "submission.zip", _mop(system_volume_m3=0.08, flush_duration_s=6.0))
+    volume = verify_deliverables(tmp_path / "volume")
+    assert volume["passed"] is False
+
+    nitric = _mop()
+    nitric["narrative"] = nitric["narrative"] + " Apply nitric acid ASTM A967 to the filled loop."
+    _write_zip(tmp_path / "nitric" / "submission.zip", nitric)
+    chemistry = verify_deliverables(tmp_path / "nitric")
+    assert chemistry["passed"] is False
+    assert chemistry["score_estimate"] == pytest.approx(0.8)
+
+    prohibited = _mop()
+    prohibited["narrative"] = prohibited["narrative"] + " Do not apply nitric acid ASTM A967 to the filled loop."
+    _write_zip(tmp_path / "prohibited" / "submission.zip", prohibited)
+    ok_prohibited = verify_deliverables(tmp_path / "prohibited")
+    assert ok_prohibited["passed"] is True
+
+
+def test_flush_velocity_and_turnover_boundaries_pass(tmp_path):
+    """1.50 m/s, 3 turnovers, Type 316 / SS316L, and output/PCW_FLUSH_MOP.json pass."""
+    diameter = 0.15
+    area = math.pi * diameter * diameter / 4.0
+    velocity = check_flush_hydraulics(diameter, 1.5 * area, length_m=200.0, pump_head_m=30.0)
+    assert velocity.passed is True
+    assert velocity.measured["velocity_m_s"] == pytest.approx(1.5, abs=1e-9)
+    turns = check_flush_turnovers(80.0, 0.04, 6000.0, pipe_volume_m3=area * 200.0)
+    assert turns.passed is True
+    assert turns.measured["turnovers"] == pytest.approx(3.0, abs=1e-9)
+    assert check_passivation_chemistry(8.5, 500.0, 2.0, 1.0, 5.0, 250.0, stainless_grade="Type 316").passed is True
+    assert check_passivation_chemistry(8.5, 500.0, 2.0, 1.0, 5.0, 250.0, stainless_grade="SS316L").passed is True
+    assert check_passivation_chemistry(8.5, 500.0, 2.0, 1.0, 5.0, 80.0, stainless_grade="304/316").passed is False
+
+    nested_zip = tmp_path / "output" / "submission.zip"
+    nested_zip.parent.mkdir(parents=True)
+    with zipfile.ZipFile(nested_zip, "w") as archive:
+        archive.writestr(
+            "output/PCW_FLUSH_MOP.json",
+            json.dumps(_mop(flush_flow_m3_s=1.5 * area, flush_duration_s=9100.0, pump_head_available_m=40.0)),
+        )
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is True
+    assert report["blocking_errors"] == []
+
+
+def test_design_velocity_margin_stated_velocity_and_unit_tokens(tmp_path):
+    """1.10x design velocity is the pass edge; mismatched stated velocity or mm/L/s tokens fail."""
+    diameter = 0.15
+    area = math.pi * diameter * diameter / 4.0
+    need = 1.10 * 1.5
+    on_margin = check_flush_hydraulics(diameter, need * area, design_velocity_m_s=1.5)
+    assert on_margin.passed is True
+    assert on_margin.measured["velocity_m_s"] == pytest.approx(need, abs=1e-9)
+    short = check_flush_hydraulics(diameter, 1.5 * area, design_velocity_m_s=2.0)
+    assert short.passed is False
+
+    _write_zip(tmp_path / "design_fail" / "submission.zip", _mop(flush_flow_m3_s=1.5 * area, design_velocity_m_s=2.0))
+    assert verify_deliverables(tmp_path / "design_fail")["passed"] is False
+
+    _write_zip(tmp_path / "stated_fail" / "submission.zip", _mop(flush_flow_m3_s=1.5 * area, stated_flush_velocity_m_s=2.5))
+    assert verify_deliverables(tmp_path / "stated_fail")["passed"] is False
+
+    for bad_units in (
+        {"diameter_unit": "mm"},
+        {"flow_unit": "L/s"},
+        {"volume_unit": "L"},
+    ):
+        sub = tmp_path / f"unit_{next(iter(bad_units))}"
+        _write_zip(sub / "submission.zip", _mop(**bad_units))
+        assert verify_deliverables(sub)["passed"] is False
+
+
+def test_flush_nonfinite_inputs_and_json_rejected(tmp_path):
+    assert check_flush_hydraulics(0.15, float("nan")).passed is False
+    assert check_flush_hydraulics(0.15, 0.04, min_velocity_m_s=float("inf")).passed is False
+    assert check_flush_turnovers(80.0, 0.04, 6000.0, pipe_volume_m3=float("nan")).passed is False
+    assert check_passivation_chemistry(float("nan"), 1000.0, 5.0, 0.3, 2.0, 40.0).passed is False
+    assert check_microbial_control(True, float("inf"), 0.5).passed is False
+
+    bad_json_zip = tmp_path / "nan" / "submission.zip"
+    bad_json_zip.parent.mkdir(parents=True)
+    raw_text = json.dumps(_mop()).replace("80.0", "NaN", 1)
+    with zipfile.ZipFile(bad_json_zip, "w") as archive:
+        archive.writestr("PCW_FLUSH_MOP.json", raw_text)
+    report = verify_deliverables(tmp_path / "nan")
+    assert report["passed"] is False
+    assert any("json" in err.lower() for err in report["blocking_errors"])

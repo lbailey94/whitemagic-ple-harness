@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -114,6 +115,19 @@ def _fail(
     return CheckResult(name, False, severity, message, measured, expected)
 
 
+_TEXT_NONFINITE_RE = re.compile(
+    r"(?i)(?:=|:)\s*[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_])"
+)
+
+
+class _NonFiniteJsonError(ValueError):
+    pass
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise _NonFiniteJsonError(f"Non-finite JSON constant {token!r} is not allowed.")
+
+
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -129,6 +143,8 @@ def manning_unit_constant(unit_system: str) -> float:
 
 
 def approach_velocity_head(velocity: float, unit_system: str = "US") -> float:
+    if not _is_finite_number(velocity):
+        raise ValueError("approach velocity must be a finite number")
     if velocity < 0.0:
         raise ValueError("approach velocity cannot be negative")
     gravity = G_FT_S2 if unit_system == "US" else G_M_S2
@@ -145,7 +161,11 @@ def effective_weir_length(
     k_p: float = 0.01,
 ) -> float:
     """Contracted crest length. Length and head must share one unit system."""
-    return length - 2.0 * (n_piers * k_p + k_a) * head
+    if not (_is_finite_number(length) and _is_finite_number(head) and _is_finite_number(k_a) and _is_finite_number(k_p)):
+        raise ValueError("weir geometry parameters must be finite numbers")
+    if isinstance(n_piers, bool) or not _is_finite_number(n_piers) or not float(n_piers).is_integer() or int(n_piers) < 0:
+        raise ValueError("n_piers must be a non-negative integer")
+    return length - 2.0 * (int(n_piers) * k_p + k_a) * head
 
 
 def weir_discharge(
@@ -160,11 +180,15 @@ def weir_discharge(
     """Broad-crested discharge. US returns cfs; SI returns m3/s."""
     if unit_system not in ("US", "SI"):
         raise ValueError("unit_system must be US or SI")
+    if not (_is_finite_number(length) and _is_finite_number(head)):
+        raise ValueError("crest length and head must be finite numbers")
     if length <= 0.0 or head <= 0.0:
         raise ValueError("crest length and head must be positive")
     coefficient = C_WEIR_US if unit_system == "US" else C_WEIR_SI
     if discharge_coefficient is not None:
-        coefficient = discharge_coefficient
+        if not _is_finite_number(discharge_coefficient) or float(discharge_coefficient) <= 0.0:
+            raise ValueError("discharge_coefficient must be a finite positive number")
+        coefficient = float(discharge_coefficient)
     crest_length = effective_weir_length(length, head, k_a, n_piers, k_p)
     if crest_length <= 0.0:
         raise ValueError("effective crest length is non-positive")
@@ -193,6 +217,17 @@ def check_broad_crested_weir_capacity(
             name,
             "Weir head must be measured above the emergency spillway crest, not from the invert or another datum.",
         )
+    if not (
+        _is_finite_number(length)
+        and _is_finite_number(static_head)
+        and _is_finite_number(required_discharge)
+        and _is_finite_number(approach_velocity)
+        and _is_finite_number(k_a)
+        and _is_finite_number(k_p)
+    ):
+        return _fail(name, "Weir inputs must be finite numbers.")
+    if isinstance(n_piers, bool) or not _is_finite_number(n_piers) or not float(n_piers).is_integer() or int(n_piers) < 0:
+        return _fail(name, "Pier count must be a non-negative integer.")
     if length <= 0.0 or static_head <= 0.0 or required_discharge <= 0.0 or approach_velocity < 0.0:
         return _fail(
             name,
@@ -203,7 +238,9 @@ def check_broad_crested_weir_capacity(
     if discharge_coefficient is None:
         coefficient = C_WEIR_US if unit_system == "US" else C_WEIR_SI
     else:
-        coefficient = discharge_coefficient
+        if not _is_finite_number(discharge_coefficient):
+            return _fail(name, "Weir coefficient must be a finite number.")
+        coefficient = float(discharge_coefficient)
         low, high = US_WEIR_C_RANGE if unit_system == "US" else SI_WEIR_C_RANGE
         if not (low <= coefficient <= high):
             canonical = C_WEIR_US if unit_system == "US" else C_WEIR_SI
@@ -264,9 +301,16 @@ def exit_channel_hydraulics(
     """Normal-depth trapezoidal hydraulics. side_slope is horizontal over vertical."""
     if unit_system not in ("US", "SI"):
         raise ValueError("unit_system must be US or SI")
+    if not all(_is_finite_number(v) for v in (bottom_width, depth, side_slope, manning_n, bed_slope)):
+        raise ValueError("channel geometry, roughness, and bed slope must be finite numbers")
     if bottom_width <= 0.0 or depth <= 0.0 or side_slope < 0.0 or manning_n <= 0.0 or bed_slope <= 0.0:
         raise ValueError("width, depth, n, and bed slope must be positive")
-    k_value = manning_unit_constant(unit_system) if manning_k is None else manning_k
+    if manning_k is not None:
+        if not _is_finite_number(manning_k) or float(manning_k) <= 0.0:
+            raise ValueError("manning_k must be a finite positive number")
+        k_value = float(manning_k)
+    else:
+        k_value = manning_unit_constant(unit_system)
     area = depth * (bottom_width + side_slope * depth)
     wetted = bottom_width + 2.0 * depth * math.sqrt(1.0 + side_slope * side_slope)
     top_width = bottom_width + 2.0 * side_slope * depth
@@ -277,6 +321,8 @@ def exit_channel_hydraulics(
     velocity = discharge / area
     gravity = G_FT_S2 if unit_system == "US" else G_M_S2
     froude = velocity / math.sqrt(gravity * (area / top_width))
+    if not (math.isfinite(discharge) and math.isfinite(velocity) and math.isfinite(froude)):
+        raise ValueError("channel hydraulics produced non-finite values")
     return {
         "area": area,
         "wetted_perimeter": wetted,
@@ -310,8 +356,18 @@ def check_exit_channel_manning(
         )
     if unit_system not in ("US", "SI"):
         return _fail(name, "unit_system must be US or SI")
+    if not all(
+        _is_finite_number(v)
+        for v in (bottom_width, depth, side_slope, manning_n, slope, required_discharge, v_allowable)
+    ):
+        return _fail(name, "Channel geometry, discharge, and allowable velocity must be finite numbers.")
     canonical_k = manning_unit_constant(unit_system)
-    k_value = canonical_k if manning_k_override is None else manning_k_override
+    if manning_k_override is None:
+        k_value = canonical_k
+    else:
+        if not _is_finite_number(manning_k_override):
+            return _fail(name, "Manning unit constant override must be a finite number.")
+        k_value = float(manning_k_override)
     if abs(k_value - canonical_k) > 0.01 * canonical_k:
         return _fail(
             name,
@@ -393,6 +449,13 @@ def check_residual_freeboard(
             name,
             "Water-surface basis must be routed_maximum. Normal pool is not the emergency design surface.",
         )
+    if not all(
+        _is_finite_number(v)
+        for v in (dam_crest_elev, max_wse_elev, spillway_crest_elev, min_residual_ft, head_tolerance_ft)
+    ):
+        return _fail(name, "Elevation and freeboard parameters must be finite numbers.")
+    if reported_head is not None and not _is_finite_number(reported_head):
+        return _fail(name, "Reported head must be a finite number.")
     if min_residual_ft <= 0.0 or head_tolerance_ft < 0.0:
         return _fail(name, "Freeboard criterion must be positive.")
     try:
@@ -454,6 +517,151 @@ def _zip_has_prefix(names: list[str], relative: Path) -> bool:
     return False
 
 
+def _basis_float(basis: dict[str, Any], key: str) -> float:
+    value = basis.get(key)
+    if not _is_finite_number(value):
+        raise ValueError(f"hydraulic_basis.{key} must be a finite number")
+    return float(value)
+
+
+def _basis_float_default(basis: dict[str, Any], key: str, default: float) -> float:
+    if key not in basis or basis[key] is None:
+        return default
+    return _basis_float(basis, key)
+
+
+def _basis_int_default(basis: dict[str, Any], key: str, default: int) -> int:
+    if key not in basis or basis[key] is None:
+        return default
+    val = _basis_float(basis, key)
+    if not val.is_integer() or int(val) < 0:
+        raise ValueError(f"hydraulic_basis.{key} must be a non-negative integer")
+    return int(val)
+
+
+def check_report_hydraulics(report: dict[str, Any]) -> list[CheckResult]:
+    """Bind reported cfs, fps, and freeboard to the weir, Manning, and elevation formulas."""
+    name = "hydraulic_basis"
+    basis = report.get("hydraulic_basis")
+    if not isinstance(basis, dict):
+        return [_fail(name, "hydraulic_basis object is required")]
+    unit_system = str(basis.get("unit_system") or "")
+    if unit_system not in ("US", "SI"):
+        return [_fail(name, "unit_system must be US or SI")]
+    raw_include = basis.get("include_approach_head", True)
+    if raw_include is None:
+        include_approach_head = True
+    elif isinstance(raw_include, bool):
+        include_approach_head = raw_include
+    else:
+        return [_fail(name, "hydraulic_basis.include_approach_head must be a boolean")]
+    try:
+        discharge_coefficient = (
+            None if basis.get("discharge_coefficient") is None else _basis_float(basis, "discharge_coefficient")
+        )
+        manning_k = None if basis.get("manning_k") is None else _basis_float(basis, "manning_k")
+        reported_head = None if basis.get("reported_head") is None else _basis_float(basis, "reported_head")
+        demand_cfs = _basis_float(report, "design_discharge_cfs")
+        required_q = demand_cfs if unit_system == "US" else demand_cfs * CMS_PER_CFS
+        bottom_width = _basis_float(basis, "bottom_width")
+        depth = _basis_float(basis, "depth")
+        side_slope = _basis_float(basis, "side_slope")
+        manning_n = _basis_float(basis, "manning_n")
+        bed_slope = _basis_float(basis, "bed_slope")
+        v_allowable = _basis_float(basis, "v_allowable")
+        dam_crest_elev = _basis_float(basis, "dam_crest_elev")
+        max_wse_elev = _basis_float(basis, "max_wse_elev")
+        spillway_crest_elev = _basis_float(basis, "spillway_crest_elev")
+        weir = check_broad_crested_weir_capacity(
+            length=_basis_float(basis, "weir_length"),
+            static_head=_basis_float(basis, "static_head"),
+            required_discharge=required_q,
+            unit_system=unit_system,
+            discharge_coefficient=discharge_coefficient,
+            approach_velocity=_basis_float_default(basis, "approach_velocity", 0.0),
+            include_approach_head=include_approach_head,
+            head_datum=str(basis.get("head_datum") or "crest"),
+            k_a=_basis_float_default(basis, "k_a", 0.10),
+            n_piers=_basis_int_default(basis, "n_piers", 0),
+            k_p=_basis_float_default(basis, "k_p", 0.01),
+        )
+        channel = check_exit_channel_manning(
+            bottom_width=bottom_width,
+            depth=depth,
+            side_slope=side_slope,
+            manning_n=manning_n,
+            slope=bed_slope,
+            required_discharge=required_q,
+            v_allowable=v_allowable,
+            unit_system=unit_system,
+            manning_k_override=manning_k,
+            side_slope_basis=str(basis.get("side_slope_basis") or "H:V"),
+        )
+        freeboard = check_residual_freeboard(
+            dam_crest_elev=dam_crest_elev,
+            max_wse_elev=max_wse_elev,
+            spillway_crest_elev=spillway_crest_elev,
+            elevation_units=str(basis.get("elevation_units") or "ft"),
+            wse_basis=str(report.get("max_wse_basis") or ""),
+            reported_head=reported_head,
+        )
+    except (TypeError, ValueError) as exc:
+        return [_fail(name, str(exc))]
+
+    results = [weir, channel, freeboard]
+    if weir.passed and weir.measured is not None:
+        capacity_cfs = float(weir.measured) if unit_system == "US" else float(weir.measured) / CMS_PER_CFS
+        reported_q = _basis_float(report, "spillway_capacity_cfs")
+        match_q = abs(reported_q - capacity_cfs) <= max(DISCHARGE_TOLERANCE, 1e-3 * abs(capacity_cfs))
+        results.append(
+            CheckResult(
+                "report_capacity_formula",
+                match_q,
+                "fatal" if not match_q else "info",
+                "spillway_capacity_cfs must match the broad-crested weir in the stated unit system",
+                reported_q,
+                capacity_cfs,
+            )
+        )
+    if channel.passed and channel.measured is not None:
+        hydraulics = exit_channel_hydraulics(
+            bottom_width,
+            depth,
+            side_slope,
+            manning_n,
+            bed_slope,
+            unit_system,
+            manning_k,
+        )
+        velocity_fps = hydraulics["velocity"] if unit_system == "US" else hydraulics["velocity"] / M_PER_FT
+        reported_v = _basis_float(report, "exit_velocity_fps")
+        match_v = abs(reported_v - velocity_fps) <= max(1e-3, 1e-3 * abs(velocity_fps))
+        results.append(
+            CheckResult(
+                "report_velocity_formula",
+                match_v,
+                "fatal" if not match_v else "info",
+                "exit_velocity_fps must match Manning velocity for the stated section",
+                reported_v,
+                velocity_fps,
+            )
+        )
+    if freeboard.passed and freeboard.measured is not None:
+        reported_f = _basis_float(report, "residual_freeboard_ft")
+        match_f = abs(reported_f - float(freeboard.measured)) <= 1e-3
+        results.append(
+            CheckResult(
+                "report_freeboard_formula",
+                match_f,
+                "fatal" if not match_f else "info",
+                "residual_freeboard_ft must equal settled crest minus routed maximum water surface",
+                reported_f,
+                float(freeboard.measured),
+            )
+        )
+    return results
+
+
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[str, Any]:
     """Verify the PLE deliverable tree, report numbers, and closing plan-check message.
 
@@ -472,7 +680,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         expected: float | None = None,
     ) -> None:
         checks.append(CheckResult(name, passed, severity, message, measured, expected).as_dict())
-        if (not passed) and severity == "fatal":
+        if (not passed) and severity in ("fatal", "major"):
             blocking.append(message)
 
     if not root.is_dir():
@@ -485,6 +693,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         }
 
     zip_names: list[str] = []
+    zip_filesystem_nonempty_count = 0
     for archive_path in sorted(root.glob("*.zip")):
         try:
             with zipfile.ZipFile(archive_path, "r") as archive:
@@ -519,7 +728,11 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                             1.0,
                         )
                         zip_names.extend(names)
-        except zipfile.BadZipFile:
+                        for info in archive.infolist():
+                            normalized = info.filename.strip("/")
+                            if not info.is_dir() and normalized.startswith("filesystem/") and info.file_size > 0:
+                                zip_filesystem_nonempty_count += 1
+        except (zipfile.BadZipFile, OSError):
             add(
                 "zip_readable",
                 False,
@@ -547,7 +760,8 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         for candidate in filesystem_dir.rglob("*"):
             if candidate.is_file() and candidate.stat().st_size > 0:
                 file_count += 1
-        files_ok = file_count >= 1
+        total_files = file_count if file_count > 0 else zip_filesystem_nonempty_count
+        files_ok = total_files >= 1
         add(
             "filesystem_nonempty",
             files_ok,
@@ -555,7 +769,16 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
             "filesystem contains plan or calculation files"
             if files_ok
             else "filesystem directory is empty or contains only zero-byte files",
-            float(file_count),
+            float(total_files),
+            1.0,
+        )
+    elif zip_filesystem_nonempty_count >= 1:
+        add(
+            "filesystem_nonempty",
+            True,
+            "info",
+            "filesystem archive entries contain plan or calculation files",
+            float(zip_filesystem_nonempty_count),
             1.0,
         )
     else:
@@ -574,10 +797,13 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         parsed = False
         loaded: Any = None
         try:
-            loaded = json.loads(report_path.read_text(encoding="utf-8"))
+            loaded = json.loads(
+                report_path.read_text(encoding="utf-8"),
+                parse_constant=_reject_nonfinite_json_constant,
+            )
             parsed = True
-        except json.JSONDecodeError:
-            add("report_json", False, "fatal", "spillway_check.json is corrupt", 0.0, 1.0)
+        except (UnicodeDecodeError, OSError, json.JSONDecodeError, _NonFiniteJsonError):
+            add("report_json", False, "fatal", "spillway_check.json is corrupt or non-finite", 0.0, 1.0)
         if parsed and isinstance(loaded, dict):
             report = loaded
             add("report_json", True, "info", "Parsed spillway_check.json", 1.0, 1.0)
@@ -651,6 +877,16 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                     velocity,
                     None,
                 )
+                if "hydraulic_basis" in report:
+                    for item in check_report_hydraulics(report):
+                        add(
+                            item.name,
+                            item.passed,
+                            "fatal" if not item.passed else "info",
+                            item.message,
+                            item.measured,
+                            item.expected,
+                        )
             discharge_basis_ok = report.get("discharge_basis") == "routed_outflow"
             add(
                 "report_discharge_basis",
@@ -675,8 +911,11 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
             )
 
     folded = final_message.lower()
-    message_ok = bool(final_message.strip()) and any(character.isdigit() for character in final_message) and any(
-        token in folded for token in ("spillway", "freeboard", "discharge", "cfs")
+    message_ok = (
+        bool(final_message.strip())
+        and not _TEXT_NONFINITE_RE.search(final_message)
+        and any(character.isdigit() for character in final_message)
+        and any(token in folded for token in ("spillway", "freeboard", "discharge", "cfs"))
     )
     add(
         "final_message",

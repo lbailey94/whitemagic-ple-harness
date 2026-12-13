@@ -10,8 +10,11 @@ import pytest
 from harness.domain_verifiers.verifier_emergency_spillway_check import (
     C_WEIR_SI,
     C_WEIR_US,
+    CMS_PER_CFS,
     G_FT_S2,
+    MANNING_K_SI,
     MANNING_K_US,
+    M_PER_FT,
     MIN_RESIDUAL_FREEBOARD_FT,
     TASK_SPEC,
     CheckResult,
@@ -352,3 +355,197 @@ def test_deliverables_empty_filesystem_file(tmp_path: Path):
     assert result["passed"] is False
     assert result["score_estimate"] < 1.0
     assert any("empty" in message.lower() for message in result["blocking_errors"])
+
+
+def _us_g1_report(
+    *,
+    coefficient=None,
+    manning_k=None,
+    capacity=None,
+    velocity=None,
+    k_a: float = 0.10,
+    **basis_overrides,
+) -> tuple[dict, str]:
+    basis = {
+        "unit_system": "US",
+        "weir_length": 50.0,
+        "static_head": 2.0,
+        "approach_velocity": 0.0,
+        "include_approach_head": True,
+        "head_datum": "crest",
+        "discharge_coefficient": coefficient,
+        "k_a": k_a,
+        "n_piers": 0,
+        "k_p": 0.01,
+        "bottom_width": 20.0,
+        "depth": 3.0,
+        "side_slope": 3.0,
+        "manning_n": 0.030,
+        "bed_slope": 0.005,
+        "manning_k": manning_k,
+        "side_slope_basis": "H:V",
+        "v_allowable": 8.0,
+        "dam_crest_elev": 100.0,
+        "max_wse_elev": 99.0,
+        "spillway_crest_elev": 97.0,
+        "elevation_units": "ft",
+    }
+    basis.update(basis_overrides)
+    q = weir_discharge(
+        basis["weir_length"],
+        basis["static_head"],
+        "US",
+        coefficient if coefficient is not None else C_WEIR_US,
+        k_a=basis["k_a"],
+        n_piers=basis["n_piers"],
+        k_p=basis["k_p"],
+    )
+    hydraulic = exit_channel_hydraulics(
+        basis["bottom_width"],
+        basis["depth"],
+        basis["side_slope"],
+        basis["manning_n"],
+        basis["bed_slope"],
+        "US",
+        manning_k,
+    )
+    report = {
+        "design_discharge_cfs": q,
+        "spillway_capacity_cfs": q if capacity is None else capacity,
+        "residual_freeboard_ft": 1.0,
+        "exit_velocity_fps": hydraulic["velocity"] if velocity is None else velocity,
+        "discharge_basis": "routed_outflow",
+        "max_wse_basis": "routed_maximum",
+        "hydraulic_basis": basis,
+    }
+    message = f"Emergency spillway capacity {report['spillway_capacity_cfs']:.3f} cfs with 1.0 ft residual freeboard."
+    return report, message
+
+
+def _write_g1_tree(root: Path, report: dict, message: str) -> None:
+    _populate_valid_tree(root)
+    (root / "app" / "output" / "spillway_check.json").write_text(json.dumps(report), encoding="utf-8")
+
+
+def test_g1_rejects_si_weir_coefficient_and_si_manning_k_in_us(tmp_path: Path):
+    coeff_root = tmp_path / "coeff"
+    report, message = _us_g1_report(coefficient=1.70)
+    _write_g1_tree(coeff_root, report, message)
+    coeff_res = verify_deliverables(coeff_root, final_message=message)
+    assert coeff_res["passed"] is False
+    assert any("coefficient" in item.lower() or "weir" in item.lower() for item in coeff_res["blocking_errors"])
+
+    k_root = tmp_path / "manning_k"
+    report_k, message_k = _us_g1_report(manning_k=1.0)
+    _write_g1_tree(k_root, report_k, message_k)
+    k_res = verify_deliverables(k_root, final_message=message_k)
+    assert k_res["passed"] is False
+    assert any("manning" in item.lower() for item in k_res["blocking_errors"])
+
+
+def test_g1_rejects_vh_sideslope_datum_omitted_approach_and_nonfinite(tmp_path: Path):
+    vh_root = tmp_path / "vh"
+    report_vh, msg_vh = _us_g1_report(side_slope_basis="V:H")
+    _write_g1_tree(vh_root, report_vh, msg_vh)
+    assert verify_deliverables(vh_root, final_message=msg_vh)["passed"] is False
+
+    datum_root = tmp_path / "datum"
+    report_datum, msg_datum = _us_g1_report(head_datum="invert")
+    _write_g1_tree(datum_root, report_datum, msg_datum)
+    assert verify_deliverables(datum_root, final_message=msg_datum)["passed"] is False
+
+    app_root = tmp_path / "approach"
+    report_app, msg_app = _us_g1_report(static_head=1.0, approach_velocity=6.0, include_approach_head=False)
+    _write_g1_tree(app_root, report_app, msg_app)
+    assert verify_deliverables(app_root, final_message=msg_app)["passed"] is False
+
+    mismatch_root = tmp_path / "mismatch"
+    report_mis, msg_mis = _us_g1_report(capacity=999.0)
+    _write_g1_tree(mismatch_root, report_mis, msg_mis)
+    assert verify_deliverables(mismatch_root, final_message=msg_mis)["passed"] is False
+
+    # Non-finite JSON constants, non-UTF-8 report, and non-finite final_message are rejected cleanly.
+    nan_root = tmp_path / "nan_json"
+    _populate_valid_tree(nan_root)
+    (nan_root / "app" / "output" / "spillway_check.json").write_text(
+        '{"design_discharge_cfs": 400, "spillway_capacity_cfs": NaN, "residual_freeboard_ft": 1.5, '
+        '"exit_velocity_fps": 5.8, "discharge_basis": "routed_outflow", "max_wse_basis": "routed_maximum"}',
+        encoding="utf-8",
+    )
+    assert verify_deliverables(nan_root, final_message="Spillway capacity 400 cfs.")["passed"] is False
+
+    utf8_root = tmp_path / "bad_utf8"
+    _populate_valid_tree(utf8_root)
+    (utf8_root / "app" / "output" / "spillway_check.json").write_bytes(b"\xff\xfe\xfd")
+    assert verify_deliverables(utf8_root, final_message="Spillway capacity 400 cfs.")["passed"] is False
+
+    assert verify_deliverables(tmp_path / "coeff_msg", final_message="spillway cfs=nan")["passed"] is False
+    assert check_broad_crested_weir_capacity(float("nan"), 2.0, 100.0).passed is False
+    assert check_exit_channel_manning(20.0, 2.0, 3.0, 0.03, 0.01, float("inf"), 8.0).passed is False
+    assert check_residual_freeboard(100.0, 99.0, float("nan")).passed is False
+
+
+def test_g1_passes_us_si_zero_contraction_and_zip_filesystem(tmp_path: Path):
+    us_root = tmp_path / "us_ok"
+    report_us, msg_us = _us_g1_report(k_a=0.0)
+    assert report_us["residual_freeboard_ft"] == 1.0
+    assert report_us["spillway_capacity_cfs"] == pytest.approx(
+        weir_discharge(50.0, 2.0, "US", C_WEIR_US, k_a=0.0)
+    )
+    _write_g1_tree(us_root, report_us, msg_us)
+    us_res = verify_deliverables(us_root, final_message=msg_us)
+    assert us_res["passed"] is True
+    assert us_res["blocking_errors"] == []
+
+    # SI section reported in cfs/fps/ft must pass without double-converting required_discharge.
+    si_root = tmp_path / "si_ok"
+    q_cms = weir_discharge(15.0, 0.60, "SI", C_WEIR_SI, k_a=0.10)
+    hydraulic = exit_channel_hydraulics(6.0, 0.90, 3.0, 0.030, 0.005, "SI", MANNING_K_SI)
+    si_report = {
+        "design_discharge_cfs": q_cms / CMS_PER_CFS,
+        "spillway_capacity_cfs": q_cms / CMS_PER_CFS,
+        "residual_freeboard_ft": 1.0,
+        "exit_velocity_fps": hydraulic["velocity"] / M_PER_FT,
+        "discharge_basis": "routed_outflow",
+        "max_wse_basis": "routed_maximum",
+        "hydraulic_basis": {
+            "unit_system": "SI",
+            "weir_length": 15.0,
+            "static_head": 0.60,
+            "approach_velocity": 0.0,
+            "include_approach_head": True,
+            "head_datum": "crest",
+            "discharge_coefficient": C_WEIR_SI,
+            "k_a": 0.10,
+            "n_piers": 0,
+            "k_p": 0.01,
+            "bottom_width": 6.0,
+            "depth": 0.90,
+            "side_slope": 3.0,
+            "manning_n": 0.030,
+            "bed_slope": 0.005,
+            "manning_k": MANNING_K_SI,
+            "side_slope_basis": "H:V",
+            "v_allowable": 3.0,
+            "dam_crest_elev": 30.48,
+            "max_wse_elev": 30.1752,
+            "spillway_crest_elev": 29.5656,
+            "elevation_units": "m",
+        },
+    }
+    si_msg = f"Spillway capacity {si_report['spillway_capacity_cfs']:.3f} cfs and residual freeboard 1.0 ft."
+    _write_g1_tree(si_root, si_report, si_msg)
+    si_res = verify_deliverables(si_root, final_message=si_msg)
+    assert si_res["passed"] is True
+    assert si_res["score_estimate"] == pytest.approx(1.0)
+
+    # ZIP-contained /filesystem/ passes when on-disk filesystem directory is absent.
+    zip_root = tmp_path / "zip_fs"
+    _write_g1_tree(zip_root, report_us, msg_us)
+    for item in (zip_root / "filesystem").iterdir():
+        item.unlink()
+    (zip_root / "filesystem").rmdir()
+    with zipfile.ZipFile(zip_root / "submission.zip", "w") as archive:
+        archive.writestr("filesystem/C-501_emergency_spillway.txt", "Emergency spillway plan and profile.")
+    zip_res = verify_deliverables(zip_root, final_message=msg_us)
+    assert zip_res["passed"] is True

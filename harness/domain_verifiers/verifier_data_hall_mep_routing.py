@@ -8,6 +8,7 @@ US Customary units are stated on each formula. Python 3.11+ stdlib only.
 
 from __future__ import annotations
 
+import ast
 import math
 import re
 from dataclasses import asdict, dataclass
@@ -42,6 +43,7 @@ TASK_SPEC: dict[str, Any] = {
         "Accepting an empty, non-Python, or ZIP-masquerading solution.py as a routing deliverable",
         "Letting CHW velocity leave the 2–8 ft/s band or feeder drop exceed the stated percent limit while still accepting the route",
         "Accepting IfcFlowSegment or IfcFlowFitting geometry whose routed length is zero, or a named CRAH consumer the route never reaches",
+        "Accepting a non-finite clearance, tray width, voltage, circular-mil area, airflow, or velocity band",
     ],
 }
 
@@ -77,6 +79,23 @@ def check_service_clearance(
     clearance is 0.5 ft (150 mm). ``unit`` is a label only; inputs must already
     share that unit.
     """
+    if not all(
+        math.isfinite(v) for v in (a_low, a_high, b_low, b_high, min_clearance)
+    ):
+        return CheckResult(
+            name="service_clearance",
+            passed=False,
+            severity="fatal",
+            message=f"Service clearance inputs in {unit} must be finite",
+            measured={
+                "a_low": float(a_low),
+                "a_high": float(a_high),
+                "b_low": float(b_low),
+                "b_high": float(b_high),
+                "min_clearance": float(min_clearance),
+            },
+            expected={"finite": 1.0},
+        )
     if a_high < a_low or b_high < b_low:
         return CheckResult(
             name="service_clearance",
@@ -128,6 +147,18 @@ def check_cable_tray_fill(inside_width_in: float, cable_area_in2: float) -> Chec
     (6 in → 7 in², 12 in → 14 in², 24 in → 28 in², 36 in → 42 in²).
     Passes when cable_area_in2 <= A_allow.
     """
+    if not (math.isfinite(inside_width_in) and math.isfinite(cable_area_in2)):
+        return CheckResult(
+            name="cable_tray_fill_nec392",
+            passed=False,
+            severity="fatal",
+            message="Tray inside width and cable area must be finite",
+            measured={
+                "inside_width_in": float(inside_width_in),
+                "cable_area_in2": float(cable_area_in2),
+            },
+            expected={"finite": 1.0},
+        )
     if inside_width_in <= 0 or cable_area_in2 < 0:
         return CheckResult(
             name="cable_tray_fill_nec392",
@@ -201,9 +232,13 @@ def check_voltage_drop_3ph(
             expected={"phases": 3.0},
         )
     if (
-        voltage_ll_v <= 0
+        not all(
+            math.isfinite(v)
+            for v in (voltage_ll_v, current_a, length_ft, cmil, limit_pct)
+        )
+        or voltage_ll_v <= 0
         or current_a < 0
-        or length_ft < 0
+        or length_ft <= 0
         or cmil <= 0
         or limit_pct <= 0
     ):
@@ -252,7 +287,13 @@ def check_datahall_cooling_airflow(
     where 1.08 = 0.075 lb/ft³ * 0.24 Btu/(lb·°F) * 60 min/h.
     Passes when supply_cfm >= margin * Q_cfm. ΔT is the supply-to-return rise.
     """
-    if it_load_kw < 0 or delta_t_f <= 0 or supply_cfm < 0 or margin <= 0:
+    if (
+        not all(math.isfinite(v) for v in (it_load_kw, delta_t_f, supply_cfm, margin))
+        or it_load_kw < 0
+        or delta_t_f <= 0
+        or supply_cfm < 0
+        or margin <= 0
+    ):
         return CheckResult(
             name="datahall_cooling_airflow",
             passed=False,
@@ -293,7 +334,11 @@ def check_chw_pipe_velocity(
     Diameter is internal, not nominal.
     """
     if (
-        flow_gpm < 0
+        not all(
+            math.isfinite(v)
+            for v in (flow_gpm, internal_diameter_in, v_min_fps, v_max_fps)
+        )
+        or flow_gpm < 0
         or internal_diameter_in <= 0
         or v_min_fps < 0
         or v_max_fps <= v_min_fps
@@ -641,10 +686,17 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
             except UnicodeDecodeError:
                 blocking.append("Deliverable is not valid UTF-8 Python")
                 text = ""
-            has_def = bool(re.search(r"^\s*def\s+\w+\s*\(", text, re.M))
+            syntax_ok = False
+            if text:
+                try:
+                    ast.parse(text)
+                    syntax_ok = True
+                except SyntaxError as exc:
+                    blocking.append(f"solution.py has a Python syntax error: {exc.msg}")
+            has_def = bool(re.search(r"^\s*(?:async\s+)?def\s+\w+\s*\(", text, re.M))
             has_number = bool(re.search(r"\d", text))
-            ok = bool(text) and has_def and has_number
-            if not ok:
+            ok = bool(text) and syntax_ok and has_def and has_number
+            if not ok and (not text or syntax_ok):
                 blocking.append(
                     "solution.py must define a function and include quantitative route data"
                 )
@@ -656,7 +708,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                     message=(
                         "Python function with numeric routing content"
                         if ok
-                        else "Missing function definition or numeric content"
+                        else "Invalid Python syntax, missing function definition, or missing numeric content"
                     ),
                     measured={
                         "has_def": 1.0 if has_def else 0.0,

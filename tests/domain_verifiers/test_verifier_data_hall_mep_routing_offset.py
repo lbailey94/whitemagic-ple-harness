@@ -13,6 +13,7 @@ from harness.domain_verifiers.verifier_data_hall_mep_routing_offset import (
     check_plenum_stack,
     check_route_column_clearance,
     darcy_friction_factor,
+    distance_segment_to_aabb_m,
     verify_deliverables,
 )
 
@@ -184,3 +185,149 @@ def test_verify_missing_and_zip_pass_and_corrupt_zip(tmp_path):
     corrupt = verify_deliverables(bad_root)
     assert corrupt["passed"] is False
     assert any("corrupt zip" in msg for msg in corrupt["blocking_errors"])
+
+
+def test_nonfinite_offset_plenum_clearance_and_zero_flow_fail():
+    snapped = check_offset_structural_clearance(
+        route_x_mm=1000.0,
+        arch_column_x_mm=0.0,
+        offset_mm=math.inf,
+        column_half_width_mm=200.0,
+        mep_half_width_mm=150.0,
+        required_clear_mm=50.0,
+    )
+    assert snapped.passed is False
+    assert snapped.severity == "fatal"
+
+    insulated_clash = check_offset_structural_clearance(
+        route_x_mm=720.0,
+        arch_column_x_mm=0.0,
+        offset_mm=300.0,
+        column_half_width_mm=200.0,
+        mep_half_width_mm=150.0,
+        required_clear_mm=50.0,
+        insulation_mm=60.0,
+    )
+    assert insulated_clash.passed is False
+    assert insulated_clash.measured == pytest.approx(10.0)
+
+    plenum_inf = check_plenum_stack(
+        math.inf, 400.0, 25.0, 150.0, 25.0, 100.0, 100.0, (50.0, 50.0)
+    )
+    assert plenum_inf.passed is False
+    plenum_nan = check_plenum_stack(
+        1200.0, math.nan, 25.0, 150.0, 25.0, 100.0, 100.0, (50.0, 50.0)
+    )
+    assert plenum_nan.passed is False
+
+    zero_seg = check_route_column_clearance(
+        5.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.4, 0.4, 0.05, 0.01, 0.02
+    )
+    assert zero_seg.passed is False
+    assert zero_seg.severity == "fatal"
+
+    inf_seg = check_route_column_clearance(
+        math.inf, 0.2, 2.0, 0.2, 0.0, 0.0, 0.4, 0.4, 0.05, 0.01, 0.02
+    )
+    assert inf_seg.passed is False
+
+    with pytest.raises(ValueError):
+        distance_segment_to_aabb_m(math.inf, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+    with pytest.raises(ValueError):
+        darcy_friction_factor(0.0, 4.5e-5, 0.15)
+    with pytest.raises(ValueError):
+        darcy_friction_factor(math.nan, 4.5e-5, 0.15)
+
+    nu = 1.306e-6
+    assert check_chw_darcy(0.0, 0.15, 20.0, 4.5e-5, nu, 2.5, 5.0).passed is False
+    assert check_chw_darcy(0.03, 0.15, 0.0, 4.5e-5, nu, 2.5, 5.0).passed is False
+    assert check_chw_darcy(0.03, 0.15, 20.0, 4.5e-5, nu, math.inf, math.inf).passed is False
+    assert check_length_unit_consistency(300.0, "mm", "mm", 50.0, math.inf).passed is False
+    assert check_length_unit_consistency(math.nan, "mm", "mm", 50.0, 2000.0).passed is False
+
+
+def test_offset_clearance_with_insulation_passes_at_boundary():
+    clear = check_offset_structural_clearance(
+        route_x_mm=1000.0,
+        arch_column_x_mm=0.0,
+        offset_mm=300.0,
+        column_half_width_mm=200.0,
+        mep_half_width_mm=150.0,
+        required_clear_mm=325.0,
+        insulation_mm=25.0,
+    )
+    assert clear.passed is True
+    assert clear.measured == pytest.approx(325.0)
+    assert clear.details["insulation_mm"] == pytest.approx(25.0)
+
+
+def test_deliverable_bad_zip_member_invalid_utf8_syntax_and_multi_zip(tmp_path):
+    orphan = tmp_path / "orphan"
+    orphan.mkdir()
+    with zipfile.ZipFile(orphan / "routing.zip", "w") as zf:
+        zf.writestr("notes/solution.py", "def route():\n    return [600.0]\n")
+    wrong_member = verify_deliverables(orphan)
+    assert wrong_member["passed"] is False
+
+    bad_file_root = tmp_path / "badfile"
+    out = bad_file_root / "dc_model__hall_seed005_d100__mep_routing" / "output"
+    out.mkdir(parents=True)
+    sol = out / "solution.py"
+
+    sol.write_bytes(b"def route(): return 1\n\xff\xfe")
+    assert verify_deliverables(bad_file_root)["passed"] is False
+
+    sol.write_bytes(b"PK\x03\x04 def route(): return 1")
+    assert verify_deliverables(bad_file_root)["passed"] is False
+
+    sol.write_text("def route(:\n    return 1\n", encoding="utf-8")
+    assert verify_deliverables(bad_file_root)["passed"] is False
+
+    multi_root = tmp_path / "multizip"
+    multi_root.mkdir()
+    (multi_root / "00_junk.zip").write_bytes(b"not a zip")
+    with zipfile.ZipFile(multi_root / "01_valid.zip", "w") as zf:
+        zf.writestr(
+            "dc_model__hall_seed005_d100__mep_routing/output/solution.py",
+            "def route():\n    return [600.0, 300.0]\n",
+        )
+    multi = verify_deliverables(multi_root)
+    assert multi["passed"] is True
+    assert multi["blocking_errors"] == []
+
+
+def test_offset_deliverable_rejects_zero_length_ifc_when_present(tmp_path):
+    zero_ifc = (
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#11=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
+        "#12=IFCLOCALPLACEMENT($,#11);\n"
+        "#13=IFCEXTRUDEDAREASOLID(#11,$,$,0.);\n"
+        "#14=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#13));\n"
+        "#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));\n"
+        "#16=IFCPIPESEGMENT('s',$,'EmptySeg',$,$,#12,#15,$);\n"
+        "#20=IFCFLOWTERMINAL('t',$,'CRAH-01',$,$,#12,$,$);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    out = tmp_path / "disk" / "dc_model__hall_seed005_d100__mep_routing" / "output"
+    out.mkdir(parents=True)
+    (out / "solution.py").write_text("def route():\n    return [600.0]\n", encoding="utf-8")
+    (out / "offset.ifc").write_text(zero_ifc, encoding="utf-8")
+    disk_res = verify_deliverables(tmp_path / "disk")
+    assert disk_res["passed"] is False
+    assert any("CRAH-01" in err for err in disk_res["blocking_errors"])
+
+    zip_dir = tmp_path / "zip"
+    zip_dir.mkdir()
+    with zipfile.ZipFile(zip_dir / "routing.zip", "w") as zf:
+        zf.writestr(
+            "dc_model__hall_seed005_d100__mep_routing/output/solution.py",
+            "def route():\n    return [600.0]\n",
+        )
+        zf.writestr(
+            "dc_model__hall_seed005_d100__mep_routing/output/offset.ifc",
+            zero_ifc,
+        )
+    zip_res = verify_deliverables(zip_dir)
+    assert zip_res["passed"] is False
+    assert any("routed_mm=0.000" in err for err in zip_res["blocking_errors"])
