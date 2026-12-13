@@ -547,3 +547,300 @@ def test_ple_constraint_register_hygiene_and_coverage(tmp_path: Path):
     cov_msgs = " ".join(c["message"] for c in res_cov["checks"] if not c["passed"])
     assert "chord/collector/overstrength" in cov_msgs
     assert "150" in cov_msgs
+
+
+def _v210_clean_deck_bytes(
+    *,
+    zones_rows: list[list[object]] | None = None,
+    bom_rows: list[list[object]] | None = None,
+    calc_rows: list[list[object]] | None = None,
+) -> bytes:
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    default_zones: list[list[object]] = [
+        ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+        ["Z1", 0, 0, 18, 120, 18, "36/9", "SCREW-10", 4],
+        ["Z2", 18, 0, 42, 120, 20, "36/9", "BP", 4],
+        ["Z3", 42, 0, 60, 120, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 0, 120, 48, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 48, 96, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 108, 48, 120, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 60, 120, 120, 18, "36/7", "SCREW-10", 3],
+    ]
+    # 120x120 = 14400 sf minus RO-1 [96,108]x[48,60] (144 sf) = 14256 sf
+    # Z2 (20 ga) = 24*120 = 2880 sf; Z1+Z3 (18 ga) = 11376 sf
+    default_bom: list[list[object]] = [
+        ["item", "quantity", "unit"],
+        ["deck area 18 gage", 11376, "sf"],
+        ["deck area 20 gage", 2880, "sf"],
+        ["sidelap connectors SCREW-10", 3200, "ea"],
+        ["sidelap connectors BP", 960, "ea"],
+    ]
+    default_calc: list[list[object]] = [
+        [
+            "zone_id",
+            "governing_scenario",
+            "gravity_demand_psf",
+            "gravity_capacity_psf",
+            "shear_demand_plf",
+            "shear_capacity_plf",
+            "uplift_demand_psf",
+            "uplift_capacity_psf",
+        ],
+        ["Z1", "S08", 90.2, 176.23, 850.0, 1039.5, 94.2, 119.75],
+        ["Z2", "S07", 90.2, 106.0, 450.0, 521.5, 67.9, 80.0],
+        ["Z3", "S04", 160.94, 176.23, 600.0, 742.7, 67.2, 99.44],
+    ]
+    return _make_minimal_xlsx_bytes({
+        "Zones": zones_rows if zones_rows is not None else default_zones,
+        "DesignBasis": [
+            ["key", "value"],
+            ["PG_PSF", 63.0],
+            ["IS", 1.1],
+            ["PF_PSF", 43.66],
+            ["COLLATERAL_DL_PSF", 10.5],
+            ["DECK_SW_PSF", 2.0],
+            ["IE", 1.25],
+        ],
+        "Drifts": [
+            ["location", "face", "peak_surcharge_psf", "band_from_ft", "band_to_ft"],
+            ["MEP-PH-1", "W", 104.28, 60.0, 41.2],
+            ["PARAPET", "N", 34.01, 119.33, 107.07],
+        ],
+        "CalcSummary": calc_rows if calc_rows is not None else default_calc,
+        "Diaphragm": [
+            ["scenario", "direction", "max_shear_plf", "max_deflection_in", "chord_force_kip", "collector_force_kip", "classification"],
+            ["S07", "X", 450.0, 0.85, 22.0, 22.0, "SEMI-RIGID"],
+            ["S08", "Y", 850.0, 1.32, 24.0, 48.0, "SEMI-RIGID"],
+        ],
+        "BOM": bom_rows if bom_rows is not None else default_bom,
+    })
+
+
+def _v210_clean_register_bytes(*, extra_rows: list[list[object]] | None = None, omit_framing: bool = False) -> bytes:
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    rows: list[list[object]] = [
+        ["document", "clause", "value", "applies_to"],
+        ["DC2-A-STR_Roof_Structure_Model_RevC.ifc", "Model", "120 ft x 120 ft footprint", "Roof layout"],
+        ["Joist_and_Joist_Girder_Schedule.xlsx", "26K9", "6 ft o.c. joist spacing", "All bays"],
+        ["Rooftop_Equipment_Schedule.xlsx", "MEP-PH-1", "Obstruction 60..90 ft", "Drift"],
+        ["S-101", "Plan", "RO-1 opening [96,108]x[48,60]", "No deck over openings"],
+        ["EOR-DC-RD-01 Rev 2", "Section 3", "10.5 psf collateral dead load", "All zones"],
+        ["EOR-DC-RD-01 Rev 2", "Clause 4.2", "Lr = 20 psf live load", "All zones"],
+        ["SNOW-2026-014 Rev 0", "Site", "pg = 63 psf ground snow", "All zones"],
+        ["EOR-DC-RD-01 Rev 2", "Clause 5.4", "pf = 43.66 psf and drift surcharge", "PARAPET, MEP-PH-1"],
+        ["ASCE 7-22", "Chapter 30", "C&C uplift minus 0.9 dead counterweight", "All zones"],
+        ["ASCE 7-22", "Section 12.10", "SDS = 0.44 seismic Omega_0 = 2.0", "Diaphragm"],
+        ["SDI DDM04", "Table 4", "Diaphragm shear Sn and stiffness G' SEMI-RIGID", "All zones"],
+        ["LAT-2026-003 Rev 1", "Table 6-1", "Chord and collector splice 58 kip, 68 kip/in", "Perimeter"],
+        ["AISI S100", "G5", "Bearing, web crippling, bending, pull-over", "18 and 20 ga"],
+        ["NORDECK B-36 2026", "Table 6-2 Note", "20 gage and thicker", "Button punch BP sidelap 36/7 per span"],
+        ["2024 IBC", "1604.3", "L/240 live deflection; 0.75 in construction", "All zones"],
+        ["Deck Stock Availability", "Lead Time", "4 weeks; maximum 2 gages, 12 zones, 14 rectangles", "Procurement"],
+        ["29 CFR 1926.754(e)(3)", "Safety", "Opening cover; Cost Plan 3.05 USD/sf rate", "Openings and BOM"],
+    ]
+    if omit_framing:
+        rows = [r for r in rows if "Joist_and_Joist_Girder_Schedule" not in str(r[0]) and "26K9" not in str(r[1])]
+    if extra_rows:
+        rows.extend(extra_rows)
+    return _make_minimal_xlsx_bytes({"Register": rows})
+
+
+def _v210_clean_md_bytes(*, uplift_line: str | None = None) -> bytes:
+    if uplift_line is None:
+        uplift_line = (
+            "Wind C&C Uplift: gross uplift qh(GCp - GCpi) = 101.2 psf; "
+            "subtracting 0.9 * (4.5 + 2.5) = 6.3 psf gives net uplift = 94.9 psf "
+            "resisted by phi_t * Pnov / A_trib.\n"
+        )
+    text = (
+        "# Roof Deck Design Basis\n"
+        "Building Classification: Risk Category III per ASCE 7-22. Footprint: 120 ft x 120 ft footprint.\n"
+        "Governing docs: `DC2-A-STR_Roof_Structure_Model_RevC.ifc`, `Joist_and_Joist_Girder_Schedule.xlsx`, "
+        "`Rooftop_Equipment_Schedule.xlsx`, `S-101`, `2024 IBC`, `AISI S100`, `SDI`, `29 CFR 1926.754(e)(3)`. "
+        "(Superseded `A-201 Rev B` is excluded.)\n"
+        "Framed openings (`RO-1` [96,108]x[48,60]).\n"
+        "Snow: Ground snow load p_g = 63 psf; PF_PSF = 43.66 psf. Collateral dead load = 10.5 psf "
+        "(1.6 psf for 22 ga, 2.0 psf for 20 ga, 2.5 psf for 18 ga).\n"
+        "Obstructions:\n"
+        "- `MEP-PH-1` (`x = 60.0 ft` to `90.0 ft`, `y = 60.0 ft` to `120.0 ft`) face W surcharge 104.28 psf.\n"
+        "- `PARAPET` (`y = 119.33 ft` along north edge) face N surcharge 34.01 psf.\n"
+        + uplift_line
+    )
+    return text.encode("utf-8")
+
+
+def test_v210_clean_full_scale_bundle_passes_including_drift_edge_overlap(tmp_path: Path):
+    """Z2 [18,42]x[0,120] touches MEP-PH-1 W band [41.2,60] by 0.8 ft; linear decay gives ~60.6 <= 106 psf."""
+    root = _write_ple_zip(
+        tmp_path,
+        deck_bytes=_v210_clean_deck_bytes(),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    )
+    res = verify_deliverables(root)
+    assert res["passed"] is True, res
+    assert res["blocking_errors"] == []
+
+
+def test_v210_uplift_resisted_by_dead_plus_phit_fails(tmp_path: Path):
+    root = _write_ple_zip(
+        tmp_path,
+        deck_bytes=_v210_clean_deck_bytes(),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(
+            uplift_line="Net LRFD uplift Zone 3 -101.2 psf. Resisted by `0.9 * (4.5 + deck_wt)` plus `phi_t * Pnov / A_trib`.\n"
+        ),
+    )
+    res = verify_deliverables(root)
+    assert res["passed"] is False
+    assert "gross_uplift_convention_error" in res["blocking_errors"]
+
+
+def test_v210_zones_geometry_gap_overlap_and_opening_conflict(tmp_path: Path):
+    # 1. Uncovered gap: shrink Z3 [60,120]x[60,120] -> [60,120]x[64,120] leaving [60,120]x[60,64] uncovered
+    zones_gap = [
+        ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+        ["Z1", 0, 0, 18, 120, 18, "36/9", "SCREW-10", 4],
+        ["Z2", 18, 0, 42, 120, 20, "36/9", "BP", 4],
+        ["Z3", 42, 0, 60, 120, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 0, 120, 48, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 48, 96, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 108, 48, 120, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 64, 120, 120, 18, "36/7", "SCREW-10", 3],
+    ]
+    res_gap = verify_deliverables(_write_ple_zip(
+        tmp_path / "gap",
+        deck_bytes=_v210_clean_deck_bytes(zones_rows=zones_gap),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res_gap["passed"] is False
+    assert "zones_geometry_coverage_error" in res_gap["blocking_errors"]
+
+    # 2. Zone overlaps framed opening RO-1 [96,108]x[48,60]
+    zones_open = [
+        ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+        ["Z1", 0, 0, 18, 120, 18, "36/9", "SCREW-10", 4],
+        ["Z2", 18, 0, 42, 120, 20, "36/9", "BP", 4],
+        ["Z3", 42, 0, 120, 120, 18, "36/7", "SCREW-10", 3],
+    ]
+    res_open = verify_deliverables(_write_ple_zip(
+        tmp_path / "open",
+        deck_bytes=_v210_clean_deck_bytes(zones_rows=zones_open),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res_open["passed"] is False
+    assert "zones_geometry_coverage_error" in res_open["blocking_errors"]
+
+
+def test_v210_zones_vs_drifts_overload_fails(tmp_path: Path):
+    # Extend 20-ga Z2 (cap=106) into [18,54]x[0,120] inside MEP-PH-1 W band [41.2,60]
+    # At x=54: local surcharge = 104.28*(54-41.2)/(60-41.2) = 71.0 psf -> 43.66+12.5+71.0 = 127.16 > 106
+    zones_over = [
+        ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+        ["Z1", 0, 0, 18, 120, 18, "36/9", "SCREW-10", 4],
+        ["Z2", 18, 0, 54, 120, 20, "36/9", "BP", 4],
+        ["Z3", 54, 0, 60, 120, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 0, 120, 48, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 48, 96, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 108, 48, 120, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 60, 120, 120, 18, "36/7", "SCREW-10", 3],
+    ]
+    res = verify_deliverables(_write_ple_zip(
+        tmp_path,
+        deck_bytes=_v210_clean_deck_bytes(zones_rows=zones_over),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res["passed"] is False
+    assert "zones_drift_gravity_overload" in res["blocking_errors"]
+
+
+def test_v210_register_zones_bp_and_calc_summary_consistency(tmp_path: Path):
+    # BP on 22 ga violates "20 gage and thicker"
+    zones_bp22 = [
+        ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+        ["Z1", 0, 0, 18, 120, 18, "36/9", "SCREW-10", 4],
+        ["Z2", 18, 0, 42, 120, 22, "36/9", "BP", 4],
+        ["Z3", 42, 0, 60, 120, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 0, 120, 48, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 48, 96, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 108, 48, 120, 60, 18, "36/7", "SCREW-10", 3],
+        ["Z3", 60, 60, 120, 120, 18, "36/7", "SCREW-10", 3],
+    ]
+    bom_22 = [
+        ["item", "quantity", "unit"],
+        ["deck area 18 gage", 11376, "sf"],
+        ["deck area 22 gage", 2880, "sf"],
+    ]
+    res_bp = verify_deliverables(_write_ple_zip(
+        tmp_path / "bp22",
+        deck_bytes=_v210_clean_deck_bytes(zones_rows=zones_bp22, bom_rows=bom_22),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res_bp["passed"] is False
+    assert "register_zones_inconsistency" in res_bp["blocking_errors"]
+
+    # CalcSummary missing Z2
+    calc_no_z2 = [
+        ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
+        ["Z1", "S08", 90.0, 176.23, 850.0, 1039.5, 94.2, 119.75],
+        ["Z3", "S04", 160.94, 176.23, 600.0, 742.7, 67.2, 99.44],
+    ]
+    res_cz = verify_deliverables(_write_ple_zip(
+        tmp_path / "missing_z2",
+        deck_bytes=_v210_clean_deck_bytes(calc_rows=calc_no_z2),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res_cz["passed"] is False
+    assert "register_zones_inconsistency" in res_cz["blocking_errors"]
+
+
+def test_v210_full_register_cited_doc_and_bom_reconciliation(tmp_path: Path):
+    # 1. Missing framing domain & cited Joist_and_Joist_Girder_Schedule.xlsx
+    res_reg = verify_deliverables(_write_ple_zip(
+        tmp_path / "missing_reg",
+        deck_bytes=_v210_clean_deck_bytes(),
+        reg_bytes=_v210_clean_register_bytes(omit_framing=True),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res_reg["passed"] is False
+    assert "incomplete_constraint_register_coverage" in res_reg["blocking_errors"]
+
+    # 2. Ambiguous double-counted BOM rows
+    bom_double = [
+        ["item", "quantity", "unit"],
+        ["deck area 18 gage", 11376, "sf"],
+        ["deck area 20 gage", 2880, "sf"],
+        ["sidelap connectors", 4160, "ea"],
+        ["sidelap connectors SCREW-10", 3200, "ea"],
+        ["sidelap connectors BP", 960, "ea"],
+    ]
+    res_bom_dbl = verify_deliverables(_write_ple_zip(
+        tmp_path / "bom_dbl",
+        deck_bytes=_v210_clean_deck_bytes(bom_rows=bom_double),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res_bom_dbl["passed"] is False
+    assert "bom_reconciliation_error" in res_bom_dbl["blocking_errors"]
+
+    # 3. BOM area mismatch > 2%
+    bom_mismatch = [
+        ["item", "quantity", "unit"],
+        ["deck area 18 gage", 10500, "sf"],
+        ["deck area 20 gage", 2880, "sf"],
+    ]
+    res_bom_area = verify_deliverables(_write_ple_zip(
+        tmp_path / "bom_area",
+        deck_bytes=_v210_clean_deck_bytes(bom_rows=bom_mismatch),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res_bom_area["passed"] is False
+    assert "bom_reconciliation_error" in res_bom_area["blocking_errors"]

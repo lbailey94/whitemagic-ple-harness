@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import email.utils
 import hashlib
 import inspect
 import io
@@ -37,6 +38,7 @@ import json
 import math
 import os
 import posixpath
+import random
 import re
 import shlex
 import sys
@@ -128,6 +130,7 @@ CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 DEFAULT_MAX_TURNS = 120
 DEFAULT_MAX_CONSECUTIVE_IMAGE_TURNS = 4
+DEFAULT_MAX_VIEW_IMAGE_CALLS = 24
 DEFAULT_IMAGE_MAX_DIM = 1600
 MAX_IMAGE_PNG_BYTES = 1_500_000
 TOOL_RESULT_CHARS = 30_000
@@ -138,6 +141,7 @@ FINISH_MARGIN_SEC = 180
 DEFAULT_MAX_API_RETRIES = 3
 RETRY_BASE_DELAYS = (2.0, 5.0, 10.0)
 RETRY_WAITS = RETRY_BASE_DELAYS
+RATE_LIMIT_RETRY_DELAYS = (8.0, 16.0, 28.0, 45.0, 65.0, 65.0, 65.0)
 RETRYABLE_5XX_CODES = frozenset({500, 502, 503, 504, 520, 522, 524, 530})
 RETRYABLE_STATUS_CODES = frozenset({408, 409, 429}) | RETRYABLE_5XX_CODES
 RETRYABLE_EXC_NAMES = frozenset({
@@ -145,11 +149,26 @@ RETRYABLE_EXC_NAMES = frozenset({
     "APITimeoutError",
     "ConnectError",
     "ProtocolError",
+    "RateLimitError",
     "ReadError",
     "RemoteDisconnected",
     "RemoteProtocolError",
     "WriteError",
 })
+_STUB_SCRIPT_MARKER_RE = re.compile(
+    r"\b(?:v\d+\s+runnable|runnable\s+baseline|initial\s+typed\s+mep\s+segments?|"
+    r"minimal\s+(?:runnable\s+)?baseline|starter\s+stub|stub\s+baseline|placeholder)\b",
+    re.I,
+)
+_DATA_HALL_MEP_RE = re.compile(
+    r"(?:data[\s_-]*hall|mep[\s_-]*routing|multi[\s_-]*system|multiple\s+systems|all\s+systems)",
+    re.I,
+)
+_MEP_SYSTEM_TOKEN_RE = re.compile(
+    r"\b(?:chilled\s+water|chw|condenser\s+water|busway|electrical|power|fiber|data|"
+    r"ventilation|duct(?:work)?|sprinkler|fire\s+protection|plumbing|condensate|drain)\b",
+    re.I,
+)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
     r" tokens|prompt is too long|maximum prompt length"
@@ -929,6 +948,10 @@ class Agent:
                 )
             ),
         )
+        self.max_view_image_calls = max(
+            0,
+            int(os.environ.get("WM_MAX_VIEW_IMAGE_CALLS", str(DEFAULT_MAX_VIEW_IMAGE_CALLS))),
+        )
         self.max_api_retries = max(
             0,
             int(
@@ -982,6 +1005,8 @@ class Agent:
         self.total_image_turns = 0
         self.consecutive_any_image_turns = 0
         self._last_image_budget_cap_turn = -10
+        self._view_image_calls = 0
+        self._view_image_seen: dict[tuple[str, tuple[float, ...] | None, int], int] = {}
         self._early_pacing_sent = False
         self._pacing_20_sent = False
         self._pacing_25_sent = False
@@ -992,6 +1017,9 @@ class Agent:
         self._wrapup_pacing_sent = False
         self._late_turn_edit_guard_sent = False
         self._runnable_gate_turns_sent: set[int] = set()
+        self._early_verify_gate_turns_sent: set[int] = set()
+        self._verify_checkpoint_called = False
+        self._verified_g1_achieved = False
         self.project_roots: list[str] = extract_project_roots(
             self.session.instruction, self.session.workdir
         )
@@ -1014,6 +1042,8 @@ class Agent:
         self._midrun_deliverable_paths_touched: list[str] = []
         self._deliverable_write_hashes: dict[str, str] = {}
         self._last_runnable_py: dict[str, bytes] = {}
+        self._nonstub_runnable_py: set[str] = set()
+        self._stub_runnable_py: set[str] = set()
         self._dirty_py_deliverables: set[str] = set()
         self._domain_verifier_signatures: set[str] = set()
         self._domain_verifier_nudges = 0
@@ -1228,8 +1258,56 @@ class Agent:
                 return True
         return cpath.lower().endswith(".ifc")
 
-    async def _ifc_snapshot_block_reason(self, cpath: str, raw: bytes) -> str | None:
-        """Refuse `_last_runnable_py` when an IFC-producing script lacks a `check_ifc`-clean `.ifc`."""
+    def _has_nonstub_runnable_py(self) -> bool:
+        """True when at least one non-stub runnable `.py` deliverable snapshot exists."""
+        if self._nonstub_runnable_py:
+            return True
+        return any(p not in self._stub_runnable_py for p in self._last_runnable_py)
+
+    def _has_nonstub_or_verified_deliverable(self) -> bool:
+        """True when a verified G=1 checkpoint or non-stub deliverable exists."""
+        if self._verified_g1_achieved:
+            return True
+        if (
+            self._expected_py_deliverables()
+            or self._last_runnable_py
+            or self._dirty_py_deliverables
+            or self._stub_runnable_py
+        ):
+            return self._has_nonstub_runnable_py()
+        return bool(self.has_deliverable_write)
+
+    def _is_stub_py_deliverable(
+        self,
+        cpath: str,
+        script_text: str,
+        ifc_meta: dict[str, Any] | None = None,
+    ) -> bool:
+        """Detect minimal starter/stub `.py` deliverables that must not silence pacing/image gates."""
+        inst = self.session.instruction or ""
+        sys_tokens = {m.group(0).lower() for m in _MEP_SYSTEM_TOKEN_RE.finditer(inst)}
+        multi_mep_task = bool(_DATA_HALL_MEP_RE.search(inst) or len(sys_tokens) >= 2)
+        has_stub_marker = bool(_STUB_SCRIPT_MARKER_RE.search(script_text or ""))
+
+        if isinstance(ifc_meta, dict) and ifc_meta:
+            rlen_raw = ifc_meta.get("routed_length_mm")
+            rlen = float(rlen_raw) if rlen_raw is not None else None
+            n_seg = int(ifc_meta.get("segments_with_geometry") or 0)
+            n_prod = int(ifc_meta.get("non_spatial_products") or 0)
+            if multi_mep_task and rlen is not None and rlen < 15000.0:
+                return True
+            if has_stub_marker and ((rlen is not None and rlen < 15000.0) or n_seg <= 6 or n_prod <= 12):
+                return True
+            return False
+
+        if has_stub_marker and len((script_text or "").splitlines()) <= 80:
+            return True
+        return False
+
+    async def _inspect_ifc_snapshot(
+        self, cpath: str, raw: bytes
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Validate IFC deliverables produced by `cpath`, returning `(block_reason, agg_ifc_meta)`."""
         try:
             script = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -1246,7 +1324,7 @@ class Agent:
         files = sc.get("files") or {}
         ifc_paths = [path for path in files if str(path).lower().endswith(".ifc")]
         if not hinted and not ifc_paths:
-            return None
+            return None, None
         issues = [str(item) for item in (sc.get("critical_issues") or [])]
         ifc_issues = [
             item for item in issues
@@ -1255,8 +1333,23 @@ class Agent:
                 for tok in (".ifc", "ifc ", "routed_length", "connectivity", "unreached", "err_connectivity")
             )
         ]
+        agg_meta: dict[str, Any] | None = None
         for path, meta in files.items():
             if str(path).lower().endswith(".ifc") and isinstance(meta, dict):
+                if agg_meta is None:
+                    agg_meta = {
+                        "routed_length_mm": float(meta.get("routed_length_mm") or 0.0),
+                        "segments_with_geometry": int(meta.get("segments_with_geometry") or 0),
+                        "non_spatial_products": int(meta.get("non_spatial_products") or 0),
+                        "flow_with_geometry": int(meta.get("flow_with_geometry") or 0),
+                        "connectivity_ok": bool(meta.get("connectivity_ok", True)),
+                    }
+                else:
+                    agg_meta["routed_length_mm"] += float(meta.get("routed_length_mm") or 0.0)
+                    agg_meta["segments_with_geometry"] += int(meta.get("segments_with_geometry") or 0)
+                    agg_meta["non_spatial_products"] += int(meta.get("non_spatial_products") or 0)
+                    agg_meta["flow_with_geometry"] += int(meta.get("flow_with_geometry") or 0)
+                    agg_meta["connectivity_ok"] = agg_meta["connectivity_ok"] and bool(meta.get("connectivity_ok", True))
                 if meta.get("error"):
                     ifc_issues.append(f"{path}: {meta.get('error')}")
                 if hinted:
@@ -1272,12 +1365,31 @@ class Agent:
                             f"{path}: IFC connectivity failed; unreached consumers: {unr_str}"
                         )
         if ifc_paths and not ifc_issues:
-            return None
+            return None, agg_meta
         detail = ifc_issues[0] if ifc_issues else "no valid .ifc exists"
         return (
             f"[RUNNABLE-BASELINE-GATE] Refused to snapshot {cpath}: "
             f"check_ifc failed or no valid .ifc deliverable ({detail})"
-        )
+        ), agg_meta
+
+    async def _ifc_snapshot_block_reason(self, cpath: str, raw: bytes) -> str | None:
+        """Refuse `_last_runnable_py` when an IFC-producing script lacks a `check_ifc`-clean `.ifc`."""
+        blocked, _ = await self._inspect_ifc_snapshot(cpath, raw)
+        return blocked
+
+    def _record_runnable_py_snapshot(
+        self, cpath: str, raw: bytes, ifc_meta: dict[str, Any] | None
+    ) -> bool:
+        """Record rollback snapshot and return True if classified as a minimal stub."""
+        self._last_runnable_py[cpath] = raw
+        script_text = raw.decode("utf-8", "replace")
+        if self._is_stub_py_deliverable(cpath, script_text, ifc_meta):
+            self._stub_runnable_py.add(cpath)
+            self._nonstub_runnable_py.discard(cpath)
+            return True
+        self._stub_runnable_py.discard(cpath)
+        self._nonstub_runnable_py.add(cpath)
+        return False
 
     async def _snapshot_runnable_py_from_bash(self, command: str) -> list[str]:
         """Snapshot deliverable `.py` files after a successful python/python3 bash execution."""
@@ -1308,11 +1420,15 @@ class Agent:
                     compile(raw.decode("utf-8", "strict"), cpath, "exec")
                 except (SyntaxError, UnicodeDecodeError):
                     continue
-                blocked = await self._ifc_snapshot_block_reason(cpath, raw)
+                blocked, ifc_meta = await self._inspect_ifc_snapshot(cpath, raw)
                 if blocked:
                     notes.append(blocked)
                     continue
-                self._last_runnable_py[cpath] = raw
+                if self._record_runnable_py_snapshot(cpath, raw, ifc_meta):
+                    notes.append(
+                        f"[RUNNABLE-BASELINE-GATE] {cpath} is a minimal/stub baseline; rollback snapshot "
+                        "saved, but full multi-system deliverable is still required before gates clear."
+                    )
                 self._dirty_py_deliverables.discard(cpath)
         return notes
 
@@ -1337,11 +1453,11 @@ class Agent:
                 try:
                     raw = await self.session.read_file(cpath)
                     if raw and not self._is_unmodified_turn0_starter(cpath, raw):
-                        blocked = await self._ifc_snapshot_block_reason(cpath, raw)
+                        blocked, ifc_meta = await self._inspect_ifc_snapshot(cpath, raw)
                         if blocked:
                             failures.append(blocked)
                             continue
-                        self._last_runnable_py[cpath] = raw
+                        self._record_runnable_py_snapshot(cpath, raw, ifc_meta)
                 except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
                     pass
                 self._dirty_py_deliverables.discard(cpath)
@@ -1574,7 +1690,7 @@ class Agent:
                 )
 
         py_targets = self._expected_py_deliverables()
-        if py_targets and not self._last_runnable_py and self.max_turns >= 20:
+        if py_targets and not self._has_nonstub_runnable_py() and self.max_turns >= 20:
             gate_turns = (15, 30, 55, 65, 75, 85)
             for gate_turn in reversed(gate_turns):
                 if self.turn_counter >= gate_turn and gate_turn not in self._runnable_gate_turns_sent:
@@ -1596,6 +1712,25 @@ class Agent:
                         f"so a rollback-safe runnable snapshot is locked in.{stop_visual}"
                     )
                     break
+
+        if self.max_turns >= 40 and not self._verify_checkpoint_called:
+            if self.turn_counter >= 70 and 70 not in self._early_verify_gate_turns_sent:
+                self._early_verify_gate_turns_sent.add(65)
+                self._early_verify_gate_turns_sent.add(70)
+                self._append_user_steering(
+                    f"[EARLY-VERIFY-GATE] ESCALATED MANDATORY GATE at turn {self.turn_counter}/{self.max_turns}: "
+                    "`verify_and_checkpoint()` has STILL NOT been called on an actual on-disk deliverable! "
+                    "Generate the complete deliverable(s) and call `verify_and_checkpoint()` IMMEDIATELY before turn 75 "
+                    "so 25+ turns remain for verifier error remediation and optimization."
+                )
+            elif self.turn_counter >= 65 and 65 not in self._early_verify_gate_turns_sent:
+                self._early_verify_gate_turns_sent.add(65)
+                self._append_user_steering(
+                    f"[EARLY-VERIFY-GATE] Turn {self.turn_counter}/{self.max_turns}: "
+                    "`verify_and_checkpoint()` has not yet been called on an actual on-disk deliverable. "
+                    "Generate the complete deliverable(s) and call `verify_and_checkpoint()` before turn 75 "
+                    "so 25+ turns remain for remediation and optimization."
+                )
 
         if (
             py_targets
@@ -1713,7 +1848,7 @@ class Agent:
         py_targets = self._expected_py_deliverables()
         if (
             py_targets
-            and not self._last_runnable_py
+            and not self._has_nonstub_runnable_py()
             and (
                 self.consecutive_any_image_turns >= 6
                 or (self.total_image_turns >= 12 and self.turn_counter >= 50)
@@ -2104,13 +2239,82 @@ class Agent:
                 waits.append(min(60.0, RETRY_BASE_DELAYS[-1] * (2 ** (idx - len(RETRY_BASE_DELAYS) + 1))))
         return waits
 
+    def _rate_limit_retry_waits(self) -> list[float]:
+        """Return jittered (±20%) backoff delays spanning >60s Vertex 429 quota windows."""
+        if self.max_api_retries <= 0:
+            return []
+        count = max(self.max_api_retries, len(RATE_LIMIT_RETRY_DELAYS))
+        waits: list[float] = []
+        for idx in range(count):
+            base = RATE_LIMIT_RETRY_DELAYS[idx] if idx < len(RATE_LIMIT_RETRY_DELAYS) else RATE_LIMIT_RETRY_DELAYS[-1]
+            jittered = round(base * random.uniform(0.8, 1.2), 3)
+            waits.append(jittered)
+        return waits
+
     @staticmethod
     def _extract_status_code(exc: BaseException) -> int | None:
         raw = getattr(exc, "status_code", getattr(exc, "status", None))
+        if raw is None:
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                raw = getattr(resp, "status_code", getattr(resp, "status", None))
         if isinstance(raw, int):
             return raw
         if isinstance(raw, str) and raw.isdigit():
             return int(raw)
+        return None
+
+    @classmethod
+    def _is_rate_limit_error(cls, exc: BaseException) -> bool:
+        """True for HTTP 429 / RESOURCE_EXHAUSTED / RateLimitError exceptions."""
+        if cls._extract_status_code(exc) == 429:
+            return True
+        if "ratelimit" in type(exc).__name__.lower():
+            return True
+        msg = f"{getattr(exc, 'message', '') or ''} {exc}".lower()
+        return bool(
+            re.search(r"(?<!\d)429(?!\d)", msg)
+            or "resource_exhausted" in msg
+            or "ratelimiterror" in msg
+        )
+
+    @staticmethod
+    def _extract_retry_after(exc: BaseException) -> float | None:
+        """Extract positive Retry-After seconds from exception or attached HTTP response headers."""
+        headers_candidates = [
+            getattr(exc, "headers", None),
+            getattr(getattr(exc, "response", None), "headers", None),
+        ]
+        raw_val: Any = None
+        for headers in headers_candidates:
+            if headers is None:
+                continue
+            if hasattr(headers, "get"):
+                raw_val = headers.get("retry-after") or headers.get("Retry-After")
+                if raw_val is None and isinstance(headers, dict):
+                    for hk, hv in headers.items():
+                        if str(hk).lower() == "retry-after":
+                            raw_val = hv
+                            break
+            if raw_val is not None:
+                break
+        if raw_val is None:
+            return None
+        text = str(raw_val).strip()
+        if not text:
+            return None
+        try:
+            secs = float(text)
+            return secs if math.isfinite(secs) and secs > 0 else None
+        except ValueError:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(text)
+            if dt is not None:
+                secs = dt.timestamp() - time.time()
+                return secs if math.isfinite(secs) and secs > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            pass
         return None
 
     async def complete(
@@ -2122,7 +2326,8 @@ class Agent:
         if self.client is None:
             raise RuntimeError("No LLM client available (install openai SDK or inject client).")
         reserve = self.finish_margin if reserve is None else reserve
-        waits = iter(self._retry_waits())
+        std_waits = iter(self._retry_waits())
+        rl_waits = iter(self._rate_limit_retry_waits())
         while True:
             try:
                 reply = await self.stream(self.messages, tool_choice, reserve, head)
@@ -2139,20 +2344,34 @@ class Agent:
             except _APIStatusError as exc:
                 if exc.status_code == 400 and await self.remedy(str(exc)):
                     continue
-                if exc.status_code not in RETRYABLE_STATUS_CODES and exc.status_code < 500:
+                if (
+                    not self._is_rate_limit_error(exc)
+                    and exc.status_code not in RETRYABLE_STATUS_CODES
+                    and exc.status_code < 500
+                ):
                     raise
                 failure: Exception = exc
             except (_APIError, StreamCut, ConnectionError) as exc:
                 failure = exc
             except Exception as exc:
                 status = self._extract_status_code(exc)
-                if status in RETRYABLE_STATUS_CODES or type(exc).__name__ in RETRYABLE_EXC_NAMES:
+                if (
+                    status in RETRYABLE_STATUS_CODES
+                    or type(exc).__name__ in RETRYABLE_EXC_NAMES
+                    or self._is_rate_limit_error(exc)
+                ):
                     failure = exc
                 else:
                     raise
-            wait = next(waits, None)
+
+            is_rl = self._is_rate_limit_error(failure)
+            wait = next(rl_waits, None) if is_rl else next(std_waits, None)
             if wait is None:
                 raise failure
+            if is_rl:
+                retry_after = self._extract_retry_after(failure)
+                if retry_after is not None and retry_after > wait:
+                    wait = retry_after
             left = self.session.time_left()
             if left is not None and left - wait < reserve:
                 await self.session.log(f"model call failed ({str(failure)[:300]}); no time left to wait {wait}s")
@@ -2447,7 +2666,7 @@ class Agent:
             clipped += "\n" + "\n".join(runnable_notes)
         if (
             result.get("exit_code") != 0
-            and not self._last_runnable_py
+            and not self._has_nonstub_runnable_py()
             and re.search(r"\bpython(?:3(?:\.\d+)?)?\b", command)
         ):
             py_targets = self._expected_py_deliverables()
@@ -2510,6 +2729,15 @@ class Agent:
             "extract text/tables via bash (`pymupdf` / `pdftotext` / `pypdf`) instead."
         )
 
+    @staticmethod
+    def _normalize_crop_key(crop: list[float | int] | None) -> tuple[float, ...] | None:
+        if not crop:
+            return None
+        try:
+            return tuple(round(float(x), 4) for x in crop)
+        except (TypeError, ValueError):
+            return None
+
     async def view_image(
         self,
         path: str,
@@ -2518,12 +2746,47 @@ class Agent:
         detail: str = "high",
         page: int = 1,
     ) -> str:
-        cpath = self.path(path)
+        cpath = posixpath.normpath(self.path(path))
+        page_num = max(1, int(page))
+        crop_key = self._normalize_crop_key(crop)
+        view_key = (cpath, crop_key, page_num)
+        seen_count = self._view_image_seen.get(view_key, 0)
+
+        cap_reason: str | None = None
+        if self.turn_counter >= 60 and not self._has_nonstub_or_verified_deliverable():
+            cap_reason = (
+                f"turn_lock: turn {self.turn_counter} >= 60 with no non-stub or verified deliverable yet"
+            )
+        elif self._view_image_calls >= self.max_view_image_calls:
+            cap_reason = (
+                f"total_cap: {self._view_image_calls}/{self.max_view_image_calls} view_image calls used"
+            )
+        elif seen_count >= 2:
+            cap_reason = (
+                f"duplicate_cap: identical view ({cpath}, page={page_num}, crop={crop_key}) "
+                f"already viewed {seen_count} times"
+            )
+
+        if cap_reason is not None:
+            return json.dumps({
+                "ok": False,
+                "error": "view_image_budget_exceeded",
+                "reason": cap_reason,
+                "path": cpath,
+                "view_image_calls": self._view_image_calls,
+                "max_view_image_calls": self.max_view_image_calls,
+                "turn": self.turn_counter,
+                "hint": (
+                    "STOP viewing or cropping images now. Use structured workspace data via bash and "
+                    "immediately synthesize/edit + smoke-run the deliverable via bash, then call verify_and_checkpoint."
+                ),
+            })
+
         data = await self.session.read_file(cpath)
         rendered_page: int | None = None
         if data.startswith(b"%PDF") or (detect_image_mime(data) is None and cpath.lower().endswith(".pdf")):
-            data = await self._render_pdf_page(cpath, page=page)
-            rendered_page = max(1, int(page))
+            data = await self._render_pdf_page(cpath, page=page_num)
+            rendered_page = page_num
         elif detect_image_mime(data) is None:
             raise ValueError(
                 f"{cpath} is not a supported image (PNG/JPEG/GIF/WEBP) or PDF; use read_file instead."
@@ -2536,6 +2799,8 @@ class Agent:
             detail=detail,
             page=rendered_page,
         )
+        self._view_image_calls += 1
+        self._view_image_seen[view_key] = seen_count + 1
         return json.dumps({
             "ok": True,
             "path": cpath,
@@ -2543,6 +2808,8 @@ class Agent:
             "sent_size": meta["sent_size"],
             "crop": meta["crop"],
             "mime": meta["mime"],
+            "view_image_calls": self._view_image_calls,
+            "max_view_image_calls": self.max_view_image_calls,
             "hint": "Image attached below. Extract exact dimensions/values and pin them via pin_invariant.",
         })
 
@@ -3002,6 +3269,22 @@ class Agent:
         if ifc_connectivity_failed:
             self.has_deliverable_write = False
 
+        has_disk_deliverable = bool(disk_status and disk_status.get("valid_files"))
+        if not has_disk_deliverable and self_check.get("files"):
+            for fpath, fmeta in (self_check.get("files") or {}).items():
+                if not isinstance(fmeta, dict) or int(fmeta.get("size") or 0) <= 0:
+                    continue
+                norm_fp = posixpath.normpath(self.path(str(fpath)))
+                base_info = self.turn0_output_baselines.get(norm_fp)
+                if base_info and base_info.get("size") == fmeta.get("size") and (
+                    self.expects_output or self.expected_deliverables
+                ):
+                    continue
+                has_disk_deliverable = True
+                break
+        if has_disk_deliverable:
+            self._verify_checkpoint_called = True
+
         # P0-2: Finite-cost, finite ratios, and multi-scenario DesignBasis schema + pin audit guard
         quantities = (deliverable or {}).get("quantities") or {}
         if isinstance(quantities, dict):
@@ -3112,6 +3395,7 @@ class Agent:
         self.last_deliverable = deliverable
 
         if g_final == 1:
+            self._verified_g1_achieved = True
             if not (self.expects_output or self.expected_deliverables) or (
                 disk_status is not None and disk_status.get("all_satisfied")
             ):
