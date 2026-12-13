@@ -315,3 +315,97 @@ def test_verify_deliverables_rejects_incomplete_corrupt_and_noncompliant_package
     silent = verify_deliverables(silent_root, "")
     assert silent["passed"] is False
     assert any("final message" in item.lower() for item in silent["blocking_errors"])
+
+
+def _fill_report(**overrides) -> dict:
+    field = 123.75
+    maximum = 130.0
+    report = {
+        "field_dry_unit_weight": field,
+        "field_wet_unit_weight": 138.6,
+        "max_dry_unit_weight": maximum,
+        "field_moisture_percent": 12.0,
+        "optimum_moisture_percent": 12.5,
+        "relative_compaction_percent": field / maximum * 100.0,
+        "relative_compaction_tests": [field / maximum * 100.0, 96.0],
+        "proctor_method": "ASTM D1557",
+        "specific_gravity": 2.70,
+        "water_unit_weight": 62.4,
+    }
+    report.update(overrides)
+    return report
+
+
+def test_fill_rejects_wet_density_labeled_as_dry(tmp_path: Path):
+    wet = 138.6
+    maximum = 130.0
+    report = _fill_report(
+        field_dry_unit_weight=wet,
+        field_wet_unit_weight=wet,
+        relative_compaction_percent=wet / maximum * 100.0,
+        relative_compaction_tests=[wet / maximum * 100.0],
+    )
+    _package(tmp_path, report)
+    result = verify_deliverables(tmp_path, "Lift acceptance claimed at 106.6 percent compaction.")
+    assert result["passed"] is False
+
+
+def test_fill_rejects_density_above_zero_air_voids(tmp_path: Path):
+    field = 140.0
+    maximum = 145.0
+    report = _fill_report(
+        field_dry_unit_weight=field,
+        field_wet_unit_weight=156.8,
+        max_dry_unit_weight=maximum,
+        field_moisture_percent=12.0,
+        optimum_moisture_percent=12.0,
+        relative_compaction_percent=field / maximum * 100.0,
+        relative_compaction_tests=[field / maximum * 100.0],
+        specific_gravity=2.70,
+        water_unit_weight=62.4,
+    )
+    _package(tmp_path, report)
+    result = verify_deliverables(tmp_path, "Lift acceptance claimed at 96.6 percent of Proctor.")
+    assert result["passed"] is False
+
+
+def test_fill_rejects_averaged_failing_test_and_unacceptable_message(tmp_path: Path):
+    masked_root = tmp_path / "masked"
+    _package(masked_root, _fill_report(relative_compaction_tests=[98.0, 96.0, 91.0]))
+    masked = verify_deliverables(masked_root, PASS_MESSAGE)
+    assert masked["passed"] is False
+
+    msg_root = tmp_path / "unacceptable_msg"
+    _package(msg_root, _fill_report())
+    unacceptable = verify_deliverables(msg_root, "Result is unacceptable at 95.2.")
+    assert unacceptable["passed"] is False
+    accepted = verify_deliverables(msg_root, "Slab fill accepted at 95.2%.")
+    assert accepted["passed"] is True
+
+
+def test_fill_accepts_exact_95_percent_boundary_and_astm_suffix_and_mg_m3(tmp_path: Path):
+    boundary_root = tmp_path / "boundary"
+    field = 123.5
+    maximum = 130.0
+    report = _fill_report(
+        field_dry_unit_weight=field,
+        field_wet_unit_weight=field * 1.105,
+        max_dry_unit_weight=maximum,
+        field_moisture_percent=10.5,
+        optimum_moisture_percent=12.5,
+        relative_compaction_percent=95.0,
+        relative_compaction_tests=[95.0, 96.2],
+    )
+    _package(boundary_root, report)
+    result = verify_deliverables(boundary_root, "Lift acceptance at 95.0 percent of ASTM D1557.")
+    assert result["passed"] is True
+    assert result["blocking_errors"] == []
+
+    suffix_root = tmp_path / "suffix"
+    _package(suffix_root, _fill_report(proctor_method="ASTM D1557-12"))
+    assert verify_deliverables(suffix_root, "Lift acceptance at 95.2 percent of ASTM D1557.")["passed"] is True
+
+    zav_mg = check_zero_air_voids(1.98, 12.0, 2.70, 1.0)
+    assert zav_mg.passed is True
+    zav_mg_over = check_zero_air_voids(2.05, 12.0, 2.70, 1.0)
+    assert zav_mg_over.passed is False

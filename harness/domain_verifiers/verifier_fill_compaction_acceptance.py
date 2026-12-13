@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ MAX_COMPACTED_LIFT_IN = 8.0
 MAX_COMPACTED_LIFT_MM = 200.0
 MAX_AREA_PER_TEST_FT2 = 2500.0
 MAX_OVERSIZE_PERCENT_D4718 = 40.0
+WATER_MG_M3 = 1.0
 WATER_PCF = 62.4
 WATER_KN_M3 = 9.81
 REPORT_FILENAME = "compaction_acceptance.json"
@@ -151,6 +153,8 @@ def _water_unit_system(water_unit_weight: float) -> str | None:
         return "pcf"
     if abs(water_unit_weight - WATER_KN_M3) <= 0.02:
         return "kN/m3"
+    if abs(water_unit_weight - WATER_MG_M3) <= 0.02:
+        return "Mg/m3"
     return None
 
 
@@ -428,7 +432,7 @@ def check_zero_air_voids(
         measured["saturation_percent"] = (moisture_percent / 100.0) * specific_gravity / void_ratio * 100.0
     else:
         measured["saturation_percent"] = float("inf")
-    if dry_unit_weight <= zav + 0.2:
+    if dry_unit_weight <= zav * (1.0 + 1.0e-4) + 1.0e-6:
         return _ok(
             name,
             "field dry unit weight is on or below the zero-air-voids curve",
@@ -744,7 +748,11 @@ def _check_final_message(final_message: str) -> CheckResult:
     text = final_message.strip()
     lowered = text.lower()
     has_number = any(character.isdigit() for character in text)
-    has_topic = ("compact" in lowered) or ("proctor" in lowered) or ("accept" in lowered)
+    has_topic = (
+        ("compact" in lowered)
+        or ("proctor" in lowered)
+        or bool(re.search(r"\baccept(?:ed|ance|s|ing)?\b", lowered))
+    )
     measured = {"length": len(text), "has_number": has_number, "has_topic": has_topic}
     expected = {"required": True, "must_include": "a number and an acceptance, compaction, or Proctor conclusion"}
     if len(text) >= 12 and has_number and has_topic:
@@ -812,8 +820,9 @@ def _check_report(path: Path) -> CheckResult:
             return _bad(name, "critical", f"compaction report field {key} is not a finite number", {}, expected)
         numbers[key] = value
     method = data["proctor_method"]
-    if not isinstance(method, str) or method.strip() != "ASTM D1557":
-        found = method.strip() if isinstance(method, str) else type(method).__name__
+    method_text = method.strip() if isinstance(method, str) else ""
+    if (not re.match(r"^ASTM\s+D1557\b", method_text)) or bool(re.search(r"\bD\s*698\b", method_text, re.IGNORECASE)):
+        found = method_text if isinstance(method, str) else type(method).__name__
         return _bad(
             name,
             "critical",
@@ -866,6 +875,57 @@ def _check_report(path: Path) -> CheckResult:
             numbers,
             expected,
         )
+    if "field_wet_unit_weight" in data:
+        wet = _finite_number(data.get("field_wet_unit_weight"))
+        if wet is None:
+            return _bad(name, "critical", "compaction report field field_wet_unit_weight is not a finite number", numbers, expected)
+        numbers["field_wet_unit_weight"] = wet
+        wet_gate = check_wet_density_not_substituted(field, wet, maximum)
+        if not wet_gate.passed:
+            return wet_gate
+        dry_gate = check_field_dry_unit_weight(wet, field_moisture, field)
+        if not dry_gate.passed:
+            return dry_gate
+    band_water_defaults = {"pcf": WATER_PCF, "kN/m3": WATER_KN_M3, "Mg/m3": WATER_MG_M3}
+    field_band = density_unit_band(field)
+    if "water_unit_weight" in data:
+        water_unit_weight = _finite_number(data.get("water_unit_weight"))
+        if water_unit_weight is None:
+            return _bad(name, "critical", "compaction report field water_unit_weight is not a finite number", numbers, expected)
+    else:
+        water_unit_weight = band_water_defaults.get(field_band)
+    if "specific_gravity" in data:
+        specific_gravity = _finite_number(data.get("specific_gravity"))
+        if specific_gravity is None or water_unit_weight is None:
+            return _bad(name, "critical", "compaction report field specific_gravity is not a finite number", numbers, expected)
+        zav_gate = check_zero_air_voids(field, field_moisture, specific_gravity, water_unit_weight)
+        if not zav_gate.passed:
+            return zav_gate
+    elif water_unit_weight is not None:
+        if _water_unit_system(water_unit_weight) != field_band:
+            return _bad(name, "critical", "dry unit weight and water unit weight are not in the same unit system", numbers, expected)
+        zav_upper = zero_air_voids_dry_unit_weight(field_moisture, 2.90, water_unit_weight)
+        if field > zav_upper * (1.0 + 1.0e-4) + 1.0e-6:
+            return _bad(
+                name,
+                "critical",
+                "field dry unit weight exceeds the zero-air-voids density even at Gs=2.90 and is physically impossible",
+                numbers,
+                expected,
+            )
+    if "relative_compaction_tests" in data:
+        tests = data.get("relative_compaction_tests")
+        if not isinstance(tests, list) or len(tests) == 0:
+            return _bad(name, "critical", "relative_compaction_tests must be a non-empty list of finite percents", numbers, expected)
+        individuals: list[float] = []
+        for item in tests:
+            val = _finite_number(item)
+            if val is None:
+                return _bad(name, "critical", "relative_compaction_tests must contain only finite percents", numbers, expected)
+            individuals.append(val)
+        individual_gate = check_individual_tests_not_averaged(individuals)
+        if not individual_gate.passed:
+            return individual_gate
     return _ok(name, "compaction report meets ASTM D1557 percent and moisture limits", numbers, expected)
 
 

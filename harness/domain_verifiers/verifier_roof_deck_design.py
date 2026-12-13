@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import io
+import json
 
 from harness.xlsx_utils import extract_xlsx_sheets as _shared_extract_xlsx_sheets
 import math
@@ -73,6 +74,14 @@ _NONFINITE_TOKENS = frozenset({"inf", "+inf", "-inf", "infinity", "+infinity", "
 _MIN_REGISTER_ROWS = 8
 _MIN_DXF_BYTES = 200
 _MIN_MD_BYTES = 400
+_COST_SANITY_USD = 1e9
+_TEXT_NONFINITE_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_])[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_]))"
+)
+_INSTALLED_COST_RE = re.compile(
+    r"(?i)\binstalled_cost\s*[:=]\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+)
+_PHI_TRAP_RE = re.compile(r"(?i)\bphi(?:_b)?\s*[:=]?\s*0\.90?\b")
 
 
 @dataclass
@@ -108,10 +117,10 @@ def _to_psf(value: float, unit: str) -> Optional[float]:
 
 def _span_to_ft(span_value: float, span_unit: str) -> Optional[float]:
     """Return span in feet. Values labeled ft that exceed a bare-deck span are rejected."""
-    key = span_unit.strip().lower()
-    if key == "ft":
+    key = span_unit.strip().lower().rstrip(".")
+    if key in ("ft", "foot", "feet"):
         span_ft = float(span_value)
-    elif key == "in":
+    elif key in ("in", "inch", "inches"):
         span_ft = float(span_value) / 12.0
     else:
         return None
@@ -370,6 +379,137 @@ def _finite_scalar_column_issues(sheets: dict[str, list[list[Any]]]) -> list[str
     return hits
 
 
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant {token!r} is not allowed")
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be numeric, not bool")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} is not numeric") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite")
+    return number
+
+
+def _text_basis_issues(text: str) -> list[str]:
+    issues: list[str] = []
+    if _TEXT_NONFINITE_RE.search(text):
+        issues.append("non-finite cost or result token")
+    for match in _INSTALLED_COST_RE.finditer(text):
+        cost = float(match.group(1))
+        if not math.isfinite(cost) or cost < 0.0 or cost >= _COST_SANITY_USD:
+            issues.append("installed_cost must be finite, non-negative, and below the sanity bound")
+            break
+    if _PHI_TRAP_RE.search(text) and "1.67" not in text:
+        issues.append("ASD writeup must use Omega_b = 1.67 rather than LRFD phi = 0.90")
+    return issues
+
+
+def _sheet_cost_bound_issues(sheets: dict[str, list[list[Any]]]) -> list[str]:
+    hits: list[str] = []
+    for sname, rows in sheets.items():
+        if not rows:
+            continue
+        headers = [str(h or "").strip().lower() for h in rows[0]]
+        cost_cols = [i for i, h in enumerate(headers) if "cost" in h]
+        for r_idx, row in enumerate(rows[1:], start=2):
+            for col in cost_cols:
+                if col >= len(row):
+                    continue
+                val = row[col]
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                    fval = float(val)
+                    if fval < 0.0 or fval >= _COST_SANITY_USD:
+                        hits.append(f"{sname} R{r_idx} {headers[col]}={fval} out of cost bounds")
+                        if len(hits) >= 5:
+                            return hits
+    return hits
+
+
+def _design_basis_sheet_issues(sheets: dict[str, list[list[Any]]]) -> list[str]:
+    rows = sheets.get("DesignBasis")
+    if not rows:
+        return []
+    blob = " ".join(str(cell) for row in rows for cell in row if cell is not None)
+    if _PHI_TRAP_RE.search(blob) and "1.67" not in blob:
+        return ["DesignBasis specifies phi = 0.90 instead of ASD Omega_b = 1.67"]
+    return []
+
+
+def _evaluate_deck_claims(raw_bytes: bytes) -> tuple[list[CheckResult], list[str]]:
+    checks: list[CheckResult] = []
+    errors: list[str] = []
+    try:
+        payload = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise TypeError("deck_claims.json root must be a JSON object")
+        if "installed_cost" in payload:
+            cost = _finite_number(payload["installed_cost"], "installed_cost")
+            if cost < 0.0 or cost >= _COST_SANITY_USD:
+                raise ValueError("installed_cost must be non-negative and below the sanity bound")
+        flex = check_deck_flexure_asd(
+            _finite_number(payload["dead_load"], "dead_load"),
+            _finite_number(payload["live_roof_load"], "live_roof_load"),
+            _finite_number(payload["span"], "span"),
+            _finite_number(payload["section_modulus_in3_per_ft"], "section_modulus_in3_per_ft"),
+            _finite_number(payload["Fy_ksi"], "Fy_ksi"),
+            _finite_number(payload.get("omega", _ASD_OMEGA_B), "omega"),
+            str(payload.get("dead_unit", "psf")),
+            str(payload.get("live_unit", "psf")),
+            str(payload.get("span_unit", "ft")),
+            _finite_number(payload.get("concrete_fill_in", 0.0), "concrete_fill_in"),
+        )
+        checks.append(flex)
+        if not flex.passed:
+            errors.append(flex.message)
+        if isinstance(payload.get("deflection"), dict):
+            defl = payload["deflection"]
+            d_res = check_live_load_deflection(
+                _finite_number(defl["live_roof_psf"], "deflection.live_roof_psf"),
+                _finite_number(defl["span_ft"], "deflection.span_ft"),
+                _finite_number(defl["moment_of_inertia_in4_per_ft"], "deflection.moment_of_inertia_in4_per_ft"),
+                _finite_number(defl.get("limit_ratio", 240.0), "deflection.limit_ratio"),
+                _finite_number(defl.get("E_ksi", _E_KSI), "deflection.E_ksi"),
+            )
+            checks.append(d_res)
+            if not d_res.passed:
+                errors.append(d_res.message)
+        if isinstance(payload.get("diaphragm"), dict):
+            dia = payload["diaphragm"]
+            dia_res = check_diaphragm_shear_and_chord(
+                _finite_number(dia["reaction_shear_lb"], "diaphragm.reaction_shear_lb"),
+                _finite_number(dia["span_between_supports_ft"], "diaphragm.span_between_supports_ft"),
+                _finite_number(dia["chord_depth_ft"], "diaphragm.chord_depth_ft"),
+                _finite_number(dia["allowable_shear_plf"], "diaphragm.allowable_shear_plf"),
+                _finite_number(dia["chord_capacity_lb"], "diaphragm.chord_capacity_lb"),
+                bool(dia.get("pattern_matches_table", True)),
+            )
+            checks.append(dia_res)
+            if not dia_res.passed:
+                errors.append(dia_res.message)
+        if isinstance(payload.get("uplift"), dict):
+            up = payload["uplift"]
+            up_res = check_net_uplift_attachment(
+                _finite_number(up["dead_psf"], "uplift.dead_psf"),
+                _finite_number(up["uplift_06w_psf"], "uplift.uplift_06w_psf"),
+                _finite_number(up["attachment_capacity_psf"], "uplift.attachment_capacity_psf"),
+            )
+            checks.append(up_res)
+            if not up_res.passed:
+                errors.append(up_res.message)
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        checks.append(_fail("deck_claims", "critical", f"deck_claims.json rejected: {exc}", 0.0, 1.0))
+        errors.append(f"invalid_deck_claims:{exc}")
+    return checks, errors
+
+
 def _nontrivial_register_rows(rows: list[list[Any]]) -> int:
     if len(rows) <= 1:
         return 0
@@ -429,17 +569,19 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
         checks.append(CheckResult("deck_design_multirow", True, "info", "All 6 deck_design.xlsx sheets have multi-row entries.", float(len(_REQUIRED_DECK_SHEETS)), float(len(_REQUIRED_DECK_SHEETS))))
 
     finite_scalar_hits = _finite_scalar_column_issues(deck_sheets)
-    if deck_issues or finite_scalar_hits:
-        detail = "; ".join((deck_issues + finite_scalar_hits)[:5])
+    cost_bound_hits = _sheet_cost_bound_issues(deck_sheets)
+    basis_sheet_hits = _design_basis_sheet_issues(deck_sheets)
+    if deck_issues or finite_scalar_hits or cost_bound_hits or basis_sheet_hits:
+        detail = "; ".join((deck_issues + finite_scalar_hits + cost_bound_hits + basis_sheet_hits)[:5])
         checks.append(_fail(
             "deck_design_finite",
             "critical",
-            "deck_design.xlsx has formula/non-finite errors: " + detail,
+            "deck_design.xlsx has formula/non-finite/basis errors: " + detail,
             0.0,
             1.0,
         ))
         errors.append("nonfinite_or_formula_error")
-        if finite_scalar_hits:
+        if finite_scalar_hits or cost_bound_hits:
             errors.append("nonfinite_cost_or_ratio")
     else:
         checks.append(CheckResult("deck_design_finite", True, "info", "deck_design.xlsx values are finite with zero formula errors.", 1.0, 1.0))
@@ -519,9 +661,14 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
         errors.append("missing_design_basis_md")
     else:
         md_bytes = archive.read(md_member)
+        md_text = md_bytes.decode("utf-8", errors="replace")
+        md_basis_issues = _text_basis_issues(md_text)
         if len(md_bytes) < _MIN_MD_BYTES:
             checks.append(_fail("design_basis_md", "critical", f"design_basis.md is a stub ({len(md_bytes)} bytes < {_MIN_MD_BYTES}).", float(len(md_bytes)), float(_MIN_MD_BYTES)))
             errors.append("stub_design_basis_md")
+        elif md_basis_issues:
+            checks.append(_fail("design_basis_md", "critical", "design_basis.md rejected: " + "; ".join(md_basis_issues), 0.0, 1.0))
+            errors.extend(md_basis_issues)
         else:
             checks.append(CheckResult("design_basis_md", True, "info", "design_basis.md is present and non-stub.", float(len(md_bytes)), float(_MIN_MD_BYTES)))
 
@@ -539,32 +686,59 @@ def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
         checks.append(_fail("deliverable_zip", "critical", "Submission is empty or not a readable ZIP archive.", float(path.stat().st_size), 1.0))
         errors.append("corrupt_or_empty_zip")
         return checks, errors
+    text: str | None = None
+    claims_bytes: bytes | None = None
     with zipfile.ZipFile(path, "r") as archive:
         names = archive.namelist()
-        if _REQUIRED_MEMBER not in names:
-            if _find_zip_member(names, "deck_design.xlsx") is not None:
-                return _check_ple_bundle(archive, names)
+        if _find_zip_member(names, "deck_design.xlsx") is not None:
+            bundle_checks, bundle_errors = _check_ple_bundle(archive, names)
+            checks.extend(bundle_checks)
+            errors.extend(bundle_errors)
+        elif _REQUIRED_MEMBER not in names:
             checks.append(_fail("deliverable_member", "critical", f"ZIP is missing {_REQUIRED_MEMBER} (or deck_design.xlsx).", float(len(names)), 1.0))
             errors.append("missing_member")
             return checks, errors
-        text = archive.read(_REQUIRED_MEMBER).decode("utf-8", errors="replace")
-    missing = [token for token in _REQUIRED_TOKENS if token not in text.upper()]
-    number_count = len(re.findall(r"\d+\.\d+", text))
-    content_ok = not missing and number_count >= 3
-    checks.append(
-        CheckResult(
-            "deliverable_content",
-            content_ok,
-            "critical",
-            "Calculation writeup must include GRAVITY, DEFLECTION, DIAPHRAGM, and CHORD plus at least three decimal numbers.",
-            float(number_count),
-            3.0,
+        if _REQUIRED_MEMBER in names:
+            text = archive.read(_REQUIRED_MEMBER).decode("utf-8", errors="replace")
+        claims_member = _find_zip_member(names, "deck_claims.json")
+        if claims_member is not None:
+            claims_bytes = archive.read(claims_member)
+
+    if text is not None:
+        missing = [token for token in _REQUIRED_TOKENS if token not in text.upper()]
+        number_count = len(re.findall(r"\d+(?:\.\d+)?", text))
+        content_ok = not missing and number_count >= 3
+        checks.append(
+            CheckResult(
+                "deliverable_content",
+                content_ok,
+                "critical",
+                "Calculation writeup must include GRAVITY, DEFLECTION, DIAPHRAGM, and CHORD plus at least three numeric results.",
+                float(number_count),
+                3.0,
+            )
         )
-    )
-    if missing:
-        errors.append("missing_tokens:" + ",".join(missing))
-    if number_count < 3:
-        errors.append("insufficient_numeric_results")
+        if missing:
+            errors.append("missing_tokens:" + ",".join(missing))
+        if number_count < 3:
+            errors.append("insufficient_numeric_results")
+        basis_issues = _text_basis_issues(text)
+        if basis_issues:
+            checks.append(
+                _fail(
+                    "deliverable_basis",
+                    "critical",
+                    f"{_REQUIRED_MEMBER} rejected: " + "; ".join(basis_issues),
+                    0.0,
+                    1.0,
+                )
+            )
+            errors.extend(basis_issues)
+
+    if claims_bytes is not None:
+        claim_checks, claim_errors = _evaluate_deck_claims(claims_bytes)
+        checks.extend(claim_checks)
+        errors.extend(claim_errors)
     return checks, errors
 
 
@@ -579,8 +753,11 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
         checks.extend(file_checks)
         errors.extend(file_errors)
     message = final_message or ""
-    if message.strip() and any(flag in message.lower() for flag in ("todo", "placeholder", "not calculated")):
-        checks.append(_fail("final_message", "major", "Final message still marks the design as incomplete.", 0.0, 1.0))
+    if message.strip() and (
+        any(flag in message.lower() for flag in ("todo", "placeholder", "not calculated"))
+        or _TEXT_NONFINITE_RE.search(message)
+    ):
+        checks.append(_fail("final_message", "major", "Final message is incomplete or reports non-finite results.", 0.0, 1.0))
         errors.append("incomplete_final_message")
     if not checks:
         checks.append(_fail("deliverable_exists", "critical", "No deliverables were declared.", 0.0, 1.0))

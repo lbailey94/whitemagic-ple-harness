@@ -8,6 +8,7 @@ Nominal geometry used throughout:
     Fc = 200*(40-20)/2 = 2000 lb
 '''
 
+import io
 import json
 import zipfile
 from pathlib import Path
@@ -17,6 +18,7 @@ import pytest
 from harness.domain_verifiers.verifier_wind_diaphragm_shear import (
     PE_CHECKLIST,
     TASK_SPEC,
+    _check_register_hygiene,
     check_chord_force,
     check_collector_force,
     check_diaphragm_aspect_ratio,
@@ -388,3 +390,260 @@ def test_verify_deliverables_rejects_missing_corrupt_and_inconsistent(tmp_path):
     assert collector_checks[0]['passed'] is False
     assert collector_checks[0]['measured'] == 4000.0
     assert collector_checks[0]['expected'] == 2000.0
+
+
+def _sheet_xml(rows):
+    body = []
+    for r_i, row in enumerate(rows, start=1):
+        cells = []
+        for c_i, val in enumerate(row):
+            col = chr(ord('A') + c_i)
+            if isinstance(val, str):
+                cells.append(f'<c r="{col}{r_i}" t="inlineStr"><is><t>{val}</t></is></c>')
+            else:
+                cells.append(f'<c r="{col}{r_i}"><v>{val}</v></c>')
+        body.append(f'<row r="{r_i}">{"".join(cells)}</row>')
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(body)}</sheetData></worksheet>'
+    )
+
+
+def _xlsx_bytes(sheets):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as zf:
+        zf.writestr(
+            '[Content_Types].xml',
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            + ''.join(
+                f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                for i in range(1, len(sheets) + 1)
+            )
+            + '</Types>',
+        )
+        zf.writestr(
+            '_rels/.rels',
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>',
+        )
+        names = list(sheets)
+        zf.writestr(
+            'xl/workbook.xml',
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets>'
+            + ''.join(
+                f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>'
+                for i, name in enumerate(names, start=1)
+            )
+            + '</sheets></workbook>',
+        )
+        rels = ''.join(
+            f'<Relationship Id="rId{i}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="worksheets/sheet{i}.xml"/>'
+            for i in range(1, len(names) + 1)
+        )
+        zf.writestr(
+            'xl/_rels/workbook.xml.rels',
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + rels
+            + '</Relationships>',
+        )
+        for i, name in enumerate(names, start=1):
+            zf.writestr(f'xl/worksheets/sheet{i}.xml', _sheet_xml(sheets[name]))
+    return buf.getvalue()
+
+
+def _ple_lateral_sheets(w=200.0, span=80.0, depth=40.0):
+    v = w * span / (2.0 * depth)
+    t = w * span ** 2 / (8.0 * depth)
+    r = w * span / 2.0
+    return {
+        'DeckZones': [['zone', 'area', 'capacity', 'cost'], ['Z1', 1000, 500, 10000], ['Z2', 800, 450, 8000]],
+        'ChordSchedule': [['mark', 'length', 'cost'], ['C1', span, 2500], ['C2', span, 2500]],
+        'Piers': [['id', 'width', 'thickness', 'top_z', 'k_kip'], ['P1', 2, 2, 12, 40], ['P2', 2, 2, 12, 40]],
+        'ShearWalls': [['id', 'line_load', 'reaction'], ['SW1', w, r], ['SW2', w, r]],
+        'Diaphragm': [['id', 'unit_shear'], ['D1', v], ['D2', v * 0.9]],
+        'Chords': [['id', 'force'], ['CH1', t], ['CH2', t]],
+        'Drift': [['id', 'drift'], ['SW1', 0.35], ['SW2', 0.25]],
+        'Convergence': [['id', 'max_unit_shear', 'key_reaction'], ['Coarse', v * 0.98, r * 0.98], ['Fine', v, r]],
+        'Cost': [['item', 'cost'], ['diaphragm', 48000], ['chords', 9600]],
+    }
+
+
+def _ple_register_rows(value=1.0):
+    rows = [['clause', 'family', 'value', 'note']]
+    for i in range(8):
+        rows.append([f'F{i}', 'shear', value, 'ASCE 7-22 MWFRS diaphragm shear clause'])
+    return rows
+
+
+def _write_combo_bundle(root: Path, payload: dict, lateral=None, register=None) -> dict:
+    root.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(root / 'submission.zip', 'w') as zf:
+        zf.writestr('diaphragm_results.json', json.dumps(payload))
+        zf.writestr('lateral_schedule.xlsx', _xlsx_bytes(_ple_lateral_sheets() if lateral is None else lateral))
+        zf.writestr('constraint_register.xlsx', _xlsx_bytes({'Register': _ple_register_rows() if register is None else register}))
+        zf.writestr('diaphragm_plan.dxf', b'0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n' + b' ' * 200)
+        zf.writestr('calculations.pdf', b'%PDF-1.4\n' + b'1 0 obj\n<<>>\nendobj\n' * 40)
+        zf.writestr('design_basis.md', ('ASCE 7-22 MWFRS flexible diaphragm. ' * 30).encode())
+    return verify_deliverables(root)
+
+
+def test_negative_controls_g1_json_and_combo_bundle(tmp_path):
+    # 1. Zero-load stub rejected
+    zero_dir = tmp_path / 'zero_load'
+    _write_zip(
+        zero_dir / 'submission.zip',
+        _payload(
+            line_load_plf=0.0,
+            unit_shear_plf=0.0,
+            chord_force_lb=0.0,
+            collector_force_lb=0.0,
+            shear_wall_reaction_lb=0.0,
+        ),
+    )
+    zero_res = verify_deliverables(zero_dir)
+    assert zero_res['passed'] is False
+    assert any(c['name'] == 'line_load_positive' and not c['passed'] for c in zero_res['checks'])
+
+    # 2. Overstress detected when explicit capacity fields are below demand
+    over_dir = tmp_path / 'overstress'
+    _write_zip(over_dir / 'submission.zip', _payload(v_allow_plf=150.0))
+    over_res = verify_deliverables(over_dir)
+    assert over_res['passed'] is False
+    assert any(c['name'] == 'diaphragm_unit_shear' and not c['passed'] for c in over_res['checks'])
+
+    # 3. Unblocked sheathing respects 3:1 limit (3.5 fails) and rigid distribution rejected
+    unblocked_dir = tmp_path / 'unblocked_over'
+    _write_zip(
+        unblocked_dir / 'submission.zip',
+        _payload(
+            span_ft=140.0,
+            depth_ft=40.0,
+            unit_shear_plf=350.0,
+            chord_force_lb=12250.0,
+            collector_force_lb=3500.0,
+            shear_wall_reaction_lb=14000.0,
+            sheathing='wsp_unblocked',
+        ),
+    )
+    unblocked_res = verify_deliverables(unblocked_dir)
+    assert unblocked_res['passed'] is False
+    assert any(c['name'] == 'diaphragm_aspect_ratio' and not c['passed'] for c in unblocked_res['checks'])
+
+    rigid_dir = tmp_path / 'rigid_dist'
+    _write_zip(rigid_dir / 'submission.zip', _payload(distribution='rigid_stiffness'))
+    assert verify_deliverables(rigid_dir)['passed'] is False
+
+    # 4. Optional SI/unit traps & non-finite optional fields rejected without crashing
+    trap_dir = tmp_path / 'si_trap'
+    _write_zip(
+        trap_dir / 'submission.zip',
+        _payload(
+            line_load_unit='plf',
+            span_unit='m',
+            depth_unit='ft',
+            reported_n_per_m='inf',
+            v_mph=120.0,
+            kz=0.85,
+            kzt=1.0,
+            kd=0.85,
+            ke=1.0,
+            qz_psf='nan',
+        ),
+    )
+    trap_res = verify_deliverables(trap_dir)
+    assert trap_res['passed'] is False
+    assert any(c['name'] == 'unit_consistency' and not c['passed'] for c in trap_res['checks'])
+    assert any(c['name'] == 'plf_to_n_per_m' and not c['passed'] for c in trap_res['checks'])
+    assert any(c['name'] == 'velocity_pressure_asce7' and not c['passed'] for c in trap_res['checks'])
+
+    # 5. Consistent JSON cannot mask broken PLE workbook/register in same ZIP
+    bad_lat = _ple_lateral_sheets()
+    bad_lat['Cost'] = [['item', 'cost'], ['diaphragm', 'inf'], ['chords', 9600]]
+    combo_bad_cost = _write_combo_bundle(tmp_path / 'combo_bad_cost', _payload(), lateral=bad_lat)
+    assert combo_bad_cost['passed'] is False
+
+    bad_reg = _ple_register_rows(1.0)
+    bad_reg[1] = ['F0', 'Ke qz shear', 0.0, 'exposure coefficient left at zero']
+    combo_zero_ke = _write_combo_bundle(tmp_path / 'combo_zero_ke', _payload(), register=bad_reg)
+    assert combo_zero_ke['passed'] is False
+    assert any('near-zero' in msg or 'hygiene' in msg for msg in combo_zero_ke['blocking_errors'])
+
+
+def test_boundary_and_register_hygiene_controls(tmp_path):
+    # Blocked 4:1 limit + full-length wall (Lw == b => collector == 0) passes with full bundle
+    blocked_payload = _payload(
+        span_ft=160.0,
+        depth_ft=40.0,
+        wall_length_ft=40.0,
+        unit_shear_plf=400.0,
+        chord_force_lb=16000.0,
+        collector_force_lb=0.0,
+        shear_wall_reaction_lb=16000.0,
+        sheathing='wsp_blocked',
+        v_allow_plf=400.0,
+        chord_capacity_lb=16000.0,
+        collector_capacity_lb=0.0,
+    )
+    res_blocked = _write_combo_bundle(
+        tmp_path / 'combo_blocked',
+        blocked_payload,
+        lateral=_ple_lateral_sheets(w=200.0, span=160.0, depth=40.0),
+    )
+    assert res_blocked['passed'] is True
+    assert res_blocked['blocking_errors'] == []
+
+    # End-aligned collector v*(b-Lw) + unblocked 3:1 limit passes
+    end_payload = _payload(
+        span_ft=120.0,
+        depth_ft=40.0,
+        wall_length_ft=10.0,
+        unit_shear_plf=300.0,
+        chord_force_lb=9000.0,
+        collector_force_lb=9000.0,
+        shear_wall_reaction_lb=12000.0,
+        collector_position='end',
+        sheathing='wsp_unblocked',
+        v_allow_plf=300.0,
+        chord_capacity_lb=9000.0,
+        collector_capacity_lb=9000.0,
+    )
+    res_end = _write_combo_bundle(
+        tmp_path / 'combo_end',
+        end_payload,
+        lateral=_ple_lateral_sheets(w=200.0, span=120.0, depth=40.0),
+    )
+    assert res_end['passed'] is True
+    assert res_end['blocking_errors'] == []
+
+    # Register hygiene: non-finite cell caught regardless of column, valid zero Floor not flagged
+    inf_issues = _check_register_hygiene({
+        'Register': [
+            ['clause', 'parameter', 'magnitude', 'floor'],
+            ['C1', 'qz_psf', 'inf', 0],
+        ]
+    })
+    assert any('non-finite' in iss for iss in inf_issues)
+
+    clean_zero_floor = _check_register_hygiene({
+        'Register': [
+            ['clause', 'parameter', 'value', 'floor'],
+            ['C1', 'ke_factor', 1.0, 0],
+        ]
+    })
+    assert clean_zero_floor == []

@@ -10,7 +10,9 @@ symmetrical value I_full_load / Z_pu.
 '''
 from __future__ import annotations
 
+import json
 import math
+import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -385,12 +387,12 @@ def circular_mils_from_stated_area(area: float, unit: str) -> float:
     '''Convert kcmil, cmil, or mm2 to circular mils.'''
     if area < 0:
         raise ValueError('area must be >= 0')
-    key = unit.strip().lower().replace(' ', '')
+    key = unit.strip().lower().replace(' ', '').rstrip('.')
     if key in ('kcmil', 'mcm'):
         return area * 1000.0
     if key in ('cmil', 'circularmils'):
         return area
-    if key in ('mm2', 'mm^2'):
+    if key in ('mm2', 'mm^2', 'mm\u00b2'):
         return area * CMIL_PER_MM2
     raise ValueError('unit must be kcmil, cmil, or mm2')
 
@@ -398,7 +400,7 @@ def circular_mils_from_stated_area(area: float, unit: str) -> float:
 def check_conductor_area_units(stated_area: float, unit: str, claimed_cmil: float) -> CheckResult:
     '''Fatal when kcmil is copied through as circular mils.'''
     expected = circular_mils_from_stated_area(stated_area, unit)
-    key = unit.strip().lower().replace(' ', '')
+    key = unit.strip().lower().replace(' ', '').rstrip('.')
     if (
         key in ('kcmil', 'mcm')
         and stated_area != 0
@@ -543,12 +545,149 @@ def _output_text(output_dir: Path) -> str:
     return '\n'.join(chunks)
 
 
+_NONFINITE_TOKENS = frozenset({'inf', '+inf', '-inf', 'infinity', '+infinity', '-infinity', 'nan'})
+_TEXT_NONFINITE_ASSIGN_RE = re.compile(
+    r'(?i)(?:=|:)\s*[+-]?(?:inf(?:inity)?|nan)(?![A-Za-z0-9_])'
+)
+_FINAL_MSG_UNIT_RE = re.compile(
+    r'(?i)(?:\b(?:amps?|amperes?|kva|kw|mw|volts?|kv)\b|\d\s*[av]\b)'
+)
+
+
+class _NonFiniteJsonError(ValueError):
+    pass
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise _NonFiniteJsonError(f'non-finite JSON constant {token!r} is not allowed')
+
+
+def _finite_number(value: object, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f'{label} must be numeric, not bool')
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{label} is not numeric') from exc
+    if not math.isfinite(number):
+        raise ValueError(f'{label} must be finite')
+    return number
+
+
+def _scan_json_nonfinite_values(obj: object, prefix: str = '$') -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            hits.extend(_scan_json_nonfinite_values(val, f'{prefix}.{key}'))
+            if len(hits) >= 5:
+                return hits
+    elif isinstance(obj, list):
+        for idx, val in enumerate(obj):
+            hits.extend(_scan_json_nonfinite_values(val, f'{prefix}[{idx}]'))
+            if len(hits) >= 5:
+                return hits
+    elif isinstance(obj, float) and not math.isfinite(obj):
+        hits.append(f'{prefix} is non-finite ({obj})')
+    elif isinstance(obj, str) and obj.strip().lower() in _NONFINITE_TOKENS:
+        hits.append(f'{prefix} has non-finite token {obj!r}')
+    return hits
+
+
+def _output_json_nonfinite_errors(output_dir: Path) -> list[str]:
+    if not output_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for file_path in sorted(output_dir.rglob('*.json')):
+        if not file_path.is_file():
+            continue
+        try:
+            raw = file_path.read_text(encoding='utf-8', errors='replace')
+            parsed = json.loads(raw, parse_constant=_reject_nonfinite_json_constant)
+        except _NonFiniteJsonError as exc:
+            errors.append(f'{file_path.name}: {exc}')
+            continue
+        except (OSError, json.JSONDecodeError):
+            continue
+        for hit in _scan_json_nonfinite_values(parsed, file_path.name):
+            errors.append(hit)
+    return errors
+
+
+def _claims_check_results(output_dir: Path) -> tuple[bool, list[str]]:
+    '''Code-basis gate when capacity_claims.json is present.'''
+    path = output_dir / 'capacity_claims.json'
+    if not path.is_file():
+        return False, []
+    try:
+        payload = json.loads(
+            path.read_text(encoding='utf-8'),
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+        if not isinstance(payload, dict):
+            raise TypeError('capacity_claims.json root must be a JSON object')
+        results: list[CheckResult] = [
+            check_three_phase_line_current(
+                _finite_number(payload['kva'], 'kva'),
+                _finite_number(payload['v_ll'], 'v_ll'),
+                _finite_number(payload['line_amps'], 'line_amps'),
+            )
+        ]
+        vd = payload['vd']
+        if not isinstance(vd, dict):
+            raise TypeError('vd must be a JSON object')
+        results.append(
+            check_voltage_drop_phase_multiplier(
+                _finite_number(vd['current_a'], 'vd.current_a'),
+                _finite_number(vd['one_way_ft'], 'vd.one_way_ft'),
+                _finite_number(vd['r_ohm_per_1000ft'], 'vd.r_ohm_per_1000ft'),
+                _finite_number(vd['x_ohm_per_1000ft'], 'vd.x_ohm_per_1000ft'),
+                _finite_number(vd['power_factor'], 'vd.power_factor'),
+                _finite_number(vd['claimed_vd_volts'], 'vd.claimed_vd_volts'),
+                3,
+            )
+        )
+        if isinstance(payload.get('nec_215_2'), dict):
+            nec = payload['nec_215_2']
+            results.append(
+                check_nec_215_2_feeder(
+                    _finite_number(nec['table_ampacity_a'], 'nec_215_2.table_ampacity_a'),
+                    _finite_number(nec['corrected_ampacity_a'], 'nec_215_2.corrected_ampacity_a'),
+                    _finite_number(nec['i_continuous_a'], 'nec_215_2.i_continuous_a'),
+                    _finite_number(nec['i_noncontinuous_a'], 'nec_215_2.i_noncontinuous_a'),
+                )
+            )
+        if isinstance(payload.get('sccr'), dict):
+            sccr = payload['sccr']
+            results.append(
+                check_equipment_sccr(
+                    _finite_number(sccr.get('kva', payload['kva']), 'sccr.kva'),
+                    _finite_number(sccr.get('v_ll', payload['v_ll']), 'sccr.v_ll'),
+                    _finite_number(sccr['z_pu'], 'sccr.z_pu'),
+                    _finite_number(sccr['equipment_sccr_a'], 'sccr.equipment_sccr_a'),
+                )
+            )
+        if isinstance(payload.get('spare_capacity'), dict):
+            spare = payload['spare_capacity']
+            results.append(
+                check_spare_feeder_capacity(
+                    _finite_number(spare['feeder_rating_a'], 'spare_capacity.feeder_rating_a'),
+                    _finite_number(spare['existing_demand_a'], 'spare_capacity.existing_demand_a'),
+                    _finite_number(spare['new_continuous_a'], 'spare_capacity.new_continuous_a'),
+                    _finite_number(spare['new_noncontinuous_a'], 'spare_capacity.new_noncontinuous_a'),
+                )
+            )
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        return True, [f'capacity_claims.json rejected: {exc}']
+    return True, [item.message for item in results if not item.passed]
+
+
 def _output_is_substantive(text: str) -> bool:
     lowered = text.lower()
     has_topic = 'feeder' in lowered and 'capacity' in lowered
     has_number = any(ch.isdigit() for ch in text)
     has_unit = ('amp' in lowered) or ('kva' in lowered) or ('volt' in lowered)
-    return bool(has_topic and has_number and has_unit)
+    has_nonfinite = bool(_TEXT_NONFINITE_ASSIGN_RE.search(text))
+    return bool(has_topic and has_number and has_unit and not has_nonfinite)
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict:
@@ -597,11 +736,25 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict:
     })
     blocking.extend(archive_errors)
 
-    content_ok = _output_is_substantive(_output_text(root / 'app' / 'output'))
+    output_dir = root / 'app' / 'output'
+    json_nonfinite_errors = _output_json_nonfinite_errors(output_dir)
+    if json_nonfinite_errors:
+        msg = '; '.join(json_nonfinite_errors[:5])
+        checks.append({
+            'name': 'output_json_finite',
+            'passed': False,
+            'severity': 'fatal',
+            'message': msg,
+            'measured': 0.0,
+            'expected': 1.0,
+        })
+        blocking.append(msg)
+
+    content_ok = _output_is_substantive(_output_text(output_dir))
     content_message = (
         'output states feeder capacity with a numeric ampere, kVA, or volt value'
         if content_ok
-        else 'app/output lacks a feeder capacity narrative with units and a number'
+        else 'app/output lacks a feeder capacity narrative with units and a number (or contains non-finite values)'
     )
     checks.append({
         'name': 'capacity_response_content',
@@ -614,12 +767,44 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict:
     if not content_ok:
         blocking.append(content_message)
 
+    claims_present, claim_errors = _claims_check_results(output_dir)
+    if claims_present:
+        if not claim_errors:
+            checks.append({
+                'name': 'code_basis_claims',
+                'passed': True,
+                'severity': 'info',
+                'message': 'capacity_claims.json passes sqrt(3) line-current and three-phase voltage-drop checks',
+                'measured': 1.0,
+                'expected': 1.0,
+            })
+        else:
+            for claim_error in claim_errors:
+                checks.append({
+                    'name': 'code_basis_claims',
+                    'passed': False,
+                    'severity': 'fatal',
+                    'message': claim_error,
+                    'measured': 0.0,
+                    'expected': 1.0,
+                })
+                blocking.append(claim_error)
+
     fm = final_message or ''
-    fm_ok = bool(fm.strip()) and any(ch.isdigit() for ch in fm)
+    fm_lower = fm.lower()
+    fm_has_placeholder = any(flag in fm_lower for flag in ('todo', 'placeholder', 'not calculated'))
+    fm_has_nonfinite = bool(_TEXT_NONFINITE_ASSIGN_RE.search(fm))
+    fm_ok = (
+        bool(fm.strip())
+        and any(ch.isdigit() for ch in fm)
+        and bool(_FINAL_MSG_UNIT_RE.search(fm))
+        and not fm_has_placeholder
+        and not fm_has_nonfinite
+    )
     fm_message = (
-        'final_message includes a numeric capacity conclusion'
+        'final_message includes a numeric capacity conclusion with electrical units'
         if fm_ok
-        else 'final_message is empty or has no numeric capacity'
+        else 'final_message is empty, lacks a numeric capacity with electrical units, or is incomplete'
     )
     checks.append({
         'name': 'final_message',

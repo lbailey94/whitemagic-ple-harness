@@ -698,18 +698,22 @@ def _check_numeric_sheet_bounds(
 
 
 def _check_register_hygiene(reg_sheets: dict[str, list[list[Any]]]) -> list[str]:
-    """Flag superseded citations or zeroed physics values in constraint_register.xlsx."""
+    """Flag superseded citations, non-finite values, or zeroed physics values in constraint_register.xlsx."""
     issues: list[str] = []
     phys_kw = ('ke', 'qh', 'qz', 'shear', 'drift', 'deflection', 'line_load', 'line load', 'chord', 'reaction')
     for sname, rows in reg_sheets.items():
         if len(rows) <= 1:
             continue
         headers = [str(h or '').strip().lower() for h in rows[0]]
-        val_idx = next((i for i, h in enumerate(headers) if h in ('value', 'val')), None)
+        val_idx = next((i for i, h in enumerate(headers) if h in ('value', 'val', 'magnitude')), None)
         for r_idx, row in enumerate(rows[1:], start=2):
             row_txt = ' '.join(str(c) for c in row if c is not None).lower()
             if 'superseded' in row_txt:
                 issues.append(f'{sname} R{r_idx} cites a SUPERSEDED document')
+            for raw_c in row:
+                if _is_nonfinite_cell(raw_c):
+                    issues.append(f'{sname} R{r_idx} records non-finite value ({raw_c})')
+                    break
             if val_idx is not None and val_idx < len(row):
                 raw_v = row[val_idx]
                 fval = float(raw_v) if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) else None
@@ -718,7 +722,7 @@ def _check_register_hygiene(reg_sheets: dict[str, list[list[Any]]]) -> list[str]
                         fval = float(raw_v.strip())
                     except ValueError:
                         fval = None
-                if fval is not None and abs(fval) <= 1e-3 and any(k in row_txt for k in phys_kw):
+                if fval is not None and math.isfinite(fval) and abs(fval) <= 1e-3 and any(k in row_txt for k in phys_kw):
                     issues.append(f'{sname} R{r_idx} records near-zero physics value ({raw_v})')
     return issues
 
@@ -970,6 +974,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
             )
         )
         return _finalize(checks)
+    bundle_checks: list[CheckResult] = []
     try:
         with zipfile.ZipFile(path, 'r') as archive:
             names = archive.namelist()
@@ -995,6 +1000,8 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
                 )
                 return _finalize(checks)
             raw = archive.read('diaphragm_results.json')
+            if _find_zip_member(names, 'lateral_schedule.xlsx') is not None:
+                _verify_ple_bundle(archive, names, bundle_checks, root=root)
     except (zipfile.BadZipFile, OSError) as exc:
         checks.append(
             _fail(
@@ -1070,12 +1077,36 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
     chord = float(data['chord_force_lb'])
     collector = float(data['collector_force_lb'])
     reaction = float(data['shear_wall_reaction_lb'])
+    if w_plf <= 0.0:
+        checks.append(_fail(
+            'line_load_positive',
+            'blocking',
+            'line_load_plf must be a positive MWFRS line load.',
+            measured=w_plf,
+            expected=None,
+        ))
+        return _finalize(checks)
+    sheathing = str(data.get('sheathing') or 'wsp_blocked')
+    position = str(data.get('collector_position') or 'centered')
+    distribution = str(data.get('distribution') or 'flexible_tributary')
+    v_allow = data.get('v_allow_plf', unit_shear)
+    chord_cap = data.get('chord_capacity_lb', chord)
+    collector_cap = data.get('collector_capacity_lb', collector)
+    if not all(_finite_number(v) for v in (v_allow, chord_cap, collector_cap)):
+        checks.append(_fail(
+            'results_schema',
+            'blocking',
+            'Capacity fields must be finite numbers.',
+            measured=0.0,
+            expected=1.0,
+        ))
+        return _finalize(checks)
     checks.append(
         check_diaphragm_unit_shear(
             w_plf,
             span_ft,
             depth_ft,
-            max(unit_shear, 0.0),
+            float(v_allow),
             reported_v_plf=unit_shear,
         )
     )
@@ -1084,7 +1115,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
             w_plf,
             span_ft,
             depth_ft,
-            max(chord, 0.0),
+            float(chord_cap),
             reported_chord_lb=chord,
         )
     )
@@ -1093,12 +1124,51 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
             unit_shear,
             depth_ft,
             wall_length_ft,
-            max(collector, 0.0),
-            'centered',
+            float(collector_cap),
+            position,
             reported_force_lb=collector,
         )
     )
-    checks.append(check_shear_wall_reaction(w_plf, span_ft, reaction, 'flexible_tributary'))
-    checks.append(check_diaphragm_aspect_ratio(span_ft, depth_ft, 'wsp_blocked'))
+    checks.append(check_shear_wall_reaction(w_plf, span_ft, reaction, distribution))
+    checks.append(check_diaphragm_aspect_ratio(span_ft, depth_ft, sheathing))
     checks.append(check_standard_citation(data['governing_standard']))
+    if {'line_load_unit', 'span_unit', 'depth_unit'} <= set(data):
+        checks.append(check_unit_consistency(
+            str(data['line_load_unit']),
+            str(data['span_unit']),
+            str(data['depth_unit']),
+        ))
+    if 'reported_n_per_m' in data:
+        if not _finite_number(data['reported_n_per_m']):
+            checks.append(_fail(
+                'plf_to_n_per_m',
+                'blocking',
+                'reported_n_per_m must be a finite number.',
+                measured=None,
+                expected=plf_to_n_per_m(w_plf),
+            ))
+        else:
+            checks.append(check_plf_to_n_per_m(w_plf, float(data['reported_n_per_m'])))
+    if {'v_mph', 'kz', 'kzt', 'kd', 'ke', 'qz_psf'} <= set(data):
+        vp_keys = ('v_mph', 'kz', 'kzt', 'kd', 'ke', 'qz_psf')
+        if not all(_finite_number(data[k]) for k in vp_keys):
+            checks.append(_fail(
+                'velocity_pressure_asce7',
+                'blocking',
+                'Velocity pressure inputs and qz_psf must be finite numbers.',
+                measured=None,
+                expected=None,
+            ))
+        else:
+            checks.append(check_velocity_pressure(
+                float(data['v_mph']),
+                float(data['kz']),
+                float(data['kzt']),
+                float(data['kd']),
+                float(data['ke']),
+                float(data['qz_psf']),
+                speed_unit=str(data.get('speed_unit') or 'mph'),
+            ))
+    if bundle_checks:
+        checks.extend(bundle_checks)
     return _finalize(checks)

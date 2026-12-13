@@ -1,5 +1,6 @@
 """Pytest suite for verifier_roof_deck_design. All cases are deterministic."""
 
+import json
 import zipfile
 from pathlib import Path
 
@@ -166,3 +167,123 @@ def test_deliverable_empty_corrupt_and_incomplete_cases(tmp_path: Path):
     weak = verify_deliverables(tmp_path, final_message="TODO placeholder")
     assert weak["passed"] is False
     assert "incomplete_final_message" in weak["blocking_errors"]
+
+
+def _deck_claims(**overrides) -> dict:
+    payload = {
+        "dead_load": 20.0,
+        "live_roof_load": 20.0,
+        "span": 10.0,
+        "span_unit": "ft",
+        "section_modulus_in3_per_ft": 0.2004,
+        "Fy_ksi": 50.0,
+        "omega": 1.67,
+        "concrete_fill_in": 0.0,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _calc_note(cost: str = "125000", omega: bool = True) -> str:
+    factor = "Omega_b = 1.67" if omega else "phi = 0.90"
+    return (
+        f"GRAVITY {factor} span 10.0 ft\n"
+        "DEFLECTION 0.090 in\n"
+        "DIAPHRAGM 300.0 plf\n"
+        "CHORD 6000.0 lb\n"
+        f"installed_cost: {cost}\n"
+    )
+
+
+def test_infinite_cost_and_phi_fail(tmp_path: Path):
+    target = _zip_path(tmp_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("ROOF_DECK_CALC.txt", _calc_note(cost="inf", omega=False))
+        archive.writestr("deck_claims.json", json.dumps(_deck_claims(omega=0.90)))
+    result = verify_deliverables(tmp_path)
+    assert result["passed"] is False
+    blob = " ".join(result["blocking_errors"]).lower()
+    assert "non-finite" in blob or "cost" in blob
+    assert "1.67" in blob or "omega" in blob
+
+
+def test_inches_labeled_as_feet_fail_and_inches_pass(tmp_path: Path):
+    target = _zip_path(tmp_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("ROOF_DECK_CALC.txt", _calc_note())
+        archive.writestr("deck_claims.json", json.dumps(_deck_claims(span=120.0, span_unit="ft")))
+    bad = verify_deliverables(tmp_path)
+    assert bad["passed"] is False
+    assert any("span" in err.lower() for err in bad["blocking_errors"])
+
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("ROOF_DECK_CALC.txt", _calc_note())
+        archive.writestr("deck_claims.json", json.dumps(_deck_claims(span=120.0, span_unit="in")))
+    good = verify_deliverables(tmp_path)
+    assert good["passed"] is True
+    assert good["blocking_errors"] == []
+
+
+def test_unity_flexure_boundary_passes_and_overload_fails(tmp_path: Path):
+    target = _zip_path(tmp_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("ROOF_DECK_CALC.txt", _calc_note())
+        archive.writestr("deck_claims.json", json.dumps(_deck_claims()))
+    ok = verify_deliverables(tmp_path)
+    assert ok["passed"] is True
+    assert ok["blocking_errors"] == []
+
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("ROOF_DECK_CALC.txt", _calc_note())
+        archive.writestr("deck_claims.json", json.dumps(_deck_claims(dead_load=20.5)))
+    over = verify_deliverables(tmp_path)
+    assert over["passed"] is False
+
+
+def test_deck_claims_nonfinite_rejected(tmp_path: Path):
+    target = _zip_path(tmp_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("ROOF_DECK_CALC.txt", _calc_note())
+        archive.writestr(
+            "deck_claims.json",
+            '{"dead_load": 20.0, "live_roof_load": 20.0, "span": 10.0, '
+            '"section_modulus_in3_per_ft": 0.2004, "Fy_ksi": Infinity}',
+        )
+    res = verify_deliverables(tmp_path)
+    assert res["passed"] is False
+    assert any("non-finite" in err.lower() for err in res["blocking_errors"])
+
+
+def test_integer_only_calc_writeup_passes(tmp_path: Path):
+    target = _zip_path(tmp_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr(
+            "ROOF_DECK_CALC.txt",
+            "GRAVITY moment 1890 lb-in\n"
+            "DEFLECTION 1 in\n"
+            "DIAPHRAGM shear 300 plf\n"
+            "CHORD force 6000 lb\n",
+        )
+    res = verify_deliverables(tmp_path)
+    assert res["passed"] is True
+
+
+def test_ple_bundle_cannot_be_bypassed_by_calc_txt(tmp_path: Path):
+    target = _zip_path(tmp_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    from tests.test_v26_scoring_lift import _good_md_bytes, _register_xlsx_bytes, _roof_deck_xlsx_bytes
+
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("ROOF_DECK_CALC.txt", _calc_note())
+        archive.writestr("deck_design.xlsx", _roof_deck_xlsx_bytes(one_row_z1=True, inf_cell=True))
+        archive.writestr("constraint_register.xlsx", _register_xlsx_bytes(8))
+        archive.writestr("roof_deck_plan.dxf", b"0\nSECTION\n2\nENTITIES\n" + b"0" * 200)
+        archive.writestr("design_basis.md", _good_md_bytes())
+    res = verify_deliverables(tmp_path)
+    assert res["passed"] is False
+    assert "stub_deck_sheets" in res["blocking_errors"]

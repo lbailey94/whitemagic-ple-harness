@@ -91,7 +91,7 @@ def _ok(name: str, message: str, measured: float | None, expected: float | None)
 
 def astm_e119_furnace_temperature_f(t_min: float) -> float:
     """Piecewise-linear ASTM E119 furnace temperature in degrees Fahrenheit."""
-    if t_min < 0.0 or t_min > 480.0:
+    if not math.isfinite(t_min) or t_min < 0.0 or t_min > 480.0:
         raise ValueError("t_min outside tabulated ASTM E119 curve 0..480 min")
     points = ASTM_E119_CURVE_F
     for (t0, temp0), (t1, temp1) in zip(points, points[1:]):
@@ -109,7 +109,7 @@ def astm_e119_furnace_temperature_c(t_min: float) -> float:
 
 def standard_furnace_area_f_min(t_end_min: float) -> float:
     """Trapezoidal area under the piecewise-linear ASTM E119 curve, deg F * min."""
-    if t_end_min <= 0.0 or t_end_min > 480.0:
+    if not math.isfinite(t_end_min) or t_end_min <= 0.0 or t_end_min > 480.0:
         raise ValueError("duration outside (0, 480] min")
     knots = [0.0]
     for t_knot, _temp in ASTM_E119_CURVE_F[1:]:
@@ -132,7 +132,7 @@ def furnace_area_tolerance(duration_min: float) -> float:
 
     10% for durations through 60 min, 7.5% through 120 min, 5% thereafter.
     """
-    if duration_min <= 0.0:
+    if not math.isfinite(duration_min) or duration_min <= 0.0:
         raise ValueError("duration must be positive")
     if duration_min <= 60.0:
         return 0.10
@@ -144,6 +144,8 @@ def furnace_area_tolerance(duration_min: float) -> float:
 def check_furnace_area_compliance(duration_min: float, area_actual_f_min: float) -> CheckResult:
     """Relative area under the measured/controlled furnace curve versus ASTM E119."""
     name = "furnace_area_compliance"
+    if not math.isfinite(area_actual_f_min):
+        return _fail(name, "actual furnace area must be finite", None, None)
     try:
         standard = standard_furnace_area_f_min(duration_min)
         tolerance = furnace_area_tolerance(duration_min)
@@ -169,6 +171,8 @@ def check_furnace_temperature_report(t_min: float, reported_f: float, abs_tol_f:
     ISO 834-1: T_C = 20 + 345*log10(8*t_min + 1).
     """
     name = "furnace_temperature_report"
+    if not math.isfinite(reported_f):
+        return _fail(name, "reported furnace temperature must be finite", None, None)
     try:
         astm_f = astm_e119_furnace_temperature_f(t_min)
     except ValueError as exc:
@@ -194,6 +198,8 @@ def check_unexposed_surface(initial: float, average: float, maximum: float, unit
     Temperatures are absolute sensor readings; rises are computed here.
     """
     name = "unexposed_surface"
+    if not (math.isfinite(initial) and math.isfinite(average) and math.isfinite(maximum)):
+        return _fail(name, "unexposed surface temperatures must be finite", None, None)
     unit_n = unit.strip().upper().replace("°", "")
     if unit_n not in {"F", "C"}:
         return _fail(name, "unit must be F or C", None, None)
@@ -220,6 +226,8 @@ def check_unexposed_surface(initial: float, average: float, maximum: float, unit
 def check_reported_limit_units(reported_limit: float, unit: str, which: str = "average") -> CheckResult:
     """Reject a rise limit copied from the other temperature unit."""
     name = "reported_limit_units"
+    if not math.isfinite(reported_limit):
+        return _fail(name, "reported rise limit must be finite", None, None)
     unit_n = unit.strip().upper().replace("°", "")
     which_n = which.strip().lower()
     table = {
@@ -244,7 +252,7 @@ def check_reported_limit_units(reported_limit: float, unit: str, which: str = "a
 
 def specific_heat_steel_j_per_kgk(theta_c: float) -> float:
     """EN 1993-1-2 specific heat of carbon steel for 20 C <= theta < 600 C, J/(kg*K)."""
-    if theta_c < 20.0 or theta_c >= 600.0:
+    if not math.isfinite(theta_c) or theta_c < 20.0 or theta_c >= 600.0:
         raise ValueError("specific-heat branch implemented only for 20 <= theta_C < 600")
     return 425.0 + 0.773 * theta_c - 0.00169 * theta_c**2 + 0.00000222 * theta_c**3
 
@@ -265,17 +273,19 @@ def check_steel_temperature_increment(
     name = "steel_temperature_increment"
     if not (0.0 < k_sh <= 1.0):
         return _fail(name, "shadow factor k_sh must satisfy 0 < k_sh <= 1", k_sh, 1.0)
-    if section_factor_per_m <= 0.0:
-        return _fail(name, "section factor Am/V must be positive, 1/m", section_factor_per_m, None)
-    if dt_s <= 0.0 or dt_s > 5.0:
-        return _fail(name, "unprotected-steel time step must be in (0, 5] seconds", dt_s, 5.0)
-    if h_net_w_m2 < 0.0:
-        return _fail(name, "net heat flux must be >= 0 W/m2", h_net_w_m2, 0.0)
+    if not math.isfinite(section_factor_per_m) or section_factor_per_m <= 0.0:
+        return _fail(name, "section factor Am/V must be finite and positive, 1/m", None, None)
+    if not (0.0 < dt_s <= 5.0):
+        return _fail(name, "unprotected-steel time step must be in (0, 5] seconds", None, 5.0)
+    if not math.isfinite(h_net_w_m2) or h_net_w_m2 < 0.0:
+        return _fail(name, "net heat flux must be finite and >= 0 W/m2", None, 0.0)
     try:
         specific_heat = specific_heat_steel_j_per_kgk(theta_c)
     except ValueError as exc:
         return _fail(name, str(exc), theta_c, None)
     delta = k_sh / (specific_heat * RHO_STEEL_KG_M3) * section_factor_per_m * h_net_w_m2 * dt_s
+    if not math.isfinite(delta):
+        return _fail(name, "steel temperature increment is not finite", None, None)
     message = (
         f"delta T = {delta:.6f} K at theta={theta_c} C, Am/V={section_factor_per_m} 1/m, "
         f"h_net={h_net_w_m2} W/m2, dt={dt_s} s, k_sh={k_sh}"
@@ -305,6 +315,8 @@ def check_critical_steel_temperature(mu0: float, reported_c: float | None = None
         return _fail(name, str(exc), mu0, None)
     if reported_c is None:
         return _ok(name, f"critical temperature {expected:.4f} C at mu0={mu0}", expected, expected)
+    if not math.isfinite(reported_c):
+        return _fail(name, "reported critical temperature must be finite", None, expected)
     passed = abs(reported_c - expected) <= abs_tol_c
     message = f"reported {reported_c:.4f} C versus EN 1993-1-2 {expected:.4f} C at mu0={mu0}"
     if passed:
@@ -326,11 +338,18 @@ def check_sim_vs_test(
     name = "sim_vs_test"
     if len(sim_c) == 0 or len(sim_c) != len(test_c):
         return _fail(name, "simulation and test temperature series must be non-empty and the same length", None, None)
-    errors = [float(a) - float(b) for a, b in zip(sim_c, test_c)]
+    try:
+        sim_vals = [float(v) for v in sim_c]
+        test_vals = [float(v) for v in test_c]
+    except (TypeError, ValueError):
+        return _fail(name, "temperature series must contain numbers", None, None)
+    if not all(math.isfinite(v) for v in (*sim_vals, *test_vals)):
+        return _fail(name, "temperature series must be finite", None, None)
+    errors = [a - b for a, b in zip(sim_vals, test_vals)]
     max_abs = max(abs(err) for err in errors)
     rmse = math.sqrt(sum(err * err for err in errors) / len(errors))
-    sim_mean = sum(float(v) for v in sim_c) / len(sim_c)
-    test_mean = sum(float(v) for v in test_c) / len(test_c)
+    sim_mean = sum(sim_vals) / len(sim_vals)
+    test_mean = sum(test_vals) / len(test_vals)
     if abs(sim_mean - test_mean) > 200.0 and min(sim_mean, test_mean) < 200.0 and max(sim_mean, test_mean) > 400.0:
         return _fail(
             name,
@@ -347,8 +366,8 @@ def check_sim_vs_test(
 
 def nominal_rating_min(minutes_sustained: float) -> float:
     """Greatest standard fire-resistance period not exceeding demonstrated endurance."""
-    if minutes_sustained < 0.0:
-        raise ValueError("endurance cannot be negative")
+    if not math.isfinite(minutes_sustained) or minutes_sustained < 0.0:
+        raise ValueError("endurance must be finite and non-negative")
     earned = 0.0
     for period in STANDARD_RATINGS_MIN:
         if minutes_sustained + 1e-9 >= period:
@@ -358,6 +377,8 @@ def nominal_rating_min(minutes_sustained: float) -> float:
 
 def check_rating_claim(minutes_sustained: float, claimed_rating_min: float) -> CheckResult:
     name = "rating_claim"
+    if not math.isfinite(claimed_rating_min):
+        return _fail(name, "claimed rating must be finite", None, None)
     try:
         expected = nominal_rating_min(minutes_sustained)
     except ValueError as exc:
@@ -372,6 +393,8 @@ def radiative_heat_flux_w_m2(gas_c: float, surface_c: float, emissivity: float) 
     """Gray-body net radiation q = epsilon * sigma * (T_g^4 - T_s^4), W/m2, temperatures Celsius."""
     if not (0.0 < emissivity <= 1.0):
         raise ValueError("emissivity must satisfy 0 < epsilon <= 1")
+    if not (math.isfinite(gas_c) and math.isfinite(surface_c)):
+        raise ValueError("temperatures must be finite")
     gas_k = gas_c + 273.15
     surface_k = surface_c + 273.15
     if gas_k < 0.0 or surface_k < 0.0:
@@ -381,6 +404,8 @@ def radiative_heat_flux_w_m2(gas_c: float, surface_c: float, emissivity: float) 
 
 def check_radiative_flux(gas_c: float, surface_c: float, emissivity: float, reported_w_m2: float) -> CheckResult:
     name = "radiative_flux"
+    if not math.isfinite(reported_w_m2):
+        return _fail(name, "reported radiative flux must be finite", None, None)
     try:
         expected = radiative_heat_flux_w_m2(gas_c, surface_c, emissivity)
     except ValueError as exc:
@@ -403,10 +428,11 @@ def _count_numbers(text: str) -> int:
         if not cleaned:
             continue
         try:
-            float(cleaned)
+            value = float(cleaned)
         except ValueError:
             continue
-        count += 1
+        if math.isfinite(value):
+            count += 1
     return count
 
 
@@ -427,8 +453,17 @@ def _inspect_zip(path: Path, blocking: list[str]) -> None:
             bad = archive.testzip()
             if bad is not None or len(names) == 0:
                 blocking.append(f"empty or corrupt archive member in {path.name}")
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, OSError):
         blocking.append(f"corrupt zip archive: {path.name}")
+
+
+def _finite_number(value: object) -> float:
+    if isinstance(value, bool):
+        raise TypeError("boolean metric")
+    number = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(number):
+        raise ValueError("non-finite metric")
+    return number
 
 
 def _metric_checks(data: dict) -> list[CheckResult]:
@@ -444,16 +479,45 @@ def _metric_checks(data: dict) -> list[CheckResult]:
     missing = [key for key in required if key not in data]
     if missing:
         return [_fail("validation_metrics", "missing keys: " + ", ".join(missing), None, None)]
-    return [
-        check_furnace_area_compliance(float(data["duration_min"]), float(data["furnace_area_actual_F_min"])),
-        check_unexposed_surface(
-            float(data["initial_unexposed_F"]),
-            float(data["average_unexposed_F"]),
-            float(data["max_unexposed_F"]),
-            "F",
-        ),
-        check_sim_vs_test(data["sim_temps_C"], data["test_temps_C"]),
+    sim_raw = data["sim_temps_C"]
+    test_raw = data["test_temps_C"]
+    if (
+        not isinstance(sim_raw, Sequence)
+        or isinstance(sim_raw, (str, bytes))
+        or not isinstance(test_raw, Sequence)
+        or isinstance(test_raw, (str, bytes))
+    ):
+        return [_fail("validation_metrics", "temperature series must be JSON arrays", None, None)]
+    try:
+        duration = _finite_number(data["duration_min"])
+        area = _finite_number(data["furnace_area_actual_F_min"])
+        initial = _finite_number(data["initial_unexposed_F"])
+        average = _finite_number(data["average_unexposed_F"])
+        maximum = _finite_number(data["max_unexposed_F"])
+        sim = [_finite_number(v) for v in sim_raw]
+        test = [_finite_number(v) for v in test_raw]
+        t_report = _finite_number(data["furnace_report_t_min"]) if "furnace_report_t_min" in data else None
+        furnace_f = _finite_number(data["furnace_report_F"]) if "furnace_report_F" in data else None
+        avg_limit = _finite_number(data["average_rise_limit_F"]) if "average_rise_limit_F" in data else None
+        max_limit = _finite_number(data["max_rise_limit_F"]) if "max_rise_limit_F" in data else None
+        sustained = _finite_number(data["minutes_sustained"]) if "minutes_sustained" in data else None
+        claimed = _finite_number(data["claimed_rating_min"]) if "claimed_rating_min" in data else None
+    except (TypeError, ValueError):
+        return [_fail("validation_metrics", "metrics must be finite numbers", None, None)]
+    results = [
+        check_furnace_area_compliance(duration, area),
+        check_unexposed_surface(initial, average, maximum, "F"),
+        check_sim_vs_test(sim, test),
     ]
+    if t_report is not None and furnace_f is not None:
+        results.append(check_furnace_temperature_report(t_report, furnace_f))
+    if avg_limit is not None:
+        results.append(check_reported_limit_units(avg_limit, "F", "average"))
+    if max_limit is not None:
+        results.append(check_reported_limit_units(max_limit, "F", "maximum"))
+    if sustained is not None and claimed is not None:
+        results.append(check_rating_claim(sustained, claimed))
+    return results
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
@@ -482,6 +546,8 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
         text = memos[0].read_text(encoding="utf-8", errors="replace")
         if not text.strip():
             blocking.append("validation memo is empty")
+        elif "\x00" in text:
+            blocking.append("validation memo contains null bytes")
         else:
             problems = _memo_problems(text)
             if problems:
@@ -492,7 +558,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
     if metrics_path.is_file():
         try:
             payload = json.loads(metrics_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             blocking.append("validation_metrics.json is not valid JSON")
             payload = None
         if isinstance(payload, dict):

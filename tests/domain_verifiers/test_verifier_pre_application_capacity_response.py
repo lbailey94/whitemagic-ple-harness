@@ -1,4 +1,5 @@
 '''Pytest suite for the feeder-capacity pre-application verifier.'''
+import json
 import math
 import zipfile
 from pathlib import Path
@@ -207,3 +208,111 @@ def test_verify_deliverables_empty_zip_and_blank_output(tmp_path: Path):
     assert result['passed'] is False
     assert any('empty archive' in msg for msg in result['blocking_errors'])
     assert any('final_message' in msg for msg in result['blocking_errors'])
+
+
+def _claims_payload(
+    kva: float = 500.0,
+    v_ll: float = 480.0,
+    line_amps: float | None = None,
+    vd_volts: float | None = None,
+    phases_style: str = 'three',
+) -> dict:
+    if line_amps is None:
+        line_amps = (kva * 1000.0) / (math.sqrt(3.0) * v_ll)
+    current_a, length_ft, r, x, pf = 200.0, 150.0, 0.08, 0.04, 0.90
+    if vd_volts is None:
+        vd_volts = voltage_drop_volts(current_a, length_ft, r, x, pf, 3 if phases_style == 'three' else 1)
+    return {
+        'kva': kva,
+        'v_ll': v_ll,
+        'line_amps': line_amps,
+        'vd': {
+            'current_a': current_a,
+            'one_way_ft': length_ft,
+            'r_ohm_per_1000ft': r,
+            'x_ohm_per_1000ft': x,
+            'power_factor': pf,
+            'claimed_vd_volts': vd_volts,
+        },
+    }
+
+
+def test_final_message_without_electrical_unit_fails(tmp_path: Path):
+    _populate_ok(
+        tmp_path,
+        'Feeder capacity is 601.4 amperes at 480 volts.\n',
+    )
+    result = verify_deliverables(tmp_path, final_message='See note 1.')
+    assert result['passed'] is False
+    assert any('final_message' in c['name'] and not c['passed'] for c in result['checks'])
+
+
+def test_nonfinite_output_json_fails(tmp_path: Path):
+    _populate_ok(
+        tmp_path,
+        'Feeder capacity is 601.4 amperes at 480 volts.\n',
+    )
+    (tmp_path / 'app' / 'output' / 'summary.json').write_text(
+        '{"feeder_capacity_amps": Infinity}',
+        encoding='utf-8',
+    )
+    result = verify_deliverables(tmp_path, final_message='Granted 601 amperes at 480 volts.')
+    assert result['passed'] is False
+    assert any('non-finite' in msg for msg in result['blocking_errors'])
+
+
+def test_capacity_claims_omitted_sqrt3_and_single_phase_drop_fail(tmp_path: Path):
+    _populate_ok(
+        tmp_path,
+        'Feeder capacity is 1041.67 amperes at 480 volts.\n',
+    )
+    claims = _claims_payload(line_amps=(500.0 * 1000.0) / 480.0, phases_style='single')
+    (tmp_path / 'app' / 'output' / 'capacity_claims.json').write_text(
+        json.dumps(claims),
+        encoding='utf-8',
+    )
+    result = verify_deliverables(tmp_path, final_message='Granted 1041.67 amperes.')
+    assert result['passed'] is False
+    blob = ' '.join(result['blocking_errors']).lower()
+    assert 'sqrt' in blob or 'single-phase' in blob
+
+
+def test_capacity_claims_nonfinite_rejected(tmp_path: Path):
+    _populate_ok(
+        tmp_path,
+        'Feeder capacity is 601.4 amperes at 480 volts.\n',
+    )
+    (tmp_path / 'app' / 'output' / 'capacity_claims.json').write_text(
+        '{"kva": 500, "v_ll": 480, "line_amps": NaN, "vd": {}}',
+        encoding='utf-8',
+    )
+    result = verify_deliverables(tmp_path, final_message='Granted 601 amperes at 480 volts.')
+    assert result['passed'] is False
+    assert any('non-finite' in msg or 'rejected' in msg for msg in result['blocking_errors'])
+
+
+def test_capacity_claims_exact_sqrt3_and_one_percent_boundary(tmp_path: Path):
+    _populate_ok(
+        tmp_path,
+        'Feeder capacity is 601.4 amperes at 480 volts.\n',
+    )
+    exact = _claims_payload()
+    claims_path = tmp_path / 'app' / 'output' / 'capacity_claims.json'
+    claims_path.write_text(json.dumps(exact), encoding='utf-8')
+    res_ok = verify_deliverables(tmp_path, final_message='Granted 601 amperes at 480 volts.')
+    assert res_ok['passed'] is True
+    assert res_ok['blocking_errors'] == []
+
+    expected = (500.0 * 1000.0) / (math.sqrt(3.0) * 480.0)
+    claims_path.write_text(json.dumps(_claims_payload(line_amps=expected * 1.009)), encoding='utf-8')
+    res_edge = verify_deliverables(tmp_path, final_message='Granted 607 amperes at 480 volts.')
+    assert res_edge['passed'] is True
+
+    claims_path.write_text(json.dumps(_claims_payload(line_amps=expected * 1.02)), encoding='utf-8')
+    res_over = verify_deliverables(tmp_path, final_message='Granted 613 amperes at 480 volts.')
+    assert res_over['passed'] is False
+
+
+def test_area_units_unicode_mm2_and_trailing_dot():
+    assert check_conductor_area_units(50.0, 'mm\u00b2', 50.0 * 1973.52524139).passed
+    assert check_conductor_area_units(250.0, 'kcmil.', 250000.0).passed

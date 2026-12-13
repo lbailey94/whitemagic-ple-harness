@@ -2914,6 +2914,8 @@ class Agent:
                     msg = f"[PRE-SUBMIT] {iss}"
                     if msg not in file_errors:
                         file_errors.append(msg)
+                    if any(tok in str(iss).lower() for tok in ("routed_length", "connectivity", "unreached")):
+                        ifc_connectivity_failed = True
                 if pre_issues:
                     directive = (
                         "Pre-submission guard: keep cost finite (cost < inf), keep deflection/ratio finite, "
@@ -2921,8 +2923,6 @@ class Agent:
                     )
                     if directive not in ver.repair_directives:
                         ver.repair_directives.append(directive)
-                if any(tok in str(iss).lower() for tok in ("routed_length", "connectivity", "unreached")):
-                    ifc_connectivity_failed = True
             for fpath, fmeta in (self_check.get("files") or {}).items():
                 if str(fpath).lower().endswith(".ifc") and isinstance(fmeta, dict):
                     rlen = fmeta.get("routed_length_mm")

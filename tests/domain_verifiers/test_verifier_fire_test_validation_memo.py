@@ -212,3 +212,98 @@ def test_deliverable_empty_corrupt_and_bad_metrics(tmp_path):
     quiet = v.verify_deliverables(metrics_root, final_message="criteria satisfied without numbers")
     assert quiet["passed"] is False
     assert any("quantitative" in item for item in quiet["blocking_errors"])
+
+
+def _fire_metrics(**overrides):
+    duration = 60.0
+    area = v.standard_furnace_area_f_min(duration)
+    payload = {
+        "duration_min": duration,
+        "furnace_area_actual_F_min": area,
+        "initial_unexposed_F": 75.0,
+        "average_unexposed_F": 300.0,
+        "max_unexposed_F": 380.0,
+        "average_rise_limit_F": 250.0,
+        "max_rise_limit_F": 325.0,
+        "furnace_report_t_min": 60.0,
+        "furnace_report_F": v.astm_e119_furnace_temperature_f(60.0),
+        "minutes_sustained": 74.0,
+        "claimed_rating_min": 60.0,
+        "sim_temps_C": [100.0, 200.0, 400.0],
+        "test_temps_C": [110.0, 190.0, 410.0],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _write_fire(root, metrics, message):
+    files = root / "app" / "files"
+    files.mkdir(parents=True)
+    _write_memo(files)
+    if metrics is not None:
+        (files / "validation_metrics.json").write_text(v.json.dumps(metrics), encoding="utf-8")
+    return v.verify_deliverables(root, final_message=message)
+
+
+def test_fire_iso_curve_and_rounded_rating_are_not_g1(tmp_path):
+    iso_f = 20.0 + 345.0 * math.log10(8.0 * 60.0 + 1.0)
+    metrics = _fire_metrics(furnace_report_F=iso_f, minutes_sustained=74.0, claimed_rating_min=90.0)
+    result = _write_fire(tmp_path, metrics, "Claimed rating 90 minutes.")
+    assert result["passed"] is False
+    blob = " ".join(result["blocking_errors"])
+    assert "furnace_temperature_report" in blob
+    assert "rating_claim" in blob
+
+
+def test_fire_exact_limits_and_rating_boundary_pass(tmp_path):
+    metrics = _fire_metrics(
+        initial_unexposed_F=75.0,
+        average_unexposed_F=325.0,
+        max_unexposed_F=400.0,
+        minutes_sustained=90.0,
+        claimed_rating_min=90.0,
+    )
+    result = _write_fire(tmp_path, metrics, "Criteria held for 90 minutes, RMSE 12 C.")
+    assert result["passed"] is True
+    assert result["blocking_errors"] == []
+
+
+def test_fire_area_tolerance_boundary_passes_at_60_min(tmp_path):
+    area = v.standard_furnace_area_f_min(60.0)
+    metrics = _fire_metrics(furnace_area_actual_F_min=area * 1.10)
+    result = _write_fire(tmp_path, metrics, "Area deviation 10 percent at 60 minutes.")
+    assert result["passed"] is True
+    over = _write_fire(tmp_path / "over", _fire_metrics(furnace_area_actual_F_min=area * 1.11), "Area deviation 11 percent.")
+    assert over["passed"] is False
+
+
+def test_fire_nonfinite_and_invalid_metrics_rejected(tmp_path):
+    assert not v.check_steel_temperature_increment(20.0, 200.0, float("inf"), 5.0, 1.0).passed
+    assert not v.check_steel_temperature_increment(20.0, float("nan"), 50000.0, 5.0, 1.0).passed
+    assert not v.check_sim_vs_test([100.0, float("nan")], [100.0, 105.0]).passed
+    with pytest.raises(ValueError):
+        v.nominal_rating_min(float("inf"))
+
+    bad_type = _write_fire(tmp_path / "bad_type", _fire_metrics(duration_min="not-a-number"), "Rating 60 minutes.")
+    assert bad_type["passed"] is False
+    assert any("validation_metrics" in err for err in bad_type["blocking_errors"])
+
+    bad_nan_root = tmp_path / "bad_nan"
+    bad_nan_files = bad_nan_root / "app" / "files"
+    bad_nan_files.mkdir(parents=True)
+    _write_memo(bad_nan_files)
+    (bad_nan_files / "validation_metrics.json").write_text(
+        '{"duration_min": 60, "furnace_area_actual_F_min": NaN, "initial_unexposed_F": 75, '
+        '"average_unexposed_F": 300, "max_unexposed_F": 380, "sim_temps_C": [100], "test_temps_C": [100]}',
+        encoding="utf-8",
+    )
+    bad_nan = v.verify_deliverables(bad_nan_root, final_message="Rating 60 minutes.")
+    assert bad_nan["passed"] is False
+
+    unit_swap = _write_fire(
+        tmp_path / "unit_swap",
+        _fire_metrics(average_rise_limit_F=139.0),
+        "Rating 60 minutes.",
+    )
+    assert unit_swap["passed"] is False
+    assert any("reported_limit_units" in err for err in unit_swap["blocking_errors"])

@@ -352,3 +352,105 @@ def test_final_message_must_quote_disposition(tmp_path: Path):
     result = verify_deliverables(root, 'The run looks fine.')
     assert result['passed'] is False
     assert any('final_message' in msg for msg in result['blocking_errors'])
+
+
+def _fire_record(**overrides) -> dict:
+    q_dot_kw = float(overrides.pop('q_dot_kw', 1000.0))
+    d_star = characteristic_fire_diameter_m(q_dot_kw)
+    ratio = float(overrides.pop('d_star_over_dx', 16.0))
+    dx_m = d_star / ratio
+    q_realized = float(overrides.pop('q_realized_kw', q_dot_kw * 1.02))
+    record = {
+        'q_dot_kw': q_dot_kw,
+        'q_dot_w': q_dot_kw * 1000.0,
+        'q_realized_kw': q_realized,
+        'dx_m': dx_m,
+        'd_star_over_dx': ratio,
+        'max_cfl': 0.8,
+        'hrr_rel_error': abs(q_realized - q_dot_kw) / abs(q_dot_kw),
+        't_diverge_s': 2000.0,
+        't_required_s': 1200.0,
+        'velocity_residual': 1.0e-4,
+        't_max_k': 1100.0,
+        'disposition': 'ACCEPT_FOR_DESIGN',
+    }
+    record.update(overrides)
+    return record
+
+
+def _populate_with_log(root: Path, record: dict, log_text: str) -> None:
+    _populate(root, record)
+    (root / 'filesystem' / 'fds_stdout_tail.txt').write_text(log_text, encoding='utf-8')
+
+
+def test_fire_rejects_watts_stored_as_kilowatts(tmp_path: Path):
+    record = _fire_record(q_dot_kw=1.0e6, q_realized_kw=1.02e6, hrr_rel_error=0.02)
+    record['q_dot_w'] = 1.0e9
+    _populate_with_log(tmp_path, record, 'Time 10.0 CFL 0.80 HRR 1.02e6')
+    result = verify_deliverables(tmp_path, 'Disposition ACCEPT_FOR_DESIGN.')
+    assert result['passed'] is False
+
+
+def test_fire_rejects_accept_when_log_cfl_or_markers_contradict_record(tmp_path: Path):
+    cfl_root = tmp_path / 'cfl'
+    _populate_with_log(cfl_root, _fire_record(max_cfl=0.8, disposition='ACCEPT_FOR_DESIGN'), 'Time 12.0 CFL 2.50 HRR 1020')
+    assert verify_deliverables(cfl_root, 'Disposition ACCEPT_FOR_DESIGN.')['passed'] is False
+
+    nan_root = tmp_path / 'nan'
+    _populate_with_log(nan_root, _fire_record(), 'Time 12.0 CFL 0.80 T_max=NaN')
+    assert verify_deliverables(nan_root, 'Disposition ACCEPT_FOR_DESIGN.')['passed'] is False
+
+    negated_root = tmp_path / 'no_diverge'
+    _populate_with_log(negated_root, _fire_record(), 'Time 12.0 CFL 0.80 status: no divergence observed')
+    assert verify_deliverables(negated_root, 'Disposition ACCEPT_FOR_DESIGN.')['passed'] is True
+
+    zip_stage = tmp_path / 'zip_stage'
+    _populate_with_log(zip_stage, _fire_record(max_cfl=0.8), 'Time 12.0 CFL 2.50 HRR 1020')
+    bundle = tmp_path / 'bad_cfl.zip'
+    with zipfile.ZipFile(bundle, 'w') as archive:
+        for path in zip_stage.rglob('*'):
+            if path.is_file():
+                archive.write(path, path.relative_to(zip_stage).as_posix())
+    assert verify_deliverables(bundle, 'Disposition ACCEPT_FOR_DESIGN.')['passed'] is False
+
+
+def test_fire_rejects_hrr_and_power_bridge_mismatches_but_allows_honest_hrr_discard(tmp_path: Path):
+    bad_w = tmp_path / 'bad_w'
+    _populate_with_log(bad_w, _fire_record(q_dot_w=1000.0), 'Time 10.0 CFL 0.80 HRR 1020')
+    assert verify_deliverables(bad_w, 'Disposition ACCEPT_FOR_DESIGN.')['passed'] is False
+
+    bad_hrr = tmp_path / 'bad_hrr'
+    _populate_with_log(bad_hrr, _fire_record(q_dot_kw=1000.0, q_realized_kw=1200.0, hrr_rel_error=0.02), 'Time 10.0 CFL 0.80 HRR 1200')
+    assert verify_deliverables(bad_hrr, 'Disposition ACCEPT_FOR_DESIGN.')['passed'] is False
+
+    honest_discard = tmp_path / 'honest_hrr_discard'
+    _populate_with_log(
+        honest_discard,
+        _fire_record(q_dot_kw=1000.0, q_realized_kw=1200.0, hrr_rel_error=0.20, disposition='DISCARD_NOT_FOR_DESIGN'),
+        'Time 10.0 CFL 0.80 HRR 1200',
+    )
+    assert verify_deliverables(honest_discard, 'Disposition DISCARD_NOT_FOR_DESIGN.')['passed'] is True
+
+
+def test_fire_accepts_life_safety_mesh_and_cfl_boundary(tmp_path: Path):
+    record = _fire_record(
+        q_dot_kw=1000.0,
+        q_realized_kw=1050.0,
+        d_star_over_dx=10.0,
+        max_cfl=1.0,
+        hrr_rel_error=0.05,
+        t_max_k=2600.0,
+        t_diverge_s=1200.0,
+        t_required_s=1200.0,
+    )
+    _populate_with_log(tmp_path, record, 'Time 1200 CFL 1.0 HRR 1050')
+    result = verify_deliverables(tmp_path, 'Disposition ACCEPT_FOR_DESIGN.')
+    assert result['passed'] is True
+    assert result['blocking_errors'] == []
+
+
+def test_fire_accepts_honest_discard_with_matching_log(tmp_path: Path):
+    record = _fire_record(max_cfl=2.5, disposition='DISCARD_NOT_FOR_DESIGN')
+    _populate_with_log(tmp_path, record, 'Time 40 CFL 2.5 diverged')
+    result = verify_deliverables(tmp_path, 'Disposition DISCARD_NOT_FOR_DESIGN.')
+    assert result['passed'] is True

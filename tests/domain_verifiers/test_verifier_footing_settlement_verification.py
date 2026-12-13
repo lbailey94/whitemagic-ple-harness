@@ -376,3 +376,90 @@ def test_deliverables_zip_pass_corrupt_and_empty(tmp_path: Path):
     empty = verify_deliverables(empty_dir, final_message='settlement 5 mm')
     assert empty['passed'] is False
     assert any('empty' in item.lower() for item in empty['blocking_errors'])
+
+
+def _foot_register(**overrides):
+    payload = {
+        'load_combination': 'D+0.5L',
+        'consolidation': {
+            'H_m': 2.0, 'e0': 0.8, 'Cc': 0.30, 'Cr': 0.04,
+            'sigma0_kpa': 100.0, 'delta_sigma_kpa': 25.0, 'sigma_p_kpa': 200.0,
+            's_allow_mm': 25.0,
+            'reported_mm': primary_consolidation_settlement_mm(2.0, 0.8, 0.30, 100.0, 25.0, 200.0, 0.04),
+        },
+        'bearing': {
+            'B_m': 2.0, 'L_m': 2.0, 'Df_m': 1.0, 'cu_kpa': 50.0, 'P_service_kN': 400.0,
+            'reported_fs': undrained_net_bearing_fs(2.0, 2.0, 1.0, 50.0, 400.0),
+        },
+        'angular': {'delta_mm': 20.0, 'span_m': 10.0},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _write_foot(root: Path, register: dict, message: str) -> dict:
+    import json
+    (root / 'filesystem').mkdir(parents=True)
+    (root / 'filesystem' / 'model.txt').write_text('spread footing B=2 m\n', encoding='utf-8')
+    output = root / 'app' / 'output'
+    output.mkdir(parents=True)
+    apps = root / 'app' / 'tools' / '.apps_data'
+    apps.mkdir(parents=True)
+    (apps / 'run.json').write_text('{"task":"footing"}\n', encoding='utf-8')
+    (output / 'settlement_register.json').write_text(json.dumps(register), encoding='utf-8')
+    return verify_deliverables(root, final_message=message)
+
+
+def test_footing_ln_and_strength_combo_are_not_g1(tmp_path: Path):
+    h_m, e0, cc, sigma0, dsig = 2.0, 0.8, 0.2, 100.0, 25.0
+    ln_mm = (cc * h_m / (1.0 + e0)) * math.log((sigma0 + dsig) / sigma0) * 1000.0
+    register = _foot_register(
+        load_combination='1.2D+1.6L',
+        consolidation={
+            'H_m': h_m, 'e0': e0, 'Cc': cc, 'sigma0_kpa': sigma0,
+            'delta_sigma_kpa': dsig, 'sigma_p_kpa': None, 'Cr': None,
+            's_allow_mm': 80.0, 'reported_mm': ln_mm,
+        },
+    )
+    result = _write_foot(tmp_path, register, 'Settlement reported with FS 3.2.')
+    assert result['passed'] is False
+    blob = ' '.join(result['blocking_errors']).lower()
+    assert 'strength' in blob or 'log10' in blob
+
+
+def test_footing_nan_consolidation_is_not_g1():
+    result = check_primary_consolidation_settlement(2.0, 0.8, 0.2, float('nan'), 25.0, 40.0)
+    assert result.passed is False
+    infinite_fs = check_undrained_bearing_capacity(2.0, 2.0, 1.0, float('inf'), 400.0)
+    assert infinite_fs.passed is False
+    assert check_immediate_elastic_settlement(100.0, 2.0, 2.0, float('inf'), 25.0).passed is False
+    assert check_stress_increase_2to1(float('inf'), 2.0, 2.0, 1.0).passed is False
+    assert check_angular_distortion(float('nan'), 10.0).passed is False
+    assert check_secondary_compression(0.01, 3.0, 1.0, 1.0, float('inf'), 40.0).passed is False
+    assert check_effective_stress_used(6.0, 2.0, 18.0, 20.0, float('nan')).passed is False
+
+
+def test_footing_oc_recompression_and_distortion_limit_pass(tmp_path: Path):
+    result = _write_foot(
+        tmp_path,
+        _foot_register(),
+        'Primary consolidation is within the service limit and FS is above 3.',
+    )
+    assert result['passed'] is True
+    assert result['blocking_errors'] == []
+    at_limit = check_angular_distortion(20.0, 10.0)
+    assert at_limit.passed is True
+    assert at_limit.measured == pytest.approx(1.0 / 500.0)
+
+
+def test_footing_consolidation_and_equals_format_pass(tmp_path: Path):
+    (tmp_path / 'filesystem').mkdir(parents=True)
+    (tmp_path / 'filesystem' / 'model.txt').write_text('spread footing B=2.0 m\n', encoding='utf-8')
+    output = tmp_path / 'app' / 'output'
+    output.mkdir(parents=True)
+    (output / 'report.txt').write_text('consolidation 18 mm, factor of safety 3.4\n', encoding='utf-8')
+    apps = tmp_path / 'app' / 'tools' / '.apps_data'
+    apps.mkdir(parents=True)
+    (apps / 'run.json').write_text('{"task": "footing-settlement-verification"}\n', encoding='utf-8')
+    result = verify_deliverables(tmp_path, final_message='Consolidation=18 mm, FS=3.4')
+    assert result['passed'] is True

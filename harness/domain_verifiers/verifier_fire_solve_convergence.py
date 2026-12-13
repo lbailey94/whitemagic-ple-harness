@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -53,6 +54,7 @@ RATIO_ATOL = 1.0e-6
 REL_ATOL = 1.0e-9
 POWER_BRIDGE_RTOL = 1.0e-6
 DSTAR_REPORT_RTOL = 1.0e-3
+Q_DOT_KW_MAX = 2.0e5
 
 DISPOSITION_ACCEPT = 'ACCEPT_FOR_DESIGN'
 DISPOSITION_LIMITED = 'LIMITED_USE_PRE_DIVERGENCE'
@@ -456,6 +458,24 @@ def _consistency_checks(payload: dict[str, Any]) -> list[CheckResult]:
         ratio = d_star / numbers['dx_m']
     except (ValueError, ZeroDivisionError, OverflowError) as exc:
         return [_fail(name, 'fatal', 'Cannot recompute D*: ' + str(exc), None, 'positive Q and dx')]
+    if numbers['q_dot_kw'] > Q_DOT_KW_MAX:
+        return [_fail(name, 'fatal', 'q_dot_kw is above 200000 kW. A watt value was likely stored in the kilowatt field.', numbers['q_dot_kw'], '<= 200000 kW')]
+    if 'q_dot_w' in payload:
+        raw_w = payload['q_dot_w']
+        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)) or not math.isfinite(float(raw_w)):
+            return [_fail(name, 'fatal', 'q_dot_w must be a finite number.', str(raw_w), 'finite number')]
+        bridge = check_power_unit_bridge(numbers['q_dot_kw'], float(raw_w))
+        if not bridge.passed:
+            return [bridge]
+    q_realized_kw = numbers['q_dot_kw'] * (1.0 + numbers['hrr_rel_error'])
+    if 'q_realized_kw' in payload:
+        raw_realized = payload['q_realized_kw']
+        if isinstance(raw_realized, bool) or not isinstance(raw_realized, (int, float)) or not math.isfinite(float(raw_realized)):
+            return [_fail(name, 'fatal', 'q_realized_kw must be a finite number.', str(raw_realized), 'finite number')]
+        q_realized_kw = float(raw_realized)
+        computed_rel_err = abs(q_realized_kw - numbers['q_dot_kw']) / abs(numbers['q_dot_kw'])
+        if abs(computed_rel_err - numbers['hrr_rel_error']) > 1.0e-3:
+            return [_fail(name, 'fatal', 'hrr_rel_error does not match |Q_realized - Q| / |Q|.', numbers['hrr_rel_error'], computed_rel_err)]
     scale = max(1.0, abs(ratio))
     if abs(ratio - numbers['d_star_over_dx']) > DSTAR_REPORT_RTOL * scale:
         return [_fail(
@@ -470,7 +490,7 @@ def _consistency_checks(payload: dict[str, Any]) -> list[CheckResult]:
         dx_m=numbers['dx_m'],
         dt_s=1.0,
         u_max_m_s=numbers['max_cfl'] * numbers['dx_m'],
-        q_realized_kw=numbers['q_dot_kw'] * (1.0 + numbers['hrr_rel_error']),
+        q_realized_kw=q_realized_kw,
         t_max_k=numbers['t_max_k'],
         t_diverge_s=numbers['t_diverge_s'],
         t_required_s=numbers['t_required_s'],
@@ -485,6 +505,31 @@ def _consistency_checks(payload: dict[str, Any]) -> list[CheckResult]:
             mandated.measured,
         )]
     return [_ok(name, 'Disposition record is internally consistent (' + disposition + ').', disposition, mandated.measured)]
+
+
+def _has_unnegated_divergence(lowered: str) -> bool:
+    for match in re.finditer(r'\bdiverg(?:e|ed|es|ing|ence)\b', lowered):
+        prefix = lowered[max(0, match.start() - 16):match.start()]
+        if not re.search(r'(?:\b(?:no|not|without|never|zero)|non[-\s]?)\s*$', prefix):
+            return True
+    return False
+
+
+def _log_crosscheck(text: str, payload: dict[str, Any] | None) -> CheckResult:
+    name = 'solver_log_crosscheck'
+    if not isinstance(payload, dict):
+        return _fail(name, 'fatal', 'Solver log cannot be checked without a disposition record.', None, 'record plus log')
+    disposition = payload.get('disposition')
+    lowered = text.lower()
+    has_nonfinite = bool(re.search(r'(?<![a-z0-9_])(?:nan|infinity|inf)(?![a-z0-9_])', lowered))
+    if disposition == DISPOSITION_ACCEPT and (has_nonfinite or _has_unnegated_divergence(lowered)):
+        return _fail(name, 'fatal', 'ACCEPT_FOR_DESIGN conflicts with a divergence marker in the solver log.', disposition, DISPOSITION_DISCARD)
+    found = [float(item) for item in re.findall(r'\bcfl\s*[:=]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)', text, flags=re.I)]
+    reported = payload.get('max_cfl')
+    if found and isinstance(reported, (int, float)) and not isinstance(reported, bool):
+        if max(found) > float(reported) + 1.0e-3:
+            return _fail(name, 'fatal', 'Solver log CFL is higher than max_cfl in the disposition record.', max(found), reported)
+    return _ok(name, 'Solver log does not contradict the disposition record.', disposition if isinstance(disposition, str) else None, disposition if isinstance(disposition, str) else None)
 
 
 def _check_final_message(final_message: str, disposition: str | None) -> CheckResult:
@@ -555,6 +600,7 @@ def _verify_zip(zip_path: Path, final_message: str) -> dict[str, Any]:
             else:
                 checks.append(_fail('deliverable_dir:' + rel_dir, 'fatal', 'Archive is missing deliverable path ' + rel_dir + '.', None, prefix))
         payload: dict[str, Any] | None = None
+        stdout_text: str | None = None
         for rel in REQUIRED_FILES:
             if rel not in norm:
                 checks.append(_fail('deliverable_file:' + rel, 'fatal', 'Archive is missing ' + rel + '.', None, rel))
@@ -587,10 +633,13 @@ def _verify_zip(zip_path: Path, final_message: str) -> dict[str, Any]:
                     else:
                         checks.append(_fail('run_manifest', 'fatal', 'run_manifest task_id does not match the task.', got, TASK_SPEC['id']))
             if rel.endswith('fds_stdout_tail.txt'):
+                stdout_text = body
                 if any(ch.isdigit() for ch in body):
                     checks.append(_ok('solver_log_numeric', 'Solver log contains numeric output.', len(body), 'digits present'))
                 else:
                     checks.append(_fail('solver_log_numeric', 'major', 'Solver log contains no numeric residual or time output.', None, 'at least one digit'))
+        if stdout_text is not None:
+            checks.append(_log_crosscheck(stdout_text, payload))
         disposition = payload.get('disposition') if isinstance(payload, dict) else None
         checks.append(_check_final_message(final_message, disposition if isinstance(disposition, str) else None))
     return _pack(checks)
@@ -640,6 +689,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = '') -> dict[s
             checks.append(_ok('solver_log_numeric', 'Solver log contains numeric output.', len(text), 'digits present'))
         else:
             checks.append(_fail('solver_log_numeric', 'major', 'Solver log contains no numeric residual or time output.', None, 'at least one digit'))
+        checks.append(_log_crosscheck(text, payload))
     disposition = payload.get('disposition') if isinstance(payload, dict) else None
     checks.append(_check_final_message(final_message, disposition if isinstance(disposition, str) else None))
     return _pack(checks)
