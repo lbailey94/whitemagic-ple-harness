@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Copyright 2026 WhiteMagic Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Docker CLI shim for rootless Podman 4.x + Harbor / google-research-ple.
+# Resolves:
+#   1. Podman external-provider stderr ANSI banner breaking `docker compose`.
+#   2. Missing DOCKER_HOST / DOCKER_BUILDKIT=0 / COMPOSE_BAKE=false defaults.
+#   3. `docker version --format '{{.Server.Os}}/{{.Server.Arch}}'` & `info --format '{{.OSType}}'`.
+#   4. `docker buildx build --output=type=docker,name=<tag>` -> `podman buildx build -t <tag>`.
+#   5. `podman run --tmpfs ...uid=N,gid=N` -> `mode=1777` (rejected by rootless Podman 4.9.x).
+
+set -euo pipefail
+
+export DOCKER_BUILDKIT=0
+export COMPOSE_BAKE=false
+
+_uid="$(id -u)"
+_runtime_dir="${XDG_RUNTIME_DIR:-/run/user/${_uid}}"
+export DOCKER_HOST="${DOCKER_HOST:-unix://${_runtime_dir}/podman/podman.sock}"
+
+_resolve_podman() {
+  if [[ -n "${PODMAN_BIN:-}" ]]; then
+    printf '%s\n' "${PODMAN_BIN}"
+    return 0
+  fi
+  if [[ -x /usr/bin/podman ]]; then
+    printf '%s\n' "/usr/bin/podman"
+    return 0
+  fi
+  command -v podman
+}
+
+_resolve_compose() {
+  local candidate
+  for candidate in \
+    "${DOCKER_COMPOSE_BIN:-}" \
+    "${HOME}/.docker/cli-plugins/docker-compose" \
+    "/usr/libexec/docker/cli-plugins/docker-compose" \
+    "/usr/local/libexec/docker/cli-plugins/docker-compose"; do
+    if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  if command -v docker-compose >/dev/null 2>&1; then
+    command -v docker-compose
+    return 0
+  fi
+  echo "podman_docker_shim: docker-compose plugin not found (set DOCKER_COMPOSE_BIN)" >&2
+  return 127
+}
+
+_rewrite_tmpfs_opts() {
+  local val="$1"
+  if [[ "${val}" =~ (.*)uid=[0-9]+,gid=[0-9]+(.*) ]]; then
+    val="${BASH_REMATCH[1]}mode=1777${BASH_REMATCH[2]}"
+  fi
+  printf '%s\n' "${val}"
+}
+
+if [[ "${1:-}" == "compose" ]]; then
+  shift
+  compose_bin="$(_resolve_compose)"
+  exec "${compose_bin}" "$@"
+fi
+
+if [[ "${1:-}" == "version" ]]; then
+  for arg in "$@"; do
+    if [[ "${arg}" == *".Server.Os"* || "${arg}" == *".Server.Arch"* ]]; then
+      arch="$(uname -m)"
+      case "${arch}" in
+        x86_64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+      esac
+      echo "linux/${arch}"
+      exit 0
+    fi
+  done
+fi
+
+if [[ "${1:-}" == "info" ]]; then
+  for arg in "$@"; do
+    if [[ "${arg}" == *".OSType"* ]]; then
+      echo "linux"
+      exit 0
+    fi
+  done
+fi
+
+podman_bin="$(_resolve_podman)"
+
+if [[ "${1:-}" == "buildx" && "${2:-}" == "build" ]]; then
+  shift 2
+  args=()
+  skip_next=0
+  for arg in "$@"; do
+    if [[ "${skip_next}" -eq 1 ]]; then
+      skip_next=0
+      if [[ "${arg}" == type=docker,name=* ]]; then
+        args+=("-t" "${arg#type=docker,name=}")
+      else
+        args+=("--output" "${arg}")
+      fi
+      continue
+    fi
+    if [[ "${arg}" == --output=type=docker,name=* ]]; then
+      args+=("-t" "${arg#--output=type=docker,name=}")
+      continue
+    fi
+    if [[ "${arg}" == -o=type=docker,name=* ]]; then
+      args+=("-t" "${arg#-o=type=docker,name=}")
+      continue
+    fi
+    if [[ "${arg}" == "--output" || "${arg}" == "-o" ]]; then
+      skip_next=1
+      continue
+    fi
+    args+=("${arg}")
+  done
+  exec "${podman_bin}" buildx build "${args[@]}"
+fi
+
+args=()
+prev=""
+for arg in "$@"; do
+  if [[ "${prev}" == "--tmpfs" ]]; then
+    arg="$(_rewrite_tmpfs_opts "${arg}")"
+  elif [[ "${arg}" == --tmpfs=* ]]; then
+    arg="--tmpfs=$(_rewrite_tmpfs_opts "${arg#--tmpfs=}")"
+  fi
+  args+=("${arg}")
+  prev="${arg}"
+done
+
+exec "${podman_bin}" "${args[@]}"

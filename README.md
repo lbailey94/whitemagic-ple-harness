@@ -71,6 +71,10 @@ uv run python -m kit check ../whitemagic-ple-harness --cancel-test
 
 # Run the 29-task dev set (requires Docker, Harbor==0.20.0, HF access, and proxy/judge)
 uv run python eval/run.py ../whitemagic-ple-harness --env-file local.env
+
+# Rootless Podman wrapper (shims buildx/compose/--tmpfs, cleans host proxies, runs healthcheck watcher)
+python3 ../whitemagic-ple-harness/scripts/podman_healthcheck_watcher.py --clean-proxy --uv-offline --wrap -- \
+  uv run python eval/run.py /tmp/ple-local-entry --env-file local.env --no-export
 ```
 
 ### 3. Offline Deterministic Pareto & Ablation Scripts
