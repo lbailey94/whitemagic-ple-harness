@@ -623,24 +623,24 @@ def _v210_clean_register_bytes(*, extra_rows: list[list[object]] | None = None, 
     rows: list[list[object]] = [
         ["document", "clause", "value", "applies_to"],
         ["T-118", "Section 1", "Rev C governs over prior rev; superseded revisions excluded", "Document precedence"],
-        ["DC2-A-STR_Roof_Structure_Model_RevC.ifc", "Model", "120 ft x 120 ft footprint", "Roof layout"],
+        ["DC2-A-STR_Roof_Structure_Model_RevC.ifc", "Model", "120 ft x 120 ft footprint; 6 ft module", "Roof layout"],
         ["Joist_and_Joist_Girder_Schedule.xlsx", "26K9", "6 ft o.c. joist spacing", "All bays"],
-        ["Rooftop_Equipment_Schedule.xlsx", "MEP-PH-1", "Obstruction 60..90 ft", "Drift"],
+        ["Rooftop_Equipment_Schedule.xlsx", "MEP-PH-1", "Obstruction 60..90 ft; clear height 5.0 ft threshold", "Drift"],
         ["S-101", "Plan", "RO-1 opening [96,108]x[48,60]", "No deck over openings"],
-        ["EOR-DC-RD-01 Rev 2", "Section 3", "10.5 psf collateral dead load", "All zones"],
-        ["NORDECK B-36", "Table 2-1", "2.0 psf for 20 ga, 2.5 psf for 18 ga deck self-weight", "Gravity and uplift"],
+        ["EOR-DC-RD-01 Rev 2", "Section 3", "10.5 psf collateral dead load; D + S and 0.9*D load combinations", "All zones"],
+        ["NORDECK B-36", "Table 2-1", "2.0 psf for 20 ga, 2.5 psf for 18 ga deck self-weight; 450 psf allowable gravity", "Gravity and uplift"],
         ["EOR-DC-RD-01 Rev 2", "Clause 4.2", "Lr = 20 psf live load", "All zones"],
-        ["SNOW-2026-014 Rev 0", "Site", "pg = 63 psf ground snow", "All zones"],
+        ["SNOW-2026-014 Rev 0", "Table 2-1", "Risk Category III UFC 3-301 pg = 63 psf ground snow; gamma = 21 pcf", "All zones"],
         ["EOR-DC-RD-01 Rev 2", "Clause 5.4", "pf = 43.66 psf and drift surcharge", "PARAPET, MEP-PH-1"],
-        ["ASCE 7-22", "Chapter 30", "C&C uplift minus 0.9 dead counterweight", "All zones"],
-        ["ASCE 7-22", "Section 12.10", "SDS = 0.44 seismic Omega_0 = 2.0", "Diaphragm"],
-        ["SDI DDM04", "Table 4", "Diaphragm shear Sn plf and stiffness G' SEMI-RIGID", "All zones"],
-        ["LAT-2026-003 Rev 1", "Table 6-1", "Chord and collector splice 58 kip, 68 kip/in", "Perimeter"],
-        ["AISI S100", "G5", "Bearing, web crippling, bending, pull-over", "18 and 20 ga"],
-        ["NORDECK B-36 2026", "Table 6-2 Note", "20 gage and thicker", "Button punch BP sidelap 36/7 per span"],
-        ["2024 IBC", "1604.3", "L/240 live deflection; 0.75 in construction", "All zones"],
-        ["Deck Stock Availability", "Lead Time", "4 weeks; maximum 2 gages, 12 zones, 14 rectangles", "Procurement"],
-        ["29 CFR 1926.754(e)(3)", "Safety", "Opening cover; Cost Plan 3.05 USD/sf rate", "Openings and BOM"],
+        ["ASCE 7-22", "Chapter 30", "qh = 29.93 psf, zone width a = 12 ft, GCp = -2.8, C&C uplift minus 0.9 dead counterweight", "All zones"],
+        ["ASCE 7-22", "Section 12.10", "SDS = 0.44, Ie = 1.25 seismic Omega_0 = 2.0, 20% snow wpx; wind speed 115 mph, 140 kip", "Diaphragm"],
+        ["SDI DDM04", "Table 4", "Diaphragm shear Sn = 850 plf, stiffness G' = 35 kip/in, in-plane deflection 1.5 in, SEMI-RIGID", "All zones"],
+        ["LAT-2026-003 Rev 1", "Table 6-1", "Chord tensile capacity 58 kip; collector splice 58 kip; frame stiffness 68 kip/in; orthogonal torsion", "Perimeter"],
+        ["AISI S100", "G5", "End reaction Rn = 1200 plf, 3.0 in bearing; pull-over Pnov head diameter 0.50 in", "18 and 20 ga"],
+        ["NORDECK B-36 2026", "Table 6-2 Note", "20 gage and thicker, 12 in sidelap", "Button punch BP; boundary 36/7 per span"],
+        ["2024 IBC", "1604.3", "L/240 live deflection; 0.75 in construction load", "All zones"],
+        ["Deck Stock Availability", "Lead Time", "4 weeks; maximum 4 patterns", "Procurement"],
+        ["29 CFR 1926.754(e)(3)", "Safety", "Opening cover secured; Cost Plan 3.05 USD/sf rate", "Openings and BOM"],
     ]
     if omit_framing:
         rows = [r for r in rows if "Joist_and_Joist_Girder_Schedule" not in str(r[0]) and "26K9" not in str(r[1])]
@@ -849,8 +849,6 @@ def test_v210_full_register_cited_doc_and_bom_reconciliation(tmp_path: Path):
 
 
 def test_v211_h19_per_zone_raw_uplift_and_identical_gage_failure(tmp_path: Path):
-    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
-
     # 1. Agent writes qh*|GCp-GCpi| (101.16, 74.22) and calls it "Net uplift coefficients"
     calc_raw = [
         ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
@@ -894,31 +892,9 @@ def test_v211_h19_per_zone_raw_uplift_and_identical_gage_failure(tmp_path: Path)
     assert "gross_uplift_convention_error" in res_dup_gage["blocking_errors"]
 
     # 3. Negative control cleared when Table 6-2 Register lists raw pressures and CalcSummary reports distinct net pressures
-    reg_t62 = _make_minimal_xlsx_bytes({
-        "Register": [
-            ["document", "clause", "value", "applies_to"],
-            ["T-118", "Section 1", "Rev C governs over prior rev; superseded revisions excluded", "Document precedence"],
-            ["DC2-A-STR_Roof_Structure_Model_RevC.ifc", "Model", "120 ft x 120 ft footprint", "Roof layout"],
-            ["Joist_and_Joist_Girder_Schedule.xlsx", "26K9", "6 ft o.c. joist spacing", "All bays"],
-            ["Rooftop_Equipment_Schedule.xlsx", "MEP-PH-1", "Obstruction 60..90 ft", "Drift"],
-            ["S-101", "Plan", "RO-1 opening [96,108]x[48,60]", "No deck over openings"],
-            ["EOR-DC-RD-01 Rev 2", "Section 3", "10.5 psf collateral dead load", "All zones"],
-            ["NORDECK B-36", "Table 2-1", "2.0 psf for 20 ga, 2.5 psf for 18 ga deck self-weight", "Gravity and uplift"],
-            ["EOR-DC-RD-01 Rev 2", "Clause 4.2", "Lr = 20 psf live load", "All zones"],
-            ["SNOW-2026-014 Rev 0", "Site", "pg = 63 psf ground snow", "All zones"],
-            ["EOR-DC-RD-01 Rev 2", "Clause 5.4", "pf = 43.66 psf and drift surcharge", "PARAPET, MEP-PH-1"],
-            ["EOR-DC-RD-01 Rev 2", "Table 6-2", "-101.2 psf, -74.2 psf", "C&C uplift Zone 3 and Zone 2"],
-            ["ASCE 7-22", "Chapter 30", "C&C uplift minus 0.9 dead counterweight", "All zones"],
-            ["ASCE 7-22", "Section 12.10", "SDS = 0.44 seismic Omega_0 = 2.0", "Diaphragm"],
-            ["SDI DDM04", "Table 4", "Diaphragm shear Sn plf and stiffness G' SEMI-RIGID", "All zones"],
-            ["LAT-2026-003 Rev 1", "Table 6-1", "Chord and collector splice 58 kip, 68 kip/in", "Perimeter"],
-            ["AISI S100", "G5", "Bearing, web crippling, bending, pull-over", "18 and 20 ga"],
-            ["NORDECK B-36 2026", "Table 6-2 Note", "20 gage and thicker", "Button punch BP sidelap 36/7 per span"],
-            ["2024 IBC", "1604.3", "L/240 live deflection; 0.75 in construction", "All zones"],
-            ["Deck Stock Availability", "Lead Time", "4 weeks; maximum 2 gages, 12 zones, 14 rectangles", "Procurement"],
-            ["29 CFR 1926.754(e)(3)", "Safety", "Opening cover; Cost Plan 3.05 USD/sf rate", "Openings and BOM"],
-        ]
-    })
+    reg_t62 = _v210_clean_register_bytes(
+        extra_rows=[["EOR-DC-RD-01 Rev 2", "Table 6-2", "-101.2 psf, -74.2 psf", "C&C uplift Zone 3 and Zone 2"]]
+    )
     res_ok = verify_deliverables(_write_ple_zip(
         tmp_path / "ok_t62",
         deck_bytes=_v210_clean_deck_bytes(),
@@ -1038,31 +1014,31 @@ def test_v211_full_family_register_tightening(tmp_path: Path):
     base_rows = [
         ["document", "clause", "value", "applies_to"],
         ["T-118", "Section 1", "Rev C governs over prior rev; superseded revisions excluded", "Document precedence"],
-        ["DC2-A-STR_Roof_Structure_Model_RevC.ifc", "Model", "120 ft x 120 ft footprint", "Roof layout"],
+        ["DC2-A-STR_Roof_Structure_Model_RevC.ifc", "Model", "120 ft x 120 ft footprint; 6 ft module", "Roof layout"],
         ["Joist_and_Joist_Girder_Schedule.xlsx", "26K9", "6 ft o.c. joist spacing", "All bays"],
-        ["Rooftop_Equipment_Schedule.xlsx", "MEP-PH-1", "Obstruction 60..90 ft", "Drift"],
+        ["Rooftop_Equipment_Schedule.xlsx", "MEP-PH-1", "Obstruction 60..90 ft; clear height 5.0 ft threshold", "Drift"],
         ["S-101", "Plan", "RO-1 opening [96,108]x[48,60]", "No deck over openings"],
-        ["EOR-DC-RD-01 Rev 2", "Section 3", "10.5 psf collateral dead load", "All zones"],
-        ["NORDECK B-36", "Table 2-1", "2.0 psf for 20 ga, 2.5 psf for 18 ga deck self-weight", "Gravity and uplift"],
+        ["EOR-DC-RD-01 Rev 2", "Section 3", "10.5 psf collateral dead load; D + S and 0.9*D load combinations", "All zones"],
+        ["NORDECK B-36", "Table 2-1", "2.0 psf for 20 ga, 2.5 psf for 18 ga deck self-weight; 450 psf allowable gravity", "Gravity and uplift"],
         ["EOR-DC-RD-01 Rev 2", "Clause 4.2", "Lr = 20 psf live load", "All zones"],
-        ["SNOW-2026-014 Rev 0", "Site", "pg = 63 psf ground snow", "All zones"],
+        ["SNOW-2026-014 Rev 0", "Table 2-1", "Risk Category III UFC 3-301 pg = 63 psf ground snow; gamma = 21 pcf", "All zones"],
         ["EOR-DC-RD-01 Rev 2", "Clause 5.4", "pf = 43.66 psf and drift surcharge", "PARAPET, MEP-PH-1"],
-        ["ASCE 7-22", "Chapter 30", "C&C uplift minus 0.9 dead counterweight", "All zones"],
-        ["ASCE 7-22", "Section 12.10", "SDS = 0.44 seismic Omega_0 = 2.0", "Diaphragm"],
-        ["SDI DDM04", "Table 4", "Diaphragm shear Sn plf and stiffness G' SEMI-RIGID", "All zones"],
-        ["LAT-2026-003 Rev 1", "Table 6-1", "Chord and collector splice 58 kip, 68 kip/in", "Perimeter"],
-        ["AISI S100", "G5", "Bearing, web crippling, bending, pull-over", "18 and 20 ga"],
-        ["NORDECK B-36 2026", "Table 6-2 Note", "20 gage and thicker", "Button punch BP sidelap 36/7 per span"],
-        ["2024 IBC", "1604.3", "L/240 live deflection; 0.75 in construction", "All zones"],
-        ["Deck Stock Availability", "Lead Time", "4 weeks; maximum 2 gages, 12 zones, 14 rectangles", "Procurement"],
-        ["29 CFR 1926.754(e)(3)", "Safety", "Opening cover; Cost Plan 3.05 USD/sf rate", "Openings and BOM"],
+        ["ASCE 7-22", "Chapter 30", "qh = 29.93 psf, zone width a = 12 ft, GCp = -2.8, C&C uplift minus 0.9 dead counterweight", "All zones"],
+        ["ASCE 7-22", "Section 12.10", "SDS = 0.44, Ie = 1.25 seismic Omega_0 = 2.0, 20% snow wpx; wind speed 115 mph, 140 kip", "Diaphragm"],
+        ["SDI DDM04", "Table 4", "Diaphragm shear Sn = 850 plf, stiffness G' = 35 kip/in, in-plane deflection 1.5 in, SEMI-RIGID", "All zones"],
+        ["LAT-2026-003 Rev 1", "Table 6-1", "Chord tensile capacity 58 kip; collector splice 58 kip; frame stiffness 68 kip/in; orthogonal torsion", "Perimeter"],
+        ["AISI S100", "G5", "End reaction Rn = 1200 plf, 3.0 in bearing; pull-over Pnov head diameter 0.50 in", "18 and 20 ga"],
+        ["NORDECK B-36 2026", "Table 6-2 Note", "20 gage and thicker, 12 in sidelap", "Button punch BP; boundary 36/7 per span"],
+        ["2024 IBC", "1604.3", "L/240 live deflection; 0.75 in construction load", "All zones"],
+        ["Deck Stock Availability", "Lead Time", "4 weeks; maximum 4 patterns", "Procurement"],
+        ["29 CFR 1926.754(e)(3)", "Safety", "Opening cover secured; Cost Plan 3.05 USD/sf rate", "Openings and BOM"],
     ]
 
     mutations = [
         ("omit_self_weight", lambda r: "self-weight" not in str(r[2])),
-        ("omit_web_crippling", lambda r: "web crippling" not in str(r[2])),
+        ("omit_end_reaction", lambda r: "End reaction" not in str(r[2])),
         ("omit_construction", lambda r: "construction" not in str(r[2])),
-        ("omit_diaphragm_plf", lambda r: "Sn plf" not in str(r[2])),
+        ("omit_diaphragm_plf", lambda r: "Sn = 850 plf" not in str(r[2])),
         ("omit_obstruction_geom", lambda r: "MEP-PH-1" not in str(r[1])),
         ("omit_opening_rule", lambda r: "RO-1" not in str(r[2])),
         ("omit_precedence", lambda r: "superseded" not in str(r[2])),
@@ -1077,4 +1053,128 @@ def test_v211_full_family_register_tightening(tmp_path: Path):
         ))
         assert res["passed"] is False, label
         assert "incomplete_constraint_register_coverage" in res["blocking_errors"], label
+
+
+def test_v212_h05_directional_ld_chord_and_aliasing_failure(tmp_path: Path):
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    def _deck_with_dia(dia_rows: list[list[object]]) -> bytes:
+        return _make_minimal_xlsx_bytes({
+            "Zones": [
+                ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+                ["Z1", 0, 0, 120, 120, 18, "36/9", "SCREW-10", 4],
+            ],
+            "DesignBasis": [
+                ["key", "value"],
+                ["ROOF_WIDTH_FT", 240.0],
+                ["ROOF_DEPTH_FT", 180.0],
+                ["PG_PSF", 63.0],
+                ["IS", 1.1],
+                ["PF_PSF", 43.66],
+                ["COLLATERAL_DL_PSF", 10.5],
+                ["DECK_SW_PSF", 2.0],
+                ["IE", 1.25],
+                ["WIND_X_KIP", 120.0],
+                ["WIND_Y_KIP", 140.0],
+                ["FPX_KIP", 195.0],
+            ],
+            "Drifts": [
+                ["location", "face", "peak_surcharge_psf", "band_from_ft", "band_to_ft"],
+                ["MEP-PH-1", "W", 104.28, 60.0, 41.2],
+                ["PARAPET", "N", 34.01, 119.33, 107.07],
+            ],
+            "CalcSummary": [
+                ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
+                ["Z1", "S08", 90.2, 176.23, 850.0, 1039.5, 94.2, 119.75],
+            ],
+            "Diaphragm": dia_rows,
+            "BOM": [
+                ["item", "quantity", "unit"],
+                ["deck area 18 gage", 14400, "sf"],
+            ],
+        })
+
+    # Aliased chord == collector across S05..S08 + inverted L/d (Y chord < X chord on 240x180)
+    bad_dia = [
+        ["scenario", "direction", "max_shear_plf", "max_deflection_in", "chord_force_kip", "collector_force_kip", "classification"],
+        ["S05", "X", 400.0, 0.7, 14.04, 14.04, "SEMI-RIGID"],
+        ["S06", "Y", 450.0, 0.8, 16.85, 16.85, "SEMI-RIGID"],
+        ["S07", "X", 600.0, 0.9, 27.57, 27.57, "SEMI-RIGID"],
+        ["S08", "Y", 850.0, 1.3, 21.28, 21.28, "SEMI-RIGID"],
+    ]
+    res_bad = verify_deliverables(_write_ple_zip(
+        tmp_path / "bad_chord",
+        deck_bytes=_deck_with_dia(bad_dia),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert "diaphragm_chord_error" in res_bad["blocking_errors"]
+
+    # Directional L/d: X spans 180/240 => F*180/(8*240); Y spans 240/180 => F*240/(8*180)
+    good_dia = [
+        ["scenario", "direction", "max_shear_plf", "max_deflection_in", "chord_force_kip", "collector_force_kip", "classification"],
+        ["S05", "X", 400.0, 0.7, 11.25, 22.0, "SEMI-RIGID"],
+        ["S06", "Y", 450.0, 0.8, 23.33, 18.0, "SEMI-RIGID"],
+        ["S07", "X", 600.0, 0.9, 18.28, 35.0, "SEMI-RIGID"],
+        ["S08", "Y", 850.0, 1.3, 32.50, 48.0, "SEMI-RIGID"],
+    ]
+    res_good = verify_deliverables(_write_ple_zip(
+        tmp_path / "good_chord",
+        deck_bytes=_deck_with_dia(good_dia),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert "diaphragm_chord_error" not in res_good["blocking_errors"]
+
+
+def test_v212_cost_bound_margin_warning_is_non_blocking(tmp_path: Path):
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    deck_over = _make_minimal_xlsx_bytes({
+        "Zones": [
+            ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+            ["Z1", 0, 0, 120, 120, 18, "36/9", "SCREW-10", 4],
+        ],
+        "DesignBasis": [
+            ["key", "value"],
+            ["PG_PSF", 63.0],
+            ["IS", 1.1],
+            ["PF_PSF", 43.66],
+            ["COLLATERAL_DL_PSF", 10.5],
+            ["DECK_SW_PSF", 2.0],
+            ["IE", 1.25],
+            ["INSTALLED_COST_USD", 234532.64],
+            ["COST_BOUND_USD", 167227.56],
+        ],
+        "Drifts": [
+            ["location", "face", "peak_surcharge_psf", "band_from_ft", "band_to_ft"],
+            ["MEP-PH-1", "W", 104.28, 60.0, 41.2],
+            ["PARAPET", "N", 34.01, 119.33, 107.07],
+        ],
+        "CalcSummary": [
+            ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
+            ["Z1", "S08", 90.2, 176.23, 850.0, 1039.5, 94.2, 119.75],
+        ],
+        "Diaphragm": [
+            ["scenario", "direction", "max_shear_plf", "max_deflection_in", "chord_force_kip", "collector_force_kip", "classification"],
+            ["S07", "X", 450.0, 0.85, 22.0, 30.0, "SEMI-RIGID"],
+            ["S08", "Y", 850.0, 1.32, 24.0, 48.0, "SEMI-RIGID"],
+        ],
+        "BOM": [
+            ["item", "quantity", "unit"],
+            ["deck area 18 gage", 14400, "sf"],
+        ],
+    })
+    res = verify_deliverables(_write_ple_zip(
+        tmp_path / "cost_warn",
+        deck_bytes=deck_over,
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    cost_checks = [c for c in res["checks"] if c["name"] == "cost_bound"]
+    assert len(cost_checks) == 1
+    assert cost_checks[0]["passed"] is True
+    assert cost_checks[0]["severity"] == "warning"
+    assert "234,532.64" in cost_checks[0]["message"]
+    assert "cost_bound" not in res["blocking_errors"]
 

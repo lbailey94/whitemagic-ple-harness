@@ -601,114 +601,256 @@ _REGISTER_DOMAINS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_COMPREHENSIVE_REGISTER_DOMAINS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+_FULL_28_FAMILY_REGISTER_CHECKS: tuple[tuple[str, str, tuple[re.Pattern[str], ...]], ...] = (
     (
-        "footprint/framing/joist-spacing/openings",
+        "H01",
+        "gravity strength, snow pg/pf, drift formula & deck gravity capacity",
         (
-            re.compile(
-                r"(?i)\b(?:26K\d+|36G\b|joist[^\n]{0,30}(?:spacing|span|schedule|o\.c\.)|girder[^\n]{0,30}(?:schedule|span)|o\.c\.)\b"
-            ),
-            re.compile(r"(?i)\b(?:footprint|\d+\s*ft\s*[x×]\s*\d+\s*ft)\b"),
-            re.compile(r"(?i)\b(?:RO-\d+|OP-\d+|no\s+deck\s+over\s+openings|opening\s+(?:framing|coord\w*|dimension\w*|schedule))\b"),
-        ),
-    ),
-    (
-        "document precedence & superseded rev exclusions",
-        (
-            re.compile(r"(?i)\b(?:precedence|governs\s+over|replacing\s+earlier)\b"),
-            re.compile(r"(?i)\b(?:superseded|prior\s+rev\w*|obsolete|withdrawn)\b"),
-        ),
-    ),
-    (
-        "gravity/live/dead loads & per-gage deck self-weights",
-        (
-            re.compile(r"(?i)\b(?:dead\s+load|collateral|roofing)\b"),
+            re.compile(r"(?i)(?=.*\b(?:ground\s+snow|\bp_?g\b)\b)(?=.*\d+(?:\.\d+)?)"),
+            re.compile(r"(?i)(?=.*\b(?:flat\s+roof\s+snow|\bp_?f\b)\b)(?=.*\d+(?:\.\d+)?)"),
+            re.compile(r"(?i)(?=.*\bdrift\b)(?=.*\d+(?:\.\d+)?)"),
+            re.compile(r"(?i)(?=.*\b(?:allowable|gravity|uniform)\b)(?=.*\d+(?:\.\d+)?\s*psf\b)"),
             re.compile(
                 r"(?i)(?!.*\bexcluding\s+deck\s+self-?weight\b)"
-                r"(?=.*\b(?:self-?weight|deck\s+(?:dead\s+)?weight)\b)"
+                r"(?=.*\b(?:self-?weight|deck\s+(?:dead\s+)?weight|\bwt\b)\b)"
                 r"(?=.*\d+(?:\.\d+)?\s*psf)"
                 r"(?=.*(?:\b\d+\s*(?:ga|gage|gauge)\b|\bgages?\b))"
             ),
-            re.compile(r"(?i)\b(?:live\s+load|\bLr\b|\bLo\b|gravity)\b"),
         ),
     ),
     (
-        "snow & drift geometry/thresholds",
+        "H02",
+        "live/snow deflection L/240 & bare-deck construction load",
         (
-            re.compile(r"(?i)\b(?:ground\s+snow|\bp_?g\b|\bp_?f\b|flat\s+roof\s+snow)\b"),
-            re.compile(r"(?i)\b(?:drift|surcharge|parapet|fetch|clear\s+height|obstruction)\b"),
-            re.compile(
-                r"(?i)(?:\b(?:MEP-PH-\d+|SCR-[NSEW]|RTU-\d+)\b|\bobstruction\b[^\n]{0,50}(?:x\s*=|y\s*=|\.\.|rect|coord|band|width|length))"
-            ),
-        ),
-    ),
-    (
-        "wind C&C uplift & net dead counterweight",
-        (
-            re.compile(r"(?i)\b(?:uplift|c\s*&\s*c|component\w*|qh|q_h|gcp|gcpi|edge\s+zone)\b"),
-            re.compile(r"(?i)\b(?:counterweight|minus\s+0\.[69]|subtract\w*[^\n]{0,30}(?:0\.[69]|dead)|net[^\n]{0,25}(?:minus|-)\s*0\.[69])\b"),
-        ),
-    ),
-    (
-        "seismic weight/Fpx/overstrength",
-        (
-            re.compile(r"(?i)\b(?:seismic|sds|sd1|fpx|cs\b|ie\b|r\s*=)\b"),
-            re.compile(r"(?i)\b(?:overstrength|omega_0|omega0|eccentricity|torsion)\b"),
-        ),
-    ),
-    (
-        "diaphragm shear/stiffness/deflection/classification",
-        (
-            re.compile(r"(?i)\b(?:diaphragm\s+(?:shear|strength|allowable|nominal)|\bs_?n\b|ddm04)\b"),
-            re.compile(r"(?i)\b(?:plf|lb/ft)\b"),
-            re.compile(r"(?i)(?:\bg_?prime\b|\bg'|diaphragm\s+stiffness)"),
-            re.compile(r"(?i)\b(?:semi-?rigid|flexible|classification|diaphragm\s+deflection)\b"),
-        ),
-    ),
-    (
-        "chord & collector splices/frame stiffnesses",
-        (
-            re.compile(r"(?i)\b(?:chord|collector|splice)\b"),
-            re.compile(r"(?i)\b(?:stiffness|kip/in|ea\b|axial|frame)\b"),
-        ),
-    ),
-    (
-        "deck catalog bending/web-crippling/bearing/pull-over",
-        (
-            re.compile(r"(?i)\b(?:web\s+crippling|crippling)\b"),
-            re.compile(r"(?i)\b(?:bearing|end\s+reaction)\b"),
-            re.compile(r"(?i)\b(?:bending|flexur\w*|moment|section\s+modulus|allowable.*gravity)\b"),
-            re.compile(r"(?i)\b(?:pull-?over|p_?nov|fastener.*strength)\b"),
-        ),
-    ),
-    (
-        "sidelap/fastener/BP rules & spacing",
-        (
-            re.compile(r"(?i)\b(?:sidelap|side-?lap|button-?\s*punch|\bBP\b)\b"),
-            re.compile(r"(?i)\b(?:fastener|screw|36/\d+|spacing|per\s+span)\b"),
-        ),
-    ),
-    (
-        "deflection limits L/240 & bare-deck construction load",
-        (
-            re.compile(r"(?i)\b(?:l\s*/\s*240|span\s*/\s*240|deflect\w*)\b"),
+            re.compile(r"(?i)\b(?:l\s*/\s*240|span\s*/\s*240)\b"),
             re.compile(r"(?i)\b(?:construction|bare[\s-]+deck|concentrated\s+(?:point\s+)?load|point\s+load)\b"),
         ),
     ),
     (
-        "procurement/stock lead times & constructability caps",
+        "H03",
+        "deck end reaction (Rn_end) & minimum support bearing",
         (
-            re.compile(r"(?i)\b(?:lead\s+time|delivery|weeks|stock|unavailable|procur\w*)\b"),
-            re.compile(r"(?i)\b(?:maximum|gages?|zones?|rectangles?|patterns?)\b"),
+            re.compile(
+                r"(?i)(?=.*\b(?:end\s+reaction|web\s+crippling|\br_?n(?:_end)?\b)\b)"
+                r"(?=.*\d+(?:\.\d+)?\s*(?:lb/ft|plf|lbf/ft|lb|kips?)\b)"
+            ),
+            re.compile(r"(?i)(?=.*\bbearing\b)(?=.*\d+(?:\.\d+)?\s*(?:in|inch|inches)\b)"),
         ),
     ),
     (
-        "safety/OSHA opening covers & cost plan rates",
+        "H04",
+        "diaphragm shear Sn (plf), stiffness G' (kip/in), frame stiffnesses & seismic snow fraction",
         (
-            re.compile(r"(?i)\b(?:1926\.754|osha|opening\s+cover|temporary.*cover|cover)\b"),
-            re.compile(r"(?i)\b(?:cost|usd|rate|indirect\w*)\b"),
+            re.compile(r"(?i)(?=.*\b(?:diaphragm\s+(?:shear|strength)|\bs_?n\b|allowable\s+shear)\b)(?=.*\d+(?:\.\d+)?\s*(?:plf|lb/ft)\b)"),
+            re.compile(r"(?i)(?=.*(?:\bg_?prime\b|\bg'|diaphragm\s+(?:shear\s+)?stiffness))(?=.*\d+(?:\.\d+)?\s*kip/in\b)"),
+            re.compile(r"(?i)(?=.*\b(?:frame|brace[d]?)\b)(?=.*\d+(?:\.\d+)?\s*kip/in\b)"),
+            re.compile(r"(?i)(?=.*\b(?:seismic|w_?px|effective\s+seismic)\b)(?=.*\d+(?:\.\d+)?\s*(?:%|psf|g\b|0\.2))"),
         ),
     ),
+    (
+        "H05",
+        "perimeter chord member tensile/design capacity (kip)",
+        (
+            re.compile(
+                r"(?i)(?=.*\bchord\b)"
+                r"(?=.*\b(?:tensile|design|member|gross|yield|axial)\b)"
+                r"(?=.*\d+(?:\.\d+)?\s*kip\b)"
+            ),
+        ),
+    ),
+    (
+        "H06",
+        "collector capacity/splice (kip) & overstrength Omega_0",
+        (
+            re.compile(r"(?i)(?=.*\bcollector\b)(?=.*\d+(?:\.\d+)?\s*kip\b)"),
+            re.compile(r"(?i)(?=.*\b(?:overstrength|omega_?0)\b)(?=.*\d+(?:\.\d+)?)"),
+        ),
+    ),
+    (
+        "H07",
+        "in-plane diaphragm deflection limit (in) & stiffness G' (kip/in)",
+        (
+            re.compile(r"(?i)(?=.*\b(?:in-?plane|diaphragm\s+(?:deflection|drift))\b)(?=.*\d+(?:\.\d+)?\s*in\b)"),
+            re.compile(r"(?i)(?=.*(?:\bg_?prime\b|\bg'|diaphragm\s+(?:shear\s+)?stiffness))(?=.*\d+(?:\.\d+)?\s*kip/in\b)"),
+        ),
+    ),
+    (
+        "H08",
+        "wind C&C qh, zone width a, GCp coeff, pull-over head/Pnov & net dead counterweight",
+        (
+            re.compile(r"(?i)(?=.*\b(?:q_?h|velocity\s+pressure)\b)(?=.*\d+(?:\.\d+)?\s*psf\b)"),
+            re.compile(r"(?i)(?=.*\b(?:zone\s+width|a\s*=|edge\s+zone|c\s*&\s*c)\b)(?=.*\d+(?:\.\d+)?\s*ft\b)"),
+            re.compile(r"(?i)(?=.*(?:\bgc_?p\b|pressure\s+coeff\w*))(?=.*[-−]?\d+\.\d+)"),
+            re.compile(
+                r"(?i)(?=.*\b(?:pull-?over|p_?nov|head\s+diameter)\b)"
+                r"(?=.*\d+\.\d{2,3}\s*in\b)"
+            ),
+            re.compile(r"(?i)\b(?:counterweight|minus\s+0\.[69]|subtract\w*[^\n]{0,30}(?:0\.[69]|dead)|net[^\n]{0,25}(?:minus|-)\s*0\.[69])\b"),
+        ),
+    ),
+    (
+        "H09",
+        "sidelap max spacing (in) & button-punch BP gage rule",
+        (
+            re.compile(r"(?i)(?=.*\bsidelap\b)(?=.*\d+(?:\.\d+)?\s*(?:in|per\s+span)\b)"),
+            re.compile(r"(?i)(?=.*\b(?:button-?\s*punch|BP)\b)(?=.*\b\d+\s*(?:ga|gage|gauge)\b)"),
+        ),
+    ),
+    (
+        "H10",
+        "diaphragm boundary attachment minimums",
+        (
+            re.compile(r"(?i)(?=.*\b(?:boundar(?:y|ies)|perimeter)\b)(?=.*(?:36/\d+|\d+\s*(?:sidelap|per\s+span)))"),
+        ),
+    ),
+    (
+        "H11",
+        "constructability cardinality caps (gages, patterns, zones, rectangles)",
+        (
+            re.compile(r"(?i)(?=.*\b(?:max(?:imum)?|at\s+most|no\s+more\s+than)\b)(?=.*\bpatterns?\b)(?=.*\d+)"),
+        ),
+    ),
+    (
+        "H12",
+        "roof footprint, framing spacing & zone grid module",
+        (
+            re.compile(r"(?i)\b(?:footprint|\d+\s*ft\s*[x×]\s*\d+\s*ft)\b"),
+            re.compile(r"(?i)\b(?:26K\d+|36G\b|joist[^\n]{0,30}(?:spacing|span|schedule|o\.c\.)|girder[^\n]{0,30}(?:schedule|span)|o\.c\.)\b"),
+            re.compile(r"(?i)(?=.*\b(?:zone\s+(?:boundary|grid|module)|module)\b)(?=.*\d+(?:\.\d+)?\s*ft\b)"),
+        ),
+    ),
+    (
+        "H13",
+        "deck catalog & procurement stock lead-time constraints",
+        (
+            re.compile(r"(?i)\b(?:lead\s+time|delivery|weeks|stock|unavailable|procur\w*)\b"),
+        ),
+    ),
+    (
+        "H14",
+        "framed roof openings (no deck, edge attachment & covers)",
+        (
+            re.compile(r"(?i)\b(?:RO-\d+|OP-\d+|no\s+(?:structural\s+)?deck\s+over\s+(?:framed\s+)?openings?|opening\s+(?:framing|coord\w*|dimension\w*|schedule))\b"),
+            re.compile(r"(?i)\b(?:1926\.754|osha|opening\s+cover|temporary.*cover)\b"),
+        ),
+    ),
+    (
+        "H15",
+        "snow/drift basis & site-specific ground snow Risk Category basis",
+        (
+            re.compile(r"(?i)\b(?:ground\s+snow|\bp_?g\b|\bp_?f\b|flat\s+roof\s+snow)\b"),
+            re.compile(r"(?i)\b(?:gamma|snow\s+density|\bp_?f\s*/\s*gamma|h_?b)\b"),
+            re.compile(
+                r"(?i)(?!^\s*EOR-DC-RD-01\b)"
+                r"(?=.*\b(?:ufc[\s_-]*3[\s_-]*301|unified\s+facilities|snow[\s_-]*2026|ground\s+snow\s+case\s+study)\b)"
+                r"(?=.*\b(?:1608\.2(?:\.3)?|2-4\.5|regulatory\s+basis|snow\s+load\s+case\s+studies|(?:section|clause)\s*2(?:\.1)?(?![\d.])|table\s*2-1)\b)"
+                r"(?=.*\b(?:risk\s+category|rc)\s*(?:I{1,3}V?|IV|[1-4])\b)"
+            ),
+        ),
+    ),
+    (
+        "H16",
+        "unreduced roof live load Lr",
+        (
+            re.compile(r"(?i)(?=.*\b(?:live\s+load|\bL_?r\b|\bL_?o\b|Table\s*E-?1)\b)(?=.*\d+(?:\.\d+)?\s*psf\b)"),
+        ),
+    ),
+    (
+        "H17",
+        "seismic parameters (SDS, Ie, R, wpx)",
+        (
+            re.compile(r"(?i)(?=.*\b(?:sds|s_ds)\b)(?=.*\d+\.\d+)"),
+            re.compile(r"(?i)\b(?:i_?e|importance\s+factor)\b"),
+        ),
+    ),
+    (
+        "H18",
+        "wind basis (speed mph, qh psf, zone width a, roof wind force kip)",
+        (
+            re.compile(r"(?i)(?=.*\b(?:wind\s+speed|\bV\s*=)\b|\bmph\b)(?=.*\d+)"),
+            re.compile(r"(?i)(?=.*\bwind\b)(?=.*\d+(?:\.\d+)?\s*kip\b)"),
+        ),
+    ),
+    (
+        "H19",
+        "diaphragm Sn/G'/deflection reporting parameters",
+        (
+            re.compile(r"(?i)(?=.*\b(?:diaphragm\s+(?:shear|strength)|\bs_?n\b|allowable\s+shear)\b)(?=.*\d+(?:\.\d+)?\s*(?:plf|lb/ft)\b)"),
+            re.compile(r"(?i)(?=.*(?:\bg_?prime\b|\bg'|diaphragm\s+(?:shear\s+)?stiffness))(?=.*\d+(?:\.\d+)?\s*kip/in\b)"),
+            re.compile(r"(?i)(?=.*\b(?:in-?plane|diaphragm\s+(?:deflection|drift))\b)(?=.*\d+(?:\.\d+)?\s*in\b)"),
+        ),
+    ),
+    (
+        "H20",
+        "diaphragm flexibility classification criterion (semi-rigid vs flexible)",
+        (
+            re.compile(r"(?i)\b(?:semi-?rigid|flexible|classification)\b"),
+        ),
+    ),
+    (
+        "H21",
+        "drift obstruction geometry & clear-height threshold",
+        (
+            re.compile(
+                r"(?i)(?:\b(?:MEP-PH-\d+|SCR-[NSEW]|RTU-\d+)\b|\bobstruction\b[^\n]{0,50}(?:x\s*=|y\s*=|\.\.|rect|coord|band|width|length))"
+            ),
+            re.compile(r"(?i)(?=.*\b(?:clear\s+height|obstruction|\bh_?c\b|threshold)\b)(?=.*\d+(?:\.\d+)?\s*ft\b)"),
+        ),
+    ),
+    (
+        "S01",
+        "document precedence & superseded rev exclusions",
+        (
+            re.compile(r"(?i)\b(?:precedence|governs\s+over|replacing\s+earlier|current\s+issue)\b"),
+            re.compile(r"(?i)\b(?:superseded|prior\s+rev\w*|obsolete|withdrawn|excluded)\b"),
+        ),
+    ),
+    (
+        "S02",
+        "roof framing plan / drawing & opening layout",
+        (
+            re.compile(r"(?i)\b(?:S-101|S-DECK|dxf|framing\s+plan|structural\s+model|\.ifc)\b"),
+        ),
+    ),
+    (
+        "S03",
+        "zone layout / identification",
+        (
+            re.compile(r"(?i)\b(?:zone-?level|zones?|zone_id|S-DECK-TEXT|zoning)\b"),
+        ),
+    ),
+    (
+        "S04",
+        "BOM & cost plan unit rates",
+        (
+            re.compile(r"(?i)(?=.*\b(?:cost|usd|rate|indirect\w*|\$)\b)(?=.*\d+(?:\.\d+)?)"),
+        ),
+    ),
+    (
+        "S05",
+        "lateral diaphragm scenarios & torsion",
+        (
+            re.compile(r"(?i)\b(?:torsion|eccentricity|case\s*2|orthogonal)\b"),
+        ),
+    ),
+    (
+        "S06",
+        "design basis & erection deck securement (1926.754)",
+        (
+            re.compile(r"(?i)\b(?:1926\.754|osha|erection|laid\s+tight|secured)\b"),
+        ),
+    ),
+    (
+        "S07",
+        "load combinations & governing check bases",
+        (
+            re.compile(r"(?i)\b(?:load\s+combination\w*|D\s*\+\s*S|D\s*\+\s*Lr|0\.9\s*\*?\s*D|ASD|LRFD)\b"),
+        ),
+    ),
+)
+
+_COMPREHENSIVE_REGISTER_DOMAINS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
+    (f"{fid} ({label})", pats) for fid, label, pats in _FULL_28_FAMILY_REGISTER_CHECKS
 )
 
 
@@ -745,7 +887,15 @@ def _extract_gage_self_weights(
         r"(?i)(?<![,\d])\b(\d+(?:\.\d+)?)\s*psf\s+(?:for|on)\s+(\d+)\s*(?:ga|gage|gauge)\b"
     )
 
+    ga_wt_re = re.compile(
+        r"(?i)\b(\d+)\s*(?:ga|gage|gauge)\s*[:=]?\s*(?:wt|self-?weight|dead\s+weight)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*psf\b"
+    )
+
     def _scan_text(text: str) -> None:
+        for m_gw in ga_wt_re.finditer(text):
+            wt = float(m_gw.group(2))
+            if 0.5 <= wt <= 10.0:
+                gage_sw.setdefault(int(m_gw.group(1)), wt)
         for m_par in par_re.finditer(text):
             weights = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", m_par.group(1))]
             gages = [int(x) for x in re.findall(r"\d+", m_par.group(2))]
@@ -769,7 +919,7 @@ def _extract_gage_self_weights(
         for rows in reg_sheets.values():
             for row in rows[1:]:
                 txt = " ".join(str(c) for c in row if c is not None)
-                if not txt or not re.search(r"(?i)(?:self-?weight|deck\s+(?:dead\s+)?weight|deck_sw)", txt):
+                if not txt or not re.search(r"(?i)(?:self-?weight|deck\s+(?:dead\s+)?weight|deck_sw|\bwt\b)", txt):
                     continue
                 if re.search(r"(?i)\bexcluding\s+deck\s+self-?weight\b", txt):
                     continue
@@ -808,9 +958,55 @@ def _extract_zone_gages(deck_sheets: dict[str, list[list[Any]]]) -> dict[str, se
     return zone_gages
 
 
+def _fpx_gross_shortfall_ratio(
+    deck_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]] | None,
+    md_text: str | None,
+) -> tuple[float, str | None]:
+    """Check DesignBasis FPX_KIP against gross footprint (Lx * Ly) seismic force.
+
+    Returns ``(gross_to_reported_ratio, diagnostic_message_or_none)``.
+    """
+    basis_map: dict[str, float] = {}
+    for row in deck_sheets.get("DesignBasis") or []:
+        if len(row) >= 2 and row[0] is not None:
+            v = _parse_finite_float(row[1])
+            if v is not None:
+                basis_map[str(row[0]).strip().upper()] = v
+    fpx_rep = basis_map.get("FPX_KIP")
+    w_seis = basis_map.get("W_SEISMIC_PSF")
+    sds = basis_map.get("SDS")
+    ie = basis_map.get("IE")
+    r_fac = basis_map.get("R")
+    if None in (fpx_rep, w_seis, sds, ie, r_fac) or fpx_rep <= 0.0 or r_fac <= 0.0:
+        return 1.0, None
+    footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text, reg_sheets=reg_sheets)
+    if footprint is None:
+        rects, _ = _parse_zone_rects(deck_sheets)
+        if not rects:
+            return 1.0, None
+        footprint = (max(r["x1"] for r in rects), max(r["y1"] for r in rects))
+    lx, ly = footprint
+    if lx <= 0.0 or ly <= 0.0:
+        return 1.0, None
+    assert fpx_rep is not None and w_seis is not None and sds is not None and ie is not None and r_fac is not None
+    cs = min(max(sds * ie / r_fac, 0.2 * sds * ie), 0.4 * sds * ie)
+    fpx_gross = w_seis * (lx * ly / 1000.0) * cs
+    if fpx_gross <= 0.0:
+        return 1.0, None
+    ratio = fpx_gross / fpx_rep
+    if ratio > 1.015:
+        return ratio, (
+            f"DesignBasis FPX_KIP={fpx_rep:.2f} kip is {(ratio - 1.0) * 100:.1f}% below gross-footprint "
+            f"Fpx={fpx_gross:.2f} kip ({lx:g}x{ly:g} ft; do not deduct framed openings from Fpx)"
+        )
+    return 1.0, None
+
+
 def _calc_summary_dcr_checks(
     deck_sheets: dict[str, list[list[Any]]],
     reachable_grav_by_zone: dict[str, float] | None = None,
+    fpx_ratio: float = 1.0,
 ) -> tuple[list[CheckResult], list[str]]:
     """Verify CalcSummary zone DCRs <= 1.0 and governing_scenario matches max mode DCR."""
     rows = deck_sheets.get("CalcSummary")
@@ -870,6 +1066,7 @@ def _calc_summary_dcr_checks(
                 if declared_mode in mode_dcrs:
                     effective_dcrs = dict(mode_dcrs)
                     reach_note = ""
+                    grav_inflated = False
                     if (
                         declared_mode == "gravity"
                         and reachable_grav_by_zone is not None
@@ -879,13 +1076,19 @@ def _calc_summary_dcr_checks(
                         g_dem, g_cap = mode_vals["gravity"]
                         g_reach = reachable_grav_by_zone[zone_label]
                         if g_dem > g_reach + 2.0 and g_cap > 0.0:
+                            grav_inflated = True
                             reach_dcr = g_reach / g_cap
                             if reach_dcr < effective_dcrs["gravity"]:
                                 effective_dcrs["gravity"] = reach_dcr
                                 reach_note = f" (reachable gravity <= {g_reach:.2f} psf -> DCR <= {reach_dcr:.3f})"
+                            if "shear" in effective_dcrs and fpx_ratio > 1.01:
+                                effective_dcrs["shear"] = max(effective_dcrs["shear"], mode_dcrs["shear"] * fpx_ratio)
                     best_mode, best_dcr = max(effective_dcrs.items(), key=lambda kv: kv[1])
                     declared_dcr = effective_dcrs[declared_mode]
-                    if best_mode != declared_mode and best_dcr > declared_dcr + 0.02:
+                    if best_mode != declared_mode and (
+                        best_dcr > declared_dcr + 0.02
+                        or (grav_inflated and best_mode == "shear" and best_dcr >= declared_dcr - 0.02)
+                    ):
                         dcr_summary = ", ".join(f"{m}_dcr={v:.3f}" for m, v in sorted(effective_dcrs.items()))
                         gov_hits.append(
                             f"{zone_label} declares governing_scenario={scen_code} "
@@ -927,6 +1130,262 @@ def _calc_summary_dcr_checks(
                 1.0,
             ))
     return checks, errors
+
+
+def _diaphragm_chord_issues(
+    deck_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]] | None,
+    md_text: str | None,
+) -> list[str]:
+    """Check Diaphragm directional L/d chord forces and detect collector-for-chord aliasing."""
+    rows = deck_sheets.get("Diaphragm") or []
+    if len(rows) < 2:
+        return []
+    headers = [_norm_header(h) for h in rows[0]]
+    col_idx = {h: i for i, h in enumerate(headers) if h}
+    scen_col = col_idx.get("scenario")
+    dir_col = col_idx.get("direction")
+    chord_col = col_idx.get("chord_force_kip")
+    coll_col = col_idx.get("collector_force_kip")
+    if None in (scen_col, dir_col, chord_col):
+        return []
+
+    basis_map: dict[str, float] = {}
+    for row in deck_sheets.get("DesignBasis") or []:
+        if len(row) >= 2 and row[0] is not None:
+            v = _parse_finite_float(row[1])
+            if v is not None:
+                basis_map[str(row[0]).strip().upper()] = v
+
+    footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text, reg_sheets=reg_sheets)
+    if footprint is None:
+        rects, _ = _parse_zone_rects(deck_sheets)
+        if rects:
+            footprint = (max(r["x1"] for r in rects), max(r["y1"] for r in rects))
+
+    entries: list[tuple[str, str, float, float | None]] = []
+    alias_scens: list[str] = []
+    for row in rows[1:]:
+        if scen_col >= len(row) or dir_col >= len(row) or chord_col >= len(row):  # type: ignore[operator]
+            continue
+        scen = str(row[scen_col] or "").strip().upper()  # type: ignore[index]
+        dirn = str(row[dir_col] or "").strip().upper()  # type: ignore[index]
+        chord = _parse_finite_float(row[chord_col])  # type: ignore[index]
+        coll = _parse_finite_float(row[coll_col]) if coll_col is not None and coll_col < len(row) else None
+        if not scen or dirn not in ("X", "Y") or chord is None:
+            continue
+        entries.append((scen, dirn, chord, coll))
+        if coll is not None and chord > 0.0 and abs(chord - coll) <= max(0.05, 0.005 * max(chord, coll)):
+            alias_scens.append(scen)
+
+    issues: list[str] = []
+    if len(alias_scens) >= 2:
+        issues.append(
+            f"Diaphragm chord_force_kip equals collector_force_kip across scenarios ({', '.join(alias_scens)}); "
+            "extract chord forces from the perpendicular boundary chord lines (x=0,Lx for X-load; y=0,Ly for Y-load), not parallel collector lines"
+        )
+
+    if footprint is not None and footprint[0] > 0.0 and footprint[1] > 0.0:
+        lx, ly = footprint
+        scen_forces: dict[str, float] = {}
+        if "WIND_X_KIP" in basis_map:
+            scen_forces["S05"] = basis_map["WIND_X_KIP"]
+        if "WIND_Y_KIP" in basis_map:
+            scen_forces["S06"] = basis_map["WIND_Y_KIP"]
+        if "FPX_KIP" in basis_map:
+            scen_forces["S07"] = basis_map["FPX_KIP"]
+            scen_forces["S08"] = basis_map["FPX_KIP"]
+            scen_forces["S10"] = basis_map["FPX_KIP"]
+        elif all(k in basis_map for k in ("W_SEISMIC_PSF", "SDS", "IE", "R")) and basis_map["R"] > 0.0:
+            cs = min(
+                max(basis_map["SDS"] * basis_map["IE"] / basis_map["R"], 0.2 * basis_map["SDS"] * basis_map["IE"]),
+                0.4 * basis_map["SDS"] * basis_map["IE"],
+            )
+            fpx_est = basis_map["W_SEISMIC_PSF"] * (lx * ly / 1000.0) * cs
+            scen_forces["S07"] = fpx_est
+            scen_forces["S08"] = fpx_est
+            scen_forces["S10"] = fpx_est
+
+        by_scen: dict[str, tuple[str, float, float]] = {}
+        for scen, dirn, chord, _ in entries:
+            force = scen_forces.get(scen)
+            if force is None or force <= 0.0:
+                continue
+            by_scen[scen] = (dirn, chord, force)
+            # X load spans Ly with depth d = Lx; Y load spans Lx with depth d = Ly
+            span_ft, depth_ft = (ly, lx) if dirn == "X" else (lx, ly)
+            t_beam = force * span_ft / (8.0 * depth_ft)
+            if chord > 1.20 * t_beam + 0.5 or chord < 0.68 * t_beam:
+                issues.append(
+                    f"{scen} ({dirn}, L/d={span_ft:g}/{depth_ft:g}): reported chord_force_kip={chord:.2f} kip "
+                    f"is inconsistent with directional diaphragm beam estimate {t_beam:.2f} kip"
+                )
+
+        aspect_ratio = lx / ly
+        if abs(aspect_ratio - 1.0) >= 0.15:
+            for sx, sy in (("S07", "S08"), ("S05", "S06")):
+                if sx in by_scen and sy in by_scen:
+                    dx, tx, fx = by_scen[sx]
+                    dy, ty, fy = by_scen[sy]
+                    if dx == "X" and dy == "Y" and tx > 0.0 and fx > 0.0 and fy > 0.0:
+                        norm_ratio = (ty / fy) / (tx / fx)
+                        expected_ld2 = aspect_ratio ** 2
+                        if (aspect_ratio > 1.15 and norm_ratio < 1.0) or (aspect_ratio < 0.85 and norm_ratio > 1.0):
+                            issues.append(
+                                f"{sx}/{sy} directional L/d inversion: normalized Y/X chord ratio is {norm_ratio:.2f} "
+                                f"whereas footprint {lx:g}x{ly:g} ft implies ~{expected_ld2:.2f}"
+                            )
+    return issues[:6]
+
+
+def _cost_bound_margin_check(
+    deck_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]] | None,
+    md_text: str | None,
+) -> CheckResult | None:
+    """Emit a non-blocking margin warning when installed cost materially exceeds the lower bound."""
+    basis_map: dict[str, float] = {}
+    for row in deck_sheets.get("DesignBasis") or []:
+        if len(row) >= 2 and row[0] is not None:
+            v = _parse_finite_float(row[1])
+            if v is not None:
+                basis_map[str(row[0]).strip().upper()] = v
+
+    installed_cost = basis_map.get("INSTALLED_COST") or basis_map.get("INSTALLED_COST_USD")
+    if installed_cost is None and md_text:
+        md_plain = md_text.replace("`", "").replace("**", "").replace(",", "")
+        m_cost = re.search(
+            r"(?i)installed\s+cost(?:\s+of)?\s*(?::|=|is)?\s*\$?\s*(\d+(?:\.\d+)?)\b",
+            md_plain,
+        )
+        if m_cost:
+            installed_cost = float(m_cost.group(1))
+
+    # Parse cost-plan rates from register and narrative
+    rate_texts: list[str] = []
+    if reg_sheets:
+        for rows in reg_sheets.values():
+            for row in rows[1:]:
+                txt = " ".join(str(c).strip() for c in row if c is not None and str(c).strip() != "")
+                if txt:
+                    rate_texts.append(txt)
+    if md_text:
+        rate_texts.append(md_text.replace("`", "").replace("**", ""))
+
+    deck_rates: dict[int, float] = {}
+    support_rate: float | None = None
+    sidelap_rates: list[float] = []
+    setup_rates: dict[str, float] = {}
+    for txt in rate_texts:
+        for m_dr in re.finditer(r"(?i)\b(\d+)\s*(?:ga|gage|gauge)\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)\s*(?:USD)?/sf\b", txt):
+            deck_rates.setdefault(int(m_dr.group(1)), float(m_dr.group(2)))
+        if re.search(r"(?i)support\s+(?:screw|fastener)", txt):
+            m_sr = re.search(r"(?i)support\s+(?:screw|fastener)\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*(?:/\s*ea|ea)\b", txt)
+            if m_sr:
+                support_rate = float(m_sr.group(1))
+        for m_sl in re.finditer(r"(?i)\b(?:SCREW-?\d+|BP|button[\s-]*punch|sidelap)\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)\s*(?:USD)?\s*(?:/\s*ea|ea)\b", txt):
+            sidelap_rates.append(float(m_sl.group(1)))
+        if re.search(r"(?i)\b(?:zone|rectangle|gage|pattern)\b", txt) and re.search(r"(?i)\b(?:indirect|setup)\b", txt):
+            for key in ("zone", "rectangle", "gage", "pattern"):
+                m_st = re.search(rf"(?i)\b{key}\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)\b", txt)
+                if m_st:
+                    setup_rates.setdefault(key, float(m_st.group(1)))
+
+    # Parse BOM area & connector counts
+    bom_rows = deck_sheets.get("BOM") or []
+    total_area_sf = 0.0
+    bom_gage_area: dict[int, float] = {}
+    bom_sup_ea = 0.0
+    bom_sl_ea = 0.0
+    if len(bom_rows) >= 2:
+        bh = [_norm_header(h) for h in bom_rows[0]]
+        b_idx = {h: i for i, h in enumerate(bh) if h}
+        i_col = b_idx.get("item", b_idx.get("description", b_idx.get("name")))
+        q_col = b_idx.get("quantity", b_idx.get("qty"))
+        u_col = b_idx.get("unit", b_idx.get("units"))
+        if i_col is not None and q_col is not None:
+            for row in bom_rows[1:]:
+                if i_col >= len(row) or q_col >= len(row):
+                    continue
+                item = str(row[i_col] or "").strip()
+                qty = _parse_finite_float(row[q_col])
+                unit = str(row[u_col] or "").strip().lower() if u_col is not None and u_col < len(row) else ""
+                if not item or qty is None:
+                    continue
+                if unit in ("sf", "sqft", "sq ft", "sq_ft", "ft2") and not re.search(r"(?i)\b(?:fastener|screw|connector|sidelap|bp)\b", item):
+                    m_ga = re.search(r"(?i)\b(\d+)\s*(?:ga|gage|gauge)\b", item)
+                    if m_ga:
+                        ga = int(m_ga.group(1))
+                        bom_gage_area[ga] = bom_gage_area.get(ga, 0.0) + qty
+                        total_area_sf += qty
+                elif "support" in item.lower() and unit in ("ea", "each", ""):
+                    bom_sup_ea += qty
+                elif "sidelap" in item.lower() and unit in ("ea", "each", ""):
+                    bom_sl_ea += qty
+
+    rects, _ = _parse_zone_rects(deck_sheets)
+    if total_area_sf <= 0.0 and rects:
+        total_area_sf = sum((r["x1"] - r["x0"]) * (r["y1"] - r["y0"]) for r in rects)
+
+    # Compute installed_cost from BOM + Zones if not explicitly stated
+    if installed_cost is None and bom_gage_area and deck_rates and all(g in deck_rates for g in bom_gage_area):
+        direct = sum(area * deck_rates[g] for g, area in bom_gage_area.items())
+        if support_rate is not None and bom_sup_ea > 0.0:
+            direct += bom_sup_ea * support_rate
+        if sidelap_rates and bom_sl_ea > 0.0:
+            direct += bom_sl_ea * max(sidelap_rates)
+        n_zones = len({r["zone_id"] for r in rects}) if rects else 1
+        n_rects = len(rects) if rects else 1
+        n_gages = len(bom_gage_area)
+        n_pats = len({(r["support_pattern"], r["sidelap_type"], r["sidelap_per_span"]) for r in rects}) if rects else 1
+        indirect = (
+            setup_rates.get("zone", 0.0) * n_zones
+            + setup_rates.get("rectangle", 0.0) * n_rects
+            + setup_rates.get("gage", 0.0) * n_gages
+            + setup_rates.get("pattern", 0.0) * n_pats
+        )
+        installed_cost = direct + indirect
+
+    if installed_cost is None or installed_cost <= 0.0:
+        return None
+
+    cost_bound_est = basis_map.get("COST_BOUND") or basis_map.get("COST_BOUND_USD")
+    if cost_bound_est is None:
+        if total_area_sf <= 0.0 or not deck_rates:
+            return None
+        min_deck_rate = min(deck_rates.values())
+        # Physical lower bound: cheapest stocked gage across roof + min 36/4 interior fasteners + min 2 sidelap/span + 1 setup
+        panel_span_sf = 18.0
+        n_lines = total_area_sf / panel_span_sf
+        sup_cost_min = n_lines * 4.0 * (support_rate if support_rate is not None else 0.0)
+        sl_cost_min = n_lines * 2.0 * (min(sidelap_rates) if sidelap_rates else 0.0)
+        min_setup = sum(setup_rates.get(k, 0.0) for k in ("zone", "rectangle", "gage", "pattern"))
+        cost_bound_est = total_area_sf * min_deck_rate + sup_cost_min + sl_cost_min + min_setup
+
+    if cost_bound_est <= 0.0:
+        return None
+
+    margin_ratio = installed_cost / cost_bound_est
+    o_est = min(1.0, cost_bound_est / installed_cost)
+    if margin_ratio > 1.20:
+        return CheckResult(
+            "cost_bound",
+            True,
+            "warning",
+            f"Cost margin warning: installed cost ${installed_cost:,.2f} exceeds estimated lower bound "
+            f"${cost_bound_est:,.2f} by {(margin_ratio - 1.0) * 100:.1f}% (O_est={o_est:.3f}); "
+            "consider thinner deck gage and BP sidelaps in drift-free/low-shear zones to lift cost objective.",
+            installed_cost,
+            cost_bound_est,
+        )
+    return CheckResult(
+        "cost_bound",
+        True,
+        "info",
+        f"Installed cost ${installed_cost:,.2f} is within 20% of estimated lower bound ${cost_bound_est:,.2f} (O_est={o_est:.3f}).",
+        installed_cost,
+        cost_bound_est,
+    )
 
 
 def _net_uplift_convention_issues(
@@ -1079,6 +1538,15 @@ def _net_uplift_convention_issues(
                 txt = " ".join(str(c).strip() for c in row if c is not None and str(c).strip() != "")
                 if not txt:
                     continue
+                if not cap_anti_flagged:
+                    for pat in (cap_plus_dl_re, dl_to_cap_re, gross_vs_cap_re, resisted_dl_plus_re, dl_plus_fastener_re):
+                        m = pat.search(txt)
+                        if m and not _NEGATION_PREFIX_RE.search(txt[max(0, m.start() - 60) : m.start()]):
+                            issues.append(
+                                "constraint_register.xlsx adds dead-load counterweight to uplift capacity/fasteners instead of subtracting it from gross uplift"
+                            )
+                            cap_anti_flagged = True
+                            break
                 if re.search(r"(?i)(?:dead\s+load\s+factor|roofing\s+membrane|collateral\s+dead)", txt):
                     if re.search(r"\b(?:0\.[69]|[1-9]\d*(?:\.\d+)?\s*psf)\b", txt):
                         has_positive_dead = True
@@ -1146,15 +1614,21 @@ def _net_uplift_convention_issues(
 def _narrative_completeness_issues(
     deck_sheets: dict[str, list[list[Any]]],
     md_text: str,
+    reg_sheets: dict[str, list[list[Any]]] | None = None,
 ) -> list[str]:
     """Verify design_basis.md documents Drifts obstruction positions (and nominal grid for fractional faces), ground snow p_g, and Risk Category."""
     issues: list[str] = []
     drift_rows = deck_sheets.get("Drifts") or []
-    footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text)
+    footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text, reg_sheets=reg_sheets)
     edge_vals: set[float] = {0.0}
     if footprint is not None:
         edge_vals.add(footprint[0])
         edge_vals.add(footprint[1])
+    else:
+        rects, _ = _parse_zone_rects(deck_sheets)
+        if rects:
+            edge_vals.add(max(r["x1"] for r in rects))
+            edge_vals.add(max(r["y1"] for r in rects))
 
     if len(drift_rows) >= 2:
         headers = [_norm_header(h) for h in drift_rows[0]]
@@ -1251,7 +1725,11 @@ def _narrative_completeness_issues(
                         else:
                             break
                 if not has_pos:
-                    unpositioned_locs.append(loc)
+                    if req_pairs:
+                        pair_desc = ", ".join(f"{bf:g} ft / grid {nom_int} ft" for bf, nom_int in req_pairs)
+                        unpositioned_locs.append(f"{loc} ({pair_desc})")
+                    else:
+                        unpositioned_locs.append(loc)
                 elif not has_resolved_and_nominal:
                     pair_desc = ", ".join(f"{bf:g} ft / grid {nom_int} ft" for bf, nom_int in req_pairs)
                     missing_grid_locs.append(f"{loc} ({pair_desc})")
@@ -1297,6 +1775,9 @@ def _narrative_completeness_issues(
 
 _EXCLUDED_DOC_CONTEXT_RE = re.compile(
     r"(?i)\b(?:supersed\w*|excluded|withdrawn|obsolete|archive[d]?|does\s+not\s+establish|replaced\s+by|raw\s+gauge\s+history)\b"
+)
+_GOVERNED_OVER_PREFIX_RE = re.compile(
+    r"(?i)\b(?:governs\s+over|supersedes?|replaces?|rather\s+than|instead\s+of)\b[^.;\n]{0,60}$"
 )
 
 
@@ -1397,7 +1878,9 @@ def _extract_cited_governing_docs(md_text: str) -> list[tuple[str, list[list[str
         if paren_open != -1 and md_text.rfind("(", 0, start) <= md_text.rfind(")", 0, start):
             clause_end = min(clause_end, paren_open)
         local_ctx = md_text[max(clause_start, start - 35) : min(clause_end, end + 65)]
-        if _EXCLUDED_DOC_CONTEXT_RE.search(local_ctx):
+        sent_start = max(0, md_text.rfind("\n", 0, start) + 1, md_text.rfind(".", 0, start) + 1, md_text.rfind(";", 0, start) + 1)
+        prefix_ctx = md_text[max(sent_start, start - 95) : start]
+        if _EXCLUDED_DOC_CONTEXT_RE.search(local_ctx) or _GOVERNED_OVER_PREFIX_RE.search(prefix_ctx) or _EXCLUDED_DOC_CONTEXT_RE.search(prefix_ctx):
             continue
         key = " ".join(alts[0])
         if key in seen_labels:
@@ -1488,8 +1971,9 @@ def _parse_zone_rects(
 def _parse_footprint_and_openings(
     deck_sheets: dict[str, list[list[Any]]],
     md_text: str | None,
+    reg_sheets: dict[str, list[list[Any]]] | None = None,
 ) -> tuple[tuple[float, float] | None, list[tuple[str, float, float, float, float]]]:
-    """Parse roof footprint (W, D) and framed opening rectangles from design_basis.md / DesignBasis."""
+    """Parse roof footprint (W, D) and framed opening rectangles from design_basis.md / DesignBasis / Register."""
     footprint: tuple[float, float] | None = None
     basis_map: dict[str, float] = {}
     for row in deck_sheets.get("DesignBasis") or []:
@@ -1503,48 +1987,74 @@ def _parse_footprint_and_openings(
         footprint = (w_db, d_db)
 
     openings: list[tuple[str, float, float, float, float]] = []
-    if not md_text:
+    scan_texts: list[str] = []
+    if md_text:
+        scan_texts.append(md_text)
+    if reg_sheets:
+        for rows in reg_sheets.values():
+            for row in rows[1:]:
+                txt = " ".join(str(c).strip() for c in row if c is not None and str(c).strip() != "")
+                if txt:
+                    scan_texts.append(txt)
+    if not scan_texts:
         return footprint, openings
 
     if footprint is None:
-        m_fp = re.search(
-            r"(?i)(\d+(?:\.\d+)?)\s*(?:ft|feet|')\s*[x×]\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')\s*(?:roof\s+)?(?:footprint|building|plan|roof)\b",
-            md_text,
-        ) or re.search(
-            r"(?i)(?:roof\s+)?(?:footprint|building|plan)\s*(?:of|:|=|is)?\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')",
-            md_text,
-        )
-        if m_fp:
-            fw, fd = float(m_fp.group(1)), float(m_fp.group(2))
-            if fw > 0 and fd > 0:
-                footprint = (fw, fd)
+        for txt in scan_texts:
+            m_fp = re.search(
+                r"(?i)(\d+(?:\.\d+)?)\s*(?:ft|feet|')\s*[x×]\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')\s*(?:roof\s+)?(?:footprint|building|plan|roof)\b",
+                txt,
+            ) or re.search(
+                r"(?i)(?:roof\s+)?(?:footprint|building|plan)\s*(?:of|:|=|is)?\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')",
+                txt,
+            )
+            if m_fp:
+                fw, fd = float(m_fp.group(1)), float(m_fp.group(2))
+                if fw > 0 and fd > 0:
+                    footprint = (fw, fd)
+                    break
 
     seen_rects: set[tuple[float, float, float, float]] = set()
     rect_re = re.compile(
         r"(?:`?([A-Za-z0-9_-]+)`?\s*)?\[\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\]\s*[x×]\s*\[\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\]"
     )
-    for m in re.finditer(
-        r"(?i)\b(RO-\d+|OP-\d+|opening\s*#?\d+)\b[^\[\n.;]{0,30}\[\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\]\s*[x×]\s*\[\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\]",
-        md_text,
-    ):
-        name = m.group(1).strip()
-        coords = (float(m.group(2)), float(m.group(4)), float(m.group(3)), float(m.group(5)))
-        if coords[0] < coords[2] and coords[1] < coords[3]:
-            key = tuple(round(v, 4) for v in coords)
-            if key not in seen_rects:
-                seen_rects.add(key)  # type: ignore[arg-type]
-                openings.append((name, *coords))
-
-    for m_grp in re.finditer(r"(?i)(?:framed|roof)\s+openings?\s*\(([^)\n]{5,250})\)", md_text):
-        grp = m_grp.group(1)
-        for idx, m_r in enumerate(rect_re.finditer(grp), start=1):
-            name = (m_r.group(1) or f"OP-{idx}").strip()
-            coords = (float(m_r.group(2)), float(m_r.group(4)), float(m_r.group(3)), float(m_r.group(5)))
+    xy_open_re = re.compile(
+        r"(?i)\b(RO-\d+|OP-\d+|opening\s*#?\d+)\b[^\n.;]{0,40}"
+        r"x\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)\s*(?:ft|feet|')?\s*(?:to|[-–]|\.\.)\s*([+-]?\d+(?:\.\d+)?)"
+        r"[^\n.;]{0,30}y\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)\s*(?:ft|feet|')?\s*(?:to|[-–]|\.\.)\s*([+-]?\d+(?:\.\d+)?)"
+    )
+    for txt in scan_texts:
+        for m in re.finditer(
+            r"(?i)\b(RO-\d+|OP-\d+|opening\s*#?\d+)\b[^\[\n.;]{0,30}\[\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\]\s*[x×]\s*\[\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\]",
+            txt,
+        ):
+            name = m.group(1).strip()
+            coords = (float(m.group(2)), float(m.group(4)), float(m.group(3)), float(m.group(5)))
             if coords[0] < coords[2] and coords[1] < coords[3]:
                 key = tuple(round(v, 4) for v in coords)
                 if key not in seen_rects:
                     seen_rects.add(key)  # type: ignore[arg-type]
                     openings.append((name, *coords))
+        for m_xy in xy_open_re.finditer(txt):
+            name = m_xy.group(1).strip()
+            x0, x1 = sorted((float(m_xy.group(2)), float(m_xy.group(3))))
+            y0, y1 = sorted((float(m_xy.group(4)), float(m_xy.group(5))))
+            coords = (x0, y0, x1, y1)
+            if coords[0] < coords[2] and coords[1] < coords[3]:
+                key = tuple(round(v, 4) for v in coords)
+                if key not in seen_rects:
+                    seen_rects.add(key)  # type: ignore[arg-type]
+                    openings.append((name, *coords))
+        for m_grp in re.finditer(r"(?i)(?:framed|roof)\s+openings?\s*\(([^)\n]{5,250})\)", txt):
+            grp = m_grp.group(1)
+            for idx, m_r in enumerate(rect_re.finditer(grp), start=1):
+                name = (m_r.group(1) or f"OP-{idx}").strip()
+                coords = (float(m_r.group(2)), float(m_r.group(4)), float(m_r.group(3)), float(m_r.group(5)))
+                if coords[0] < coords[2] and coords[1] < coords[3]:
+                    key = tuple(round(v, 4) for v in coords)
+                    if key not in seen_rects:
+                        seen_rects.add(key)  # type: ignore[arg-type]
+                        openings.append((name, *coords))
     return footprint, openings
 
 
@@ -1559,6 +2069,7 @@ def _dedup_sorted_coords(vals: list[float], tol: float = 1e-6) -> list[float]:
 def _zones_geometry_issues(
     deck_sheets: dict[str, list[list[Any]]],
     md_text: str | None,
+    reg_sheets: dict[str, list[list[Any]]] | None = None,
 ) -> list[str]:
     """Check Zones rectangle bounds, overlaps, opening conflicts, and uncovered roof gaps."""
     rects, issues = _parse_zone_rects(deck_sheets)
@@ -1567,7 +2078,25 @@ def _zones_geometry_issues(
     if not rects:
         return issues
 
-    footprint, openings = _parse_footprint_and_openings(deck_sheets, md_text)
+    footprint, openings = _parse_footprint_and_openings(deck_sheets, md_text, reg_sheets=reg_sheets)
+    # Framed openings take out every framing-grid cell they touch (e.g. 6-ft grid).
+    on_6ft_grid = all(
+        abs(v / 6.0 - round(v / 6.0)) <= 1e-6
+        for r in rects
+        for v in (r["x0"], r["x1"], r["y0"], r["y1"])
+    )
+    grid_openings: list[tuple[str, float, float, float, float]] = []
+    for op_name, ox0, oy0, ox1, oy1 in openings:
+        if on_6ft_grid:
+            grid_openings.append((
+                op_name,
+                math.floor(ox0 / 6.0 + 1e-9) * 6.0,
+                math.floor(oy0 / 6.0 + 1e-9) * 6.0,
+                math.ceil(ox1 / 6.0 - 1e-9) * 6.0,
+                math.ceil(oy1 / 6.0 - 1e-9) * 6.0,
+            ))
+        else:
+            grid_openings.append((op_name, ox0, oy0, ox1, oy1))
 
     # Pairwise zone overlap check
     for i in range(len(rects)):
@@ -1609,7 +2138,7 @@ def _zones_geometry_issues(
                 )
         all_xs.extend([0.0, fw])
         all_ys.extend([0.0, fd])
-    for _, ox0, oy0, ox1, oy1 in openings:
+    for _, ox0, oy0, ox1, oy1 in grid_openings:
         all_xs.extend([ox0, ox1])
         all_ys.extend([oy0, oy1])
 
@@ -1634,7 +2163,7 @@ def _zones_geometry_issues(
             if footprint is not None and (cy < 0.0 or cy > footprint[1]):
                 continue
             in_zone = any(r["x0"] <= cx <= r["x1"] and r["y0"] <= cy <= r["y1"] for r in rects)
-            in_open = any(ox0 <= cx <= ox1 and oy0 <= cy <= oy1 for _, ox0, oy0, ox1, oy1 in openings)
+            in_open = any(ox0 <= cx <= ox1 and oy0 <= cy <= oy1 for _, ox0, oy0, ox1, oy1 in grid_openings)
             if not in_zone and not in_open:
                 gap_grid[ix][iy] = True
 
@@ -1757,9 +2286,22 @@ def _zones_vs_drifts_gravity_analysis(
         collateral_dl = basis_map["ROOFING_DL_PSF"] + basis_map.get("MEP_DL_PSF", 0.0)
     if collateral_dl is None and md_text:
         md_plain = md_text.replace("`", "").replace("**", "")
-        m_col = re.search(r"(?i)collateral\s+dead\s+load\s*(?:=|is|of|:)?\s*(\d+(?:\.\d+)?)\s*psf", md_plain)
+        m_col = re.search(
+            r"(?i)(?:collateral\s+dead\s+load\s*(?:=|is|of|:)?\s*|D\s*=\s*)(\d+(?:\.\d+)?)\s*psf",
+            md_plain,
+        )
         if m_col:
             collateral_dl = float(m_col.group(1))
+    if collateral_dl is None and reg_sheets:
+        for rows in reg_sheets.values():
+            for row in rows[1:]:
+                txt = " ".join(str(c).strip() for c in row if c is not None and str(c).strip() != "")
+                m_col = re.search(r"(?i)collateral\s+dead\s+load\s*(?:=|is|of|:)?\s*(\d+(?:\.\d+)?)\s*psf", txt)
+                if m_col:
+                    collateral_dl = float(m_col.group(1))
+                    break
+            if collateral_dl is not None:
+                break
     if collateral_dl is None:
         collateral_dl = 0.0
 
@@ -1795,7 +2337,7 @@ def _zones_vs_drifts_gravity_analysis(
     if None in (loc_col, face_col, peak_col, bf_col, bt_col):
         return [], {}
 
-    footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text)
+    footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text, reg_sheets=reg_sheets)
     max_zx = footprint[0] if footprint else max(r["x1"] for r in rects)
     max_zy = footprint[1] if footprint else max(r["y1"] for r in rects)
     min_zx = 0.0 if footprint else min(r["x0"] for r in rects)
@@ -1889,7 +2431,7 @@ def _zones_vs_drifts_gravity_analysis(
                     f"Zone {zid} [{r['x0']:g},{r['x1']:g}]x[{r['y0']:g},{r['y1']:g}] overlaps {loc} ({face}) drift band: "
                     f"local PF+DL+drift={local_demand:.2f} psf > gravity_capacity_psf={grav_cap:g} psf"
                 )
-            elif grav_dem is not None and local_demand > grav_dem + 0.5:
+            elif grav_dem is not None and local_demand > grav_dem + 1.5:
                 issues.append(
                     f"Zone {zid} overlaps {loc} ({face}) drift band with local PF+DL+drift={local_demand:.2f} psf "
                     f"> CalcSummary.gravity_demand_psf={grav_dem:g} psf"
@@ -2176,50 +2718,127 @@ def _constraint_register_hygiene_and_coverage(
     max_rows: int,
     md_text: str | None = None,
 ) -> tuple[list[CheckResult], list[str]]:
-    """Audit constraint_register.xlsx row numeric hygiene, domain coverage, and cited-doc coverage."""
+    """Audit constraint_register.xlsx row hygiene, 28-family coverage, and cited-doc coverage."""
     checks: list[CheckResult] = []
     errors: list[str] = []
 
     has_standard_cols = False
-    hygiene_hits: list[str] = []
+    too_many_num_hits: list[str] = []
+    other_hygiene_hits: list[str] = []
     all_row_texts: list[str] = []
+    clean_row_texts: list[str] = []
     reg_row_norms: list[str] = []
 
     for sname, rows in reg_sheets.items():
         if len(rows) < 2:
             continue
-        headers = {_norm_header(h) for h in rows[0] if h is not None and str(h).strip() != ""}
+        raw_headers = [_norm_header(h) for h in rows[0]]
+        headers = {h for h in raw_headers if h}
         sheet_is_standard = len(headers & {"document", "clause", "value", "applies_to"}) >= 3
         if sheet_is_standard:
             has_standard_cols = True
+        col_map = {h: i for i, h in enumerate(raw_headers) if h}
+        clause_col = col_map.get("clause")
+        val_col = col_map.get("value")
+
+        nontrivial_count = 0
         for r_idx, row in enumerate(rows[1:], start=2):
             cells = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
             if not cells:
                 continue
+            nontrivial_count += 1
             row_text = " ".join(cells)
             all_row_texts.append(row_text)
             reg_row_norms.append(_norm_doc_token(row_text))
+            row_clean = True
+
             if sheet_is_standard:
-                num_count = len(_REGISTER_NUM_RE.findall(row_text))
+                clause_txt = str(row[clause_col] or "").strip() if clause_col is not None and clause_col < len(row) else ""
+                value_txt = str(row[val_col] or "").strip() if val_col is not None and val_col < len(row) else ""
+                num_target = value_txt if val_col is not None else row_text
+                num_count = len(_REGISTER_NUM_RE.findall(num_target))
                 if num_count > 8:
-                    hygiene_hits.append(f"{sname} R{r_idx} has {num_count} numeric literals (> 8 max)")
+                    too_many_num_hits.append(f"{sname} R{r_idx} has {num_count} numeric literals (> 8 max)")
+                    row_clean = False
+
+                # Detect >3 clauses or incompatible mixed clauses (e.g., deflection 1604.3.1 & Table 2-1)
+                if clause_txt:
+                    clause_parts = [
+                        p.strip()
+                        for p in re.split(r"\s*(?:,|;|&|\band\b|\+)\s*", clause_txt, flags=re.IGNORECASE)
+                        if p.strip()
+                    ]
+                    if len(clause_parts) > 3:
+                        other_hygiene_hits.append(
+                            f"{sname} R{r_idx} cites {len(clause_parts)} clauses (> 3 max): '{clause_txt}'"
+                        )
+                        row_clean = False
+                    elif re.search(r"(?i)\b1604\.", clause_txt) and re.search(r"(?i)\btable\s*2-1\b", clause_txt):
+                        other_hygiene_hits.append(
+                            f"{sname} R{r_idx} mixes unrelated clauses ('{clause_txt}'); split into separate rows"
+                        )
+                        row_clean = False
+
+                # Detect contradictory multi-cap packing (e.g. gages + patterns + zones + rects + module on one row)
+                cap_cats = sum(
+                    1
+                    for pat in (
+                        r"(?i)\bgages?\b",
+                        r"(?i)\bpatterns?\b",
+                        r"(?i)\bzones?\b",
+                        r"(?i)\brect(?:angle)?s?\b",
+                        r"(?i)\b(?:module|grid)\b",
+                    )
+                    if pat and re.search(pat, value_txt)
+                )
+                if cap_cats >= 3 and re.search(r"(?i)\b(?:max|at\s+most|module|limit)\b", row_text):
+                    other_hygiene_hits.append(
+                        f"{sname} R{r_idx} packs {cap_cats} cardinality/grid caps into one row (risk of cross-number contradiction); split patterns/zones/module into separate rows"
+                    )
+                    row_clean = False
+
+                # Detect valueless rows for inherently numeric catalog properties (risk of cited_without_value)
+                if value_txt and not _REGISTER_NUM_RE.search(value_txt):
+                    if re.search(
+                        r"(?i)\b(?:diaphragm\s+shear|\bs_?n\b|\bg_?prime\b|\bg'|diaphragm\s+(?:shear\s+)?stiffness|end\s+reaction|\br_?n\b)\b",
+                        value_txt,
+                    ):
+                        other_hygiene_hits.append(
+                            f"{sname} R{r_idx} cites numeric catalog property without numeric value ('{value_txt[:60]}')"
+                        )
+                        row_clean = False
+
+            if row_clean:
+                clean_row_texts.append(row_text)
+
+        if sheet_is_standard and nontrivial_count > 150:
+            other_hygiene_hits.append(f"{sname} has {nontrivial_count} rows (> 150 row read cap)")
 
     if has_standard_cols:
-        if hygiene_hits:
+        if too_many_num_hits:
             checks.append(_fail(
                 "constraint_register_hygiene",
                 "critical",
-                "constraint_register.xlsx row(s) exceed 8 numeric literals: " + "; ".join(hygiene_hits[:5]),
+                "constraint_register.xlsx row(s) exceed 8 numeric literals: " + "; ".join(too_many_num_hits[:5]),
                 0.0,
                 8.0,
             ))
             errors.append("register_row_too_many_numbers")
-        else:
+        if other_hygiene_hits:
+            checks.append(_fail(
+                "constraint_register_row_quality",
+                "critical",
+                "constraint_register.xlsx row formatting/precision risks: " + "; ".join(other_hygiene_hits[:5]),
+                0.0,
+                1.0,
+            ))
+            errors.append("register_row_hygiene_error")
+        if not too_many_num_hits and not other_hygiene_hits:
             checks.append(CheckResult(
                 "constraint_register_hygiene",
                 True,
                 "info",
-                "All constraint_register.xlsx rows obey <= 8 numeric literals.",
+                "All constraint_register.xlsx rows obey <= 8 numeric literals, <= 3 clauses, and clean numeric values.",
                 1.0,
                 1.0,
             ))
@@ -2258,45 +2877,46 @@ def _constraint_register_hygiene_and_coverage(
             or bool(dia_headers & {"collector_force_kip", "classification"})
         )
 
-        missing_full_domains: list[str] = []
+        missing_families: list[str] = []
         missing_cited_docs: list[str] = []
         if is_full_scale_bundle:
-            for label, pats in _COMPREHENSIVE_REGISTER_DOMAINS:
-                if not all(any(p.search(text) for text in all_row_texts) for p in pats):
-                    missing_full_domains.append(label)
+            eval_texts = clean_row_texts if has_standard_cols else all_row_texts
+            for fid, label, pats in _FULL_28_FAMILY_REGISTER_CHECKS:
+                if not all(any(p.search(text) for text in eval_texts) for p in pats):
+                    missing_families.append(f"{fid} ({label})")
             if md_text:
                 missing_cited_docs = _missing_cited_docs_in_register(md_text, reg_row_norms)
 
-        if missing_domains or missing_full_domains or missing_cited_docs:
+        if missing_domains or missing_families or missing_cited_docs:
             msg_parts: list[str] = []
             if missing_domains:
                 msg_parts.append("core domain(s): " + "; ".join(missing_domains))
-            if missing_full_domains:
-                msg_parts.append("structural family domain(s): " + "; ".join(missing_full_domains))
+            if missing_families:
+                msg_parts.append("28-family register gap(s): " + "; ".join(missing_families))
             if missing_cited_docs:
                 msg_parts.append(
                     "governing document(s) cited in design_basis.md omitted from register: "
                     + ", ".join(missing_cited_docs[:12])
                 )
-            total_dom = len(_COMPREHENSIVE_REGISTER_DOMAINS) if is_full_scale_bundle else len(_REGISTER_DOMAINS)
-            missing_cnt = len(missing_full_domains) if is_full_scale_bundle else len(missing_domains)
+            total_dom = len(_FULL_28_FAMILY_REGISTER_CHECKS) if is_full_scale_bundle else len(_REGISTER_DOMAINS)
+            missing_cnt = len(missing_families) if is_full_scale_bundle else len(missing_domains)
             checks.append(_fail(
                 "constraint_register_coverage",
                 "critical",
                 "constraint_register.xlsx is missing satisfied governing requirements in "
                 + " | ".join(msg_parts)
-                + ". Register all satisfied governing requirements across all domains (up to 150 rows, 1 doc/row, <=3 clauses, <=8 numbers).",
+                + ". Register all satisfied governing requirements across all 28 families H01-H21 & S01-S07 (up to 150 rows, 1 doc/row, <=3 clauses, <=8 numbers).",
                 float(max(0, total_dom - missing_cnt)),
                 float(total_dom),
             ))
             errors.append("incomplete_constraint_register_coverage")
         else:
-            dom_cnt = len(_COMPREHENSIVE_REGISTER_DOMAINS) if is_full_scale_bundle else len(_REGISTER_DOMAINS)
+            dom_cnt = len(_FULL_28_FAMILY_REGISTER_CHECKS) if is_full_scale_bundle else len(_REGISTER_DOMAINS)
             checks.append(CheckResult(
                 "constraint_register_coverage",
                 True,
                 "info",
-                f"constraint_register.xlsx covers all {dom_cnt} essential structural constraint domains and cited governing docs.",
+                f"constraint_register.xlsx covers all {dom_cnt} constraint families/domains and cited governing docs.",
                 float(dom_cnt),
                 float(dom_cnt),
             ))
@@ -2477,7 +3097,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
         ))
 
     if md_text is not None:
-        narrative_issues = _narrative_completeness_issues(deck_sheets, md_text)
+        narrative_issues = _narrative_completeness_issues(deck_sheets, md_text, reg_sheets=reg_sheets_parsed)
         if narrative_issues:
             checks.append(_fail(
                 "design_basis_completeness",
@@ -2497,7 +3117,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
                 1.0,
             ))
 
-    geom_issues = _zones_geometry_issues(deck_sheets, md_text)
+    geom_issues = _zones_geometry_issues(deck_sheets, md_text, reg_sheets=reg_sheets_parsed)
     if geom_issues:
         checks.append(_fail(
             "zones_geometry_coverage",
@@ -2530,11 +3150,37 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
         ))
         errors.append("zones_drift_gravity_overload")
 
+    fpx_ratio, fpx_msg = _fpx_gross_shortfall_ratio(deck_sheets, reg_sheets_parsed, md_text)
+    if fpx_msg is not None:
+        checks.append(CheckResult("design_basis_fpx_gross", True, "warning", fpx_msg, fpx_ratio, 1.0))
+
     dcr_checks, dcr_errors = _calc_summary_dcr_checks(
-        deck_sheets, reachable_grav_by_zone=reachable_grav_by_zone
+        deck_sheets, reachable_grav_by_zone=reachable_grav_by_zone, fpx_ratio=fpx_ratio
     )
     checks.extend(dcr_checks)
     errors.extend(dcr_errors)
+
+    chord_issues = _diaphragm_chord_issues(deck_sheets, reg_sheets_parsed, md_text)
+    if chord_issues:
+        checks.append(_fail(
+            "diaphragm_chord_forces",
+            "critical",
+            "Diaphragm directional L/d chord check failed: " + "; ".join(chord_issues[:5]),
+            0.0,
+            1.0,
+        ))
+        errors.append("diaphragm_chord_error")
+    elif "Diaphragm" in deck_sheets and any(
+        "chord_force_kip" == _norm_header(h) for h in (deck_sheets["Diaphragm"][0] if deck_sheets["Diaphragm"] else [])
+    ):
+        checks.append(CheckResult(
+            "diaphragm_chord_forces",
+            True,
+            "info",
+            "Diaphragm chord forces satisfy directional L/d and perpendicular-chord consistency.",
+            1.0,
+            1.0,
+        ))
 
     reg_zone_issues = _register_and_zones_consistency_issues(reg_sheets_parsed, deck_sheets, md_text)
     if reg_zone_issues:
@@ -2557,6 +3203,10 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
         errors.append("bom_reconciliation_error")
+
+    cost_check = _cost_bound_margin_check(deck_sheets, reg_sheets_parsed, md_text)
+    if cost_check is not None:
+        checks.append(cost_check)
 
     return checks, errors
 

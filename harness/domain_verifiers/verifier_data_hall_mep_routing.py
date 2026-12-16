@@ -45,7 +45,8 @@ TASK_SPEC: dict[str, Any] = {
         "Accepting IfcFlowSegment or IfcFlowFitting geometry whose routed length is zero, or a named CRAH consumer the route never reaches",
         "Accepting a non-finite clearance, tray width, voltage, circular-mil area, airflow, or velocity band",
         "Leaving same-service tee or elbow segments untrimmed at centerline intersections so their 3D solids overlap (> 2 mm) in a hard clash",
-        "Routing overhead MEP segments or sprinklers below the TIA-942 clear_height minimum (< 2600 mm above finished floor; under-floor z_max <= 0 is exempt)",
+        "Routing overhead MEP segments or sprinklers below the TIA-942 clear_height minimum (< 2600 mm above finished floor; under-floor/risers with z_min <= floor_z + 1 mm and sprinklers under IfcCovering PredefinedType='CLADDING' are exempt)",
+        "Modeling containment roofs as IfcBuildingElementProxy instead of IfcCovering (PredefinedType='CLADDING'), stripping in-aisle sprinklers of their Harbor protecting_panel clear_height exemption",
         "Stacking overhead MEP runs with overlapping XY footprints and < 300 mm vertical access headroom (ANSI/TIA-569-B / TIA-942 tray_stack_headroom)",
     ],
 }
@@ -387,6 +388,34 @@ _ROUTED_TYPES = _SEGMENT_TYPES | {
     "IFCCABLECARRIERFITTING",
 }
 _SPRINKLER_TYPES = {"IFCFIRESUPPRESSIONTERMINAL"}
+_CONTAINMENT_TYPES = {"IFCCOVERING"}
+_PROXY_TYPES = {"IFCBUILDINGELEMENTPROXY"}
+_CRAH_TYPES = {"IFCUNITARYEQUIPMENT"}
+_SPACE_TYPES = {"IFCSPACE"}
+_PLAN_EPS_MM = 1.0
+_BUSWAY_TOKENS = frozenset(
+    {"BUSWAY", "BUSBAR", "BUSDUCT", "BUS", "BW1", "CABLETRUNKINGSEGMENT"}
+)
+_CONTAINMENT_TOKENS = frozenset(
+    {"CONTAINMENT", "CONTAINMENTROOF", "CONT", "CAC", "ROOF", "CLADDING"}
+)
+_SUPPORT_VETO_TOKENS = frozenset({"SUPPORT", "HANGER"})
+_NON_CONTAINMENT_PROXY_TOKENS = (
+    _BUSWAY_TOKENS
+    | frozenset(
+        {
+            "CABLETRAY",
+            "TRAY",
+            "LADDER",
+            "CHILLEDWATER",
+            "CHW",
+            "PIPE",
+            "CRAH",
+            "PDU",
+            "SPRINKLER",
+        }
+    )
+)
 _CONSUMER_TYPES = {"IFCFLOWTERMINAL", "IFCENERGYCONVERSIONDEVICE"}
 _PROXIMITY_MM = 1500.0
 _IDENTITY_ROT: tuple[
@@ -456,13 +485,13 @@ def _parse_ifc_length_scale_mm(raw: str) -> float:
     if re.search(
         r"IFCSIUNIT\s*\([^)]*(?:'LENGTHUNIT'|\.LENGTHUNIT\.)\s*,\s*\$\s*,\s*\.METRE\.",
         raw,
-        re.I,
+        re.IGNORECASE,
     ):
         return 1000.0
     if re.search(
         r"IFCSIUNIT\s*\([^)]*(?:'LENGTHUNIT'|\.LENGTHUNIT\.)\s*,\s*\.CENTI\.",
         raw,
-        re.I,
+        re.IGNORECASE,
     ):
         return 10.0
     return 1.0
@@ -471,7 +500,7 @@ def _parse_ifc_length_scale_mm(raw: str) -> float:
 def _parse_ifc_entities(raw: str) -> dict[int, tuple[str, str]]:
     entities: dict[int, tuple[str, str]] = {}
     for match in re.finditer(
-        r"#(\d+)\s*=\s*(IFC[A-Z0-9_]+)\s*\(([^;]*?)\)\s*;", raw, re.I | re.S
+        r"#(\d+)\s*=\s*(IFC[A-Z0-9_]+)\s*\(([^;]*?)\)\s*;", raw, re.IGNORECASE | re.DOTALL
     ):
         entities[int(match.group(1))] = (match.group(2).upper(), match.group(3))
     return entities
@@ -492,6 +521,32 @@ def _ifc_name(args: list[str], eid: int) -> str:
             if cleaned:
                 return cleaned
     return f"#{eid}"
+
+
+def _ifc_str_arg(args: list[str], idx: int) -> str:
+    if len(args) <= idx:
+        return ""
+    raw = args[idx].strip()
+    if raw.startswith("'") and raw.endswith("'") and len(raw) >= 2:
+        return raw[1:-1].strip()
+    if raw.startswith(".") and raw.endswith(".") and len(raw) >= 2:
+        return raw[1:-1].strip()
+    return ""
+
+
+def _tokenize_ifc_words(*texts: str) -> set[str]:
+    words: set[str] = set()
+    for text in texts:
+        if not text:
+            continue
+        parts = [
+            w.upper()
+            for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", text)
+        ]
+        words.update(parts)
+        for i in range(len(parts) - 1):
+            words.add(parts[i] + parts[i + 1])
+    return words
 
 
 def check_routed_ifc_text(text: str) -> CheckResult:
@@ -675,6 +730,19 @@ class _IfcElementAABB:
     y_max: float
     z_min: float
     z_max: float
+    predefined_type: str = ""
+    object_type: str = ""
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class _IfcSceneAABBs:
+    segments: list[_IfcElementAABB]
+    sprinklers: list[_IfcElementAABB]
+    containment_panels: list[_IfcElementAABB]
+    proxy_panels: list[_IfcElementAABB]
+    crah_units: list[_IfcElementAABB]
+    spaces: list[_IfcElementAABB]
 
 
 _Vec3 = tuple[float, float, float]
@@ -763,10 +831,61 @@ def _aabb_from_points(pts: list[_Vec3]) -> _AABB6 | None:
     return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
 
 
-def _extract_ifc_3d_aabbs(
-    text: str,
-) -> tuple[list[_IfcElementAABB], list[_IfcElementAABB]]:
-    """Parse world-space 3D AABBs (mm) for routed MEP segments and sprinklers."""
+def _segment_service_kind(seg: _IfcElementAABB) -> str:
+    if seg.ifc_type == "IFCPIPESEGMENT":
+        return "chw_pipe"
+    if seg.ifc_type == "IFCCABLESEGMENT":
+        return "busway"
+    if seg.ifc_type == "IFCDUCTSEGMENT":
+        return "duct"
+    words = _tokenize_ifc_words(seg.name, seg.object_type, seg.description, seg.predefined_type)
+    if seg.ifc_type == "IFCCABLECARRIERSEGMENT":
+        if seg.predefined_type == "CABLETRUNKINGSEGMENT" or (words & _BUSWAY_TOKENS):
+            return "busway"
+        if seg.name.upper().startswith(("BW-", "BW_")):
+            return "busway"
+        return "cable_tray"
+    if words & _BUSWAY_TOKENS or seg.name.upper().startswith(("BW-", "BW_")):
+        return "busway"
+    if words & {"CHILLEDWATER", "CHW", "DN100", "PIPE"}:
+        return "chw_pipe"
+    if words & {"CABLETRAY", "TRAY", "LADDER", "TELECOM", "CT1"}:
+        return "cable_tray"
+    return "flow"
+
+
+def _is_proxy_containment(elem: _IfcElementAABB) -> bool:
+    words = _tokenize_ifc_words(elem.name, elem.object_type, elem.description)
+    if words & _SUPPORT_VETO_TOKENS:
+        return False
+    return bool(words & _CONTAINMENT_TOKENS)
+
+
+def _within_plan_mm(
+    inner: _IfcElementAABB, outer: _IfcElementAABB, eps: float = _PLAN_EPS_MM
+) -> bool:
+    return (
+        inner.x_min >= outer.x_min - eps
+        and inner.y_min >= outer.y_min - eps
+        and inner.x_max <= outer.x_max + eps
+        and inner.y_max <= outer.y_max + eps
+    )
+
+
+def _find_protecting_panel(
+    head: _IfcElementAABB,
+    panels: list[_IfcElementAABB],
+    eps: float = _PLAN_EPS_MM,
+) -> _IfcElementAABB | None:
+    """Return the containment panel protecting ``head``, matching Harbor protecting_panel."""
+    for panel in panels:
+        if _within_plan_mm(head, panel, eps=eps) and head.z_max <= panel.z_min + eps:
+            return panel
+    return None
+
+
+def _extract_ifc_3d_scene_aabbs(text: str) -> _IfcSceneAABBs:
+    """Parse world-space 3D AABBs (mm) for MEP segments, sprinklers, panels, CRAHs, and hall space."""
     raw = text or ""
     scale = _parse_ifc_length_scale_mm(raw)
     entities = _parse_ifc_entities(raw)
@@ -932,24 +1051,29 @@ def _extract_ifc_3d_aabbs(
         if tp == "IFCSWEPTDISKSOLID" and len(args) >= 2:
             r_vals = _finite_floats(args[1])
             dir_id = _ifc_ref(args[0])
-            if r_vals and r_vals[0] > 0.0 and dir_id is not None and dir_id in entities:
-                if entities[dir_id][0] == "IFCPOLYLINE":
-                    radius = r_vals[0] * scale
-                    pts = [
-                        _add_pts(elem_o, _mat_mul_vec(elem_r, pt))
-                        for pid_str in re.findall(r"#(\d+)", entities[dir_id][1])
-                        if (pt := _point(int(pid_str))) is not None
-                    ]
-                    box = _aabb_from_points(pts)
-                    if box is not None:
-                        return (
-                            box[0] - radius,
-                            box[1] + radius,
-                            box[2] - radius,
-                            box[3] + radius,
-                            box[4] - radius,
-                            box[5] + radius,
-                        )
+            if (
+                r_vals
+                and r_vals[0] > 0.0
+                and dir_id is not None
+                and dir_id in entities
+                and entities[dir_id][0] == "IFCPOLYLINE"
+            ):
+                radius = r_vals[0] * scale
+                pts = [
+                    _add_pts(elem_o, _mat_mul_vec(elem_r, pt))
+                    for pid_str in re.findall(r"#(\d+)", entities[dir_id][1])
+                    if (pt := _point(int(pid_str))) is not None
+                ]
+                box = _aabb_from_points(pts)
+                if box is not None:
+                    return (
+                        box[0] - radius,
+                        box[1] + radius,
+                        box[2] - radius,
+                        box[3] + radius,
+                        box[4] - radius,
+                        box[5] + radius,
+                    )
             return None
 
         if tp in {"IFCBOOLEANCLIPPINGRESULT", "IFCBOOLEANRESULT"} and len(args) >= 2:
@@ -974,10 +1098,22 @@ def _extract_ifc_3d_aabbs(
 
         return None
 
+    target_types = (
+        _SEGMENT_TYPES
+        | _SPRINKLER_TYPES
+        | _CONTAINMENT_TYPES
+        | _PROXY_TYPES
+        | _CRAH_TYPES
+        | _SPACE_TYPES
+    )
     segments: list[_IfcElementAABB] = []
     sprinklers: list[_IfcElementAABB] = []
+    containment_panels: list[_IfcElementAABB] = []
+    proxy_panels: list[_IfcElementAABB] = []
+    crah_units: list[_IfcElementAABB] = []
+    spaces: list[_IfcElementAABB] = []
     for eid, (tp, body) in entities.items():
-        if tp not in _SEGMENT_TYPES and tp not in _SPRINKLER_TYPES:
+        if tp not in target_types:
             continue
         args = _split_top_args(body)
         if len(args) < 7:
@@ -997,6 +1133,9 @@ def _extract_ifc_3d_aabbs(
                 box = _aabb_union(box, _item_aabb(int(item_str), elem_o, elem_r))
         if box is None:
             continue
+        predefined = _ifc_str_arg(args, 8).upper()
+        obj_type = _ifc_str_arg(args, 4)
+        desc = _ifc_str_arg(args, 3)
         rec = _IfcElementAABB(
             eid=eid,
             ifc_type=tp,
@@ -1007,12 +1146,43 @@ def _extract_ifc_3d_aabbs(
             y_max=box[3],
             z_min=box[4],
             z_max=box[5],
+            predefined_type=predefined,
+            object_type=obj_type,
+            description=desc,
         )
         if tp in _SEGMENT_TYPES:
             segments.append(rec)
-        else:
+        elif tp in _SPRINKLER_TYPES:
             sprinklers.append(rec)
-    return segments, sprinklers
+        elif tp in _CONTAINMENT_TYPES:
+            if predefined == "CLADDING":
+                containment_panels.append(rec)
+            elif predefined != "FLOORING":
+                proxy_panels.append(rec)
+        elif tp in _PROXY_TYPES:
+            words = _tokenize_ifc_words(rec.name, obj_type, desc)
+            if not (words & _SUPPORT_VETO_TOKENS) and not (words & _NON_CONTAINMENT_PROXY_TOKENS):
+                proxy_panels.append(rec)
+        elif tp in _CRAH_TYPES:
+            crah_units.append(rec)
+        elif tp in _SPACE_TYPES:
+            spaces.append(rec)
+    return _IfcSceneAABBs(
+        segments=segments,
+        sprinklers=sprinklers,
+        containment_panels=containment_panels,
+        proxy_panels=proxy_panels,
+        crah_units=crah_units,
+        spaces=spaces,
+    )
+
+
+def _extract_ifc_3d_aabbs(
+    text: str,
+) -> tuple[list[_IfcElementAABB], list[_IfcElementAABB]]:
+    """Parse world-space 3D AABBs (mm) for routed MEP segments and sprinklers."""
+    scene = _extract_ifc_3d_scene_aabbs(text)
+    return scene.segments, scene.sprinklers
 
 
 def check_ifc_mep_z_clearances(
@@ -1022,7 +1192,9 @@ def check_ifc_mep_z_clearances(
     clash_tol_mm: float = 2.0,
 ) -> list[CheckResult]:
     """Deterministic 3D AABB hard-clash, TIA-942 clear-height, and TIA-569-B stack-headroom checks."""
-    segments, sprinklers = _extract_ifc_3d_aabbs(text)
+    scene = _extract_ifc_3d_scene_aabbs(text)
+    segments = scene.segments
+    sprinklers = scene.sprinklers
 
     # 1. Hard clash check across 3D routed MEP segments
     clashes: list[dict[str, Any]] = []
@@ -1067,38 +1239,84 @@ def check_ifc_mep_z_clearances(
         expected={"clash_count": 0, "clash_tol_mm": float(clash_tol_mm)},
     )
 
-    # 2. Clear-height check (>= 2600 mm above finished floor for overhead MEP & sprinklers; z_max <= 0 exempt)
+    # 2. Clear-height check (>= 2600 mm above finished floor; matches Harbor dcgrade.rules.clear_height)
+    floor_z = min((s.z_min for s in scene.spaces), default=0.0)
     clear_violations: list[dict[str, Any]] = []
     checked_count = 0
     underfloor_exempt = 0
-    for elem in (*segments, *sprinklers):
-        if elem.z_max <= 0.0:
-            underfloor_exempt += 1
-            continue
+    protected_sprinkler_exempt = 0
+    crah_connection_exempt = 0
+    for space in scene.spaces:
         checked_count += 1
-        if elem.z_min + 1e-6 < min_clear_height_mm:
+        height = space.z_max - space.z_min
+        if height < min_clear_height_mm - _PLAN_EPS_MM:
             clear_violations.append(
                 {
-                    "name": elem.name,
-                    "type": elem.ifc_type,
-                    "z_min_mm": round(elem.z_min, 2),
+                    "name": space.name,
+                    "type": space.ifc_type,
+                    "z_min_mm": round(height, 2),
                 }
             )
+    for elem in (*segments, *sprinklers):
+        if elem.z_min <= floor_z + _PLAN_EPS_MM:
+            underfloor_exempt += 1
+            continue
+        if (
+            elem.ifc_type in _SPRINKLER_TYPES
+            and _find_protecting_panel(elem, scene.containment_panels) is not None
+        ):
+            protected_sprinkler_exempt += 1
+            continue
+        if elem.ifc_type in _SEGMENT_TYPES and any(
+            _within_plan_mm(elem, crah) and elem.z_min >= crah.z_max - _PLAN_EPS_MM
+            for crah in scene.crah_units
+        ):
+            crah_connection_exempt += 1
+            continue
+        checked_count += 1
+        headroom = elem.z_min - floor_z
+        if headroom + 1e-6 < min_clear_height_mm:
+            entry: dict[str, Any] = {
+                "name": elem.name,
+                "type": elem.ifc_type,
+                "z_min_mm": round(headroom, 2),
+            }
+            if elem.ifc_type in _SPRINKLER_TYPES:
+                proxy = _find_protecting_panel(elem, scene.proxy_panels)
+                if proxy is not None:
+                    entry["proxy_panel"] = proxy.name
+                    entry["proxy_type"] = proxy.ifc_type
+            clear_violations.append(entry)
+    proxy_containment_names = [
+        p.name for p in scene.proxy_panels if p.ifc_type == "IFCBUILDINGELEMENTPROXY" and _is_proxy_containment(p)
+    ]
     clear_ok = len(clear_violations) == 0
-    if checked_count == 0 and underfloor_exempt == 0:
+    if (
+        checked_count == 0
+        and underfloor_exempt == 0
+        and protected_sprinkler_exempt == 0
+        and crah_connection_exempt == 0
+    ):
         clear_msg = "No 3D overhead MEP segments or sprinklers found"
     elif clear_ok:
         clear_msg = (
             f"All {checked_count} overhead MEP segments/sprinklers meet >= {min_clear_height_mm:.1f} mm "
-            f"clear height ({underfloor_exempt} under-floor exempt)"
+            f"clear height ({underfloor_exempt} under-floor/riser exempt, "
+            f"{protected_sprinkler_exempt} containment-protected sprinkler exempt)"
         )
     else:
+        def _fmt_clear(v: dict[str, Any]) -> str:
+            base = f"{v['name']} underside {v['z_min_mm']:.1f} mm < {min_clear_height_mm:.1f} mm"
+            if "proxy_panel" in v:
+                return (
+                    f"{base} (below {v['proxy_type']} '{v['proxy_panel']}'; "
+                    "requires IfcCovering PredefinedType='CLADDING' for protecting_panel)"
+                )
+            return base
+
         clear_msg = (
             f"{len(clear_violations)} clear_height violation(s) (< {min_clear_height_mm:.1f} mm): "
-            + "; ".join(
-                f"{v['name']} underside {v['z_min_mm']:.1f} mm < {min_clear_height_mm:.1f} mm"
-                for v in clear_violations[:15]
-            )
+            + "; ".join(_fmt_clear(v) for v in clear_violations[:15])
         )
     clear_res = CheckResult(
         name="ifc_clear_height_check",
@@ -1108,6 +1326,10 @@ def check_ifc_mep_z_clearances(
         measured={
             "checked_count": checked_count,
             "underfloor_exempt_count": underfloor_exempt,
+            "protected_sprinkler_exempt_count": protected_sprinkler_exempt,
+            "crah_connection_exempt_count": crah_connection_exempt,
+            "containment_panel_count": len(scene.containment_panels),
+            "proxy_containment_panels": proxy_containment_names[:25],
             "violation_count": len(clear_violations),
             "violations": clear_violations[:25],
         },
@@ -1115,23 +1337,28 @@ def check_ifc_mep_z_clearances(
     )
 
     # 3. Tray / overhead stack headroom check (>= 300 mm clear vertical gap when XY footprints overlap)
-    overhead_segs = [s for s in segments if s.z_min > 0.0]
+    overhead_segs = [s for s in segments if s.z_max > floor_z + _PLAN_EPS_MM]
     stack_violations: list[dict[str, Any]] = []
     stacked_pairs = 0
-    for idx, a in enumerate(overhead_segs):
-        for b in overhead_segs[idx + 1 :]:
+    for idx, a in enumerate(segments):
+        for b in segments[idx + 1 :]:
             ox = min(a.x_max, b.x_max) - max(a.x_min, b.x_min)
-            if ox <= clash_tol_mm:
+            if ox <= _PLAN_EPS_MM:
                 continue
             oy = min(a.y_max, b.y_max) - max(a.y_min, b.y_min)
-            if oy <= clash_tol_mm:
+            if oy <= _PLAN_EPS_MM:
                 continue
             oz = min(a.z_max, b.z_max) - max(a.z_min, b.z_min)
             if oz > clash_tol_mm:
                 continue
             lower, upper = (a, b) if a.z_max <= b.z_max else (b, a)
-            stacked_pairs += 1
             gap = upper.z_min - lower.z_max
+            if (
+                _segment_service_kind(lower) == _segment_service_kind(upper)
+                and gap <= _PLAN_EPS_MM
+            ):
+                continue
+            stacked_pairs += 1
             if gap + 1e-6 < min_stack_headroom_mm:
                 stack_violations.append(
                     {
@@ -1141,7 +1368,7 @@ def check_ifc_mep_z_clearances(
                     }
                 )
     stack_ok = len(stack_violations) == 0
-    if not overhead_segs:
+    if not segments:
         stack_msg = "No 3D overhead MEP segments found"
     elif stack_ok:
         stack_msg = (
@@ -1162,6 +1389,7 @@ def check_ifc_mep_z_clearances(
         message=stack_msg,
         measured={
             "overhead_segment_count": len(overhead_segs),
+            "checked_segment_count": len(segments),
             "stacked_pair_count": stacked_pairs,
             "violation_count": len(stack_violations),
             "violations": stack_violations[:25],
@@ -1250,7 +1478,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                     syntax_ok = True
                 except SyntaxError as exc:
                     blocking.append(f"solution.py has a Python syntax error: {exc.msg}")
-            has_def = bool(re.search(r"^\s*(?:async\s+)?def\s+\w+\s*\(", text, re.M))
+            has_def = bool(re.search(r"^\s*(?:async\s+)?def\s+\w+\s*\(", text, re.MULTILINE))
             has_number = bool(re.search(r"\d", text))
             ok = bool(text) and syntax_ok and has_def and has_number
             if not ok and (not text or syntax_ok):

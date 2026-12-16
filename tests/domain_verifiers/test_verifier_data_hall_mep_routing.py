@@ -253,6 +253,8 @@ class _MiniIfc4Builder:
         d_y: float,
         h_z: float,
         yaw_deg: float = 0.0,
+        object_type: str = "$",
+        predefined_type: str = "$",
     ) -> None:
         rad = math.radians(yaw_deg)
         pt2 = self._add("IFCCARTESIANPOINT((0.,0.))")
@@ -277,7 +279,7 @@ class _MiniIfc4Builder:
         loc_ax = self._add(f"IFCAXIS2PLACEMENT3D({loc_pt},{dz},{ref_dir})")
         lp = self._add(f"IFCLOCALPLACEMENT({self.storey_place},{loc_ax})")
         self._add(
-            f"{ifc_class}('g',$,'{name}',$,$,{lp},{shape},$,$)"
+            f"{ifc_class}('g',$,'{name}',$,{object_type},{lp},{shape},$,{predefined_type})"
         )
 
     def add_cyl_element(
@@ -502,4 +504,163 @@ def test_ifc_3d_chained_local_placement_and_metre_units():
     assert all(r.passed for r in results)
     clear_res = next(r for r in results if r.name == "ifc_clear_height_check")
     assert clear_res.measured["checked_count"] == 1
+
+
+def test_ifc_3d_gate25_proxy_containment_vs_covering_protecting_panel(tmp_path):
+    # Gate 2.5 failure: IfcBuildingElementProxy containment roof does NOT grant protecting_panel exemption
+    ifc_proxy = _MiniIfc4Builder()
+    ifc_proxy.add_rect_segment(
+        "IFCBUILDINGELEMENTPROXY",
+        "CAC-BC-Roof-W",
+        5900.0,
+        7200.0,
+        2000.0,
+        8200.0,
+        1400.0,
+        55.5,
+        object_type="'ContainmentRoof'",
+        predefined_type=".USERDEFINED.",
+    )
+    ifc_proxy.add_cyl_element(
+        "IFCFIRESUPPRESSIONTERMINAL", "SPK-BC-1", 2292.0, 7200.0, 1890.0, 25.0, 25.0, "Z"
+    )
+    ifc_proxy.add_cyl_element(
+        "IFCFIRESUPPRESSIONTERMINAL", "SPK-DE-1", 2292.0, 12600.0, 1890.0, 25.0, 25.0, "Z"
+    )
+    res_proxy = check_ifc_mep_z_clearances(ifc_proxy.build())
+    clear_proxy = next(r for r in res_proxy if r.name == "ifc_clear_height_check")
+    assert clear_proxy.passed is False
+    assert clear_proxy.measured["violation_count"] == 2
+    assert clear_proxy.measured["protected_sprinkler_exempt_count"] == 0
+    assert clear_proxy.measured["proxy_containment_panels"] == ["CAC-BC-Roof-W"]
+    assert "SPK-BC-1" in clear_proxy.message and "CAC-BC-Roof-W" in clear_proxy.message
+    assert "IfcCovering" in clear_proxy.message
+
+    # Harbor-valid IfcCovering(.CLADDING.) containment roof + risers + CRAH top connection pass
+    ifc_ok = _MiniIfc4Builder()
+    ifc_ok.add_rect_segment(
+        "IFCCOVERING",
+        "CONT-BC-ROOF-01",
+        5900.0,
+        7200.0,
+        2000.0,
+        8200.0,
+        1400.0,
+        55.5,
+        predefined_type=".CLADDING.",
+    )
+    # Non-CLADDING IfcCovering (.FLOORING.) must NOT protect low sprinklers
+    ifc_ok.add_rect_segment(
+        "IFCCOVERING",
+        "FLOOR-ACCESS",
+        13500.0,
+        10500.0,
+        -35.0,
+        27000.0,
+        21000.0,
+        35.0,
+        predefined_type=".FLOORING.",
+    )
+    ifc_ok.add_cyl_element(
+        "IFCFIRESUPPRESSIONTERMINAL", "SPK-BC-1", 2292.0, 7200.0, 1890.0, 25.0, 100.0, "Z"
+    )
+    # Vertical riser from -55 mm to +2620 mm feeding same-service branch at +2620 mm (gap = 0 mm)
+    ifc_ok.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-R01", 1495.0, 2834.0, -55.0, 84.15, 2675.0, "Z"
+    )
+    ifc_ok.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-B01", 1495.0, 2834.0, 2704.15, 84.15, 4000.0, "X"
+    )
+    # CRAH top connection wholly within CRAH footprint at z_min = 2000 mm
+    ifc_ok.add_rect_segment(
+        "IFCUNITARYEQUIPMENT",
+        "CRAH-A01",
+        4500.0,
+        3000.0,
+        0.0,
+        600.0,
+        1200.0,
+        2000.0,
+        object_type="'CRAH'",
+        predefined_type=".AIRCONDITIONINGUNIT.",
+    )
+    ifc_ok.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-DROP-A01", 4500.0, 3000.0, 2000.0, 40.0, 620.0, "Z"
+    )
+    res_ok = check_ifc_mep_z_clearances(ifc_ok.build())
+    assert all(r.passed for r in res_ok), [r.message for r in res_ok]
+    clear_ok = next(r for r in res_ok if r.name == "ifc_clear_height_check")
+    assert clear_ok.measured["protected_sprinkler_exempt_count"] == 1
+    assert clear_ok.measured["underfloor_exempt_count"] == 1
+    assert clear_ok.measured["crah_connection_exempt_count"] == 1
+
+
+def test_ifc_3d_gate25_tray_stack_headroom_and_busway_trunking():
+    # Exact Gate 2.5 stack failure: CHW-1 at [2615.85, 2784.15] below CT-1 [2970, 3097] (185.85 mm)
+    # and BW-1 (modeled as IfcCableCarrierSegment .CABLETRUNKINGSEGMENT.) [2960, 3107] (175.85 mm)
+    ifc = _MiniIfc4Builder()
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT",
+        "CT-ENTRY",
+        900.0,
+        10250.0,
+        2970.0,
+        1800.0,
+        683.0,
+        127.0,
+        object_type="'CableTray'",
+        predefined_type=".CABLETRAYSEGMENT.",
+    )
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT",
+        "BW-HDR-AB",
+        9425.0,
+        4050.0,
+        2960.0,
+        18350.0,
+        128.0,
+        147.0,
+        object_type="'Busway'",
+        predefined_type=".CABLETRUNKINGSEGMENT.",
+    )
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-ENTRY", 0.0, 9900.0, 2700.0, 84.15, 1800.0, "X"
+    )
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-SPINE-S2", 1800.0, 1200.0, 2700.0, 84.15, 3300.0, "Y"
+    )
+    # CT-1 and BW-1 touching in Z at separate location must NOT be exempted as same-service
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT",
+        "CT-TOUCH",
+        22000.0,
+        15000.0,
+        2610.0,
+        1000.0,
+        683.0,
+        127.0,
+        object_type="'CableTray'",
+        predefined_type=".CABLETRAYSEGMENT.",
+    )
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT",
+        "BW-TOUCH",
+        22000.0,
+        15000.0,
+        2737.0,
+        1000.0,
+        128.0,
+        147.0,
+        object_type="'Busway'",
+        predefined_type=".CABLETRUNKINGSEGMENT.",
+    )
+    res = check_ifc_mep_z_clearances(ifc.build())
+    stack = next(r for r in res if r.name == "ifc_tray_stack_headroom_check")
+    assert stack.passed is False
+    assert stack.measured["violation_count"] == 3
+    violations = {(v["lower"], v["upper"]): v["gap_mm"] for v in stack.measured["violations"]}
+    assert violations[("CHW-ENTRY", "CT-ENTRY")] == pytest.approx(185.85, abs=0.1)
+    assert violations[("CHW-SPINE-S2", "BW-HDR-AB")] == pytest.approx(175.85, abs=0.1)
+    assert violations[("CT-TOUCH", "BW-TOUCH")] == pytest.approx(0.0, abs=0.1)
+
 

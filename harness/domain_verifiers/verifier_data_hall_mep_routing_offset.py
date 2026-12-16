@@ -17,12 +17,14 @@ import math
 import re
 import sys
 import zipfile
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 try:
     from harness.domain_verifiers.verifier_data_hall_mep_routing import (
+        check_ifc_mep_z_clearances,
         check_routed_ifc_text,
     )
 except ImportError:  # pragma: no cover - fallback when loaded standalone by path
@@ -35,6 +37,7 @@ except ImportError:  # pragma: no cover - fallback when loaded standalone by pat
     _mod = importlib.util.module_from_spec(_spec)
     sys.modules[_spec.name] = _mod
     _spec.loader.exec_module(_mod)
+    check_ifc_mep_z_clearances = _mod.check_ifc_mep_z_clearances
     check_routed_ifc_text = _mod.check_routed_ifc_text
 
 
@@ -124,9 +127,7 @@ def _segments_intersect(
         return True
     if o3 == 0.0 and _on_segment(c[0], c[1], d[0], d[1], a[0], a[1]):
         return True
-    if o4 == 0.0 and _on_segment(c[0], c[1], d[0], d[1], b[0], b[1]):
-        return True
-    return False
+    return o4 == 0.0 and _on_segment(c[0], c[1], d[0], d[1], b[0], b[1])
 
 
 def _dist_point_segment(
@@ -639,7 +640,7 @@ def _python_content_errors(text: str) -> list[str]:
         ast.parse(text)
     except SyntaxError as exc:
         errors.append(f"solution.py has a Python syntax error: {exc.msg}")
-    if not re.search(r"^\s*(?:async\s+)?def\s+\w+\s*\(", text, re.M):
+    if not re.search(r"^\s*(?:async\s+)?def\s+\w+\s*\(", text, re.MULTILINE):
         errors.append("solution.py is missing a function definition")
     if re.search(r"[0-9]", text) is None:
         errors.append("solution.py is missing required numeric route data")
@@ -709,6 +710,20 @@ def _check_ifc_entries(
         )
         if not routed.passed:
             blocking.append(f"{ifc_name}: {routed.message}")
+        for z_check in check_ifc_mep_z_clearances(ifc_text):
+            checks.append(
+                CheckResult(
+                    name=z_check.name,
+                    passed=z_check.passed,
+                    severity=z_check.severity,
+                    message=z_check.message,
+                    measured=z_check.measured,
+                    expected=z_check.expected,
+                    details={"file": ifc_name},
+                )
+            )
+            if not z_check.passed:
+                blocking.append(f"{ifc_name}: {z_check.message}")
 
 
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[str, Any]:

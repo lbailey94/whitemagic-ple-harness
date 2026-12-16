@@ -331,3 +331,118 @@ def test_offset_deliverable_rejects_zero_length_ifc_when_present(tmp_path):
     zip_res = verify_deliverables(zip_dir)
     assert zip_res["passed"] is False
     assert any("routed_mm=0.000" in err for err in zip_res["blocking_errors"])
+
+
+def _build_offset_ifc(
+    *,
+    proxy_roof: bool = False,
+    stack_gap_mm: float = 303.0,
+) -> str:
+    """Build a minimal IFC4 STEP model for offset-grid Z-clearance integration tests."""
+    roof_class = "IFCBUILDINGELEMENTPROXY" if proxy_roof else "IFCCOVERING"
+    roof_obj = "'ContainmentRoof'" if proxy_roof else "$"
+    roof_pre = ".USERDEFINED." if proxy_roof else ".CLADDING."
+    chw_z_cl = 2737.0 + stack_gap_mm + 84.15
+    return "\n".join(
+        [
+            "ISO-10303-21;",
+            "HEADER;",
+            "FILE_SCHEMA(('IFC4'));",
+            "ENDSEC;",
+            "DATA;",
+            "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);",
+            "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#11=IFCAXIS2PLACEMENT3D(#10,$,$);",
+            "#12=IFCLOCALPLACEMENT($,#11);",
+            "#20=IFCCARTESIANPOINT((0.,0.));",
+            "#21=IFCDIRECTION((1.,0.));",
+            "#22=IFCAXIS2PLACEMENT2D(#20,#21);",
+            "#23=IFCDIRECTION((0.,0.,1.));",
+            "#24=IFCDIRECTION((1.,0.,0.));",
+            "#25=IFCAXIS2PLACEMENT3D(#10,#23,#24);",
+            # Cable tray CT-ENTRY: x=[0,1800], y=[9908.5,10591.5], z=[2610,2737]
+            "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,#22,1800.,683.);",
+            "#31=IFCEXTRUDEDAREASOLID(#30,#25,#23,127.);",
+            "#32=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#31));",
+            "#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));",
+            "#34=IFCCARTESIANPOINT((900.,10250.,2610.));",
+            "#35=IFCAXIS2PLACEMENT3D(#34,#23,#24);",
+            "#36=IFCLOCALPLACEMENT(#12,#35);",
+            "#37=IFCCABLECARRIERSEGMENT('ct',$,'CT-ENTRY',$,'CableTray',#36,#33,$,.CABLETRAYSEGMENT.);",
+            # CHW pipe CHW-ENTRY stacked above CT-ENTRY
+            "#40=IFCCIRCLEPROFILEDEF(.AREA.,$,#22,84.15);",
+            "#41=IFCDIRECTION((1.,0.,0.));",
+            "#42=IFCDIRECTION((0.,0.,-1.));",
+            "#43=IFCAXIS2PLACEMENT3D(#10,#41,#42);",
+            "#44=IFCEXTRUDEDAREASOLID(#40,#43,#23,1800.);",
+            "#45=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#44));",
+            "#46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));",
+            f"#47=IFCCARTESIANPOINT((0.,9900.,{chw_z_cl}));",
+            "#48=IFCAXIS2PLACEMENT3D(#47,$,$);",
+            "#49=IFCLOCALPLACEMENT(#12,#48);",
+            "#50=IFCPIPESEGMENT('chw',$,'CHW-ENTRY',$,'ChilledWaterPipe',#49,#46,$,.RIGIDSEGMENT.);",
+            # Containment roof: x=[1800,10000], y=[6500,7900], z=[2000,2055.5]
+            "#60=IFCRECTANGLEPROFILEDEF(.AREA.,$,#22,8200.,1400.);",
+            "#61=IFCEXTRUDEDAREASOLID(#60,#25,#23,55.5);",
+            "#62=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#61));",
+            "#63=IFCPRODUCTDEFINITIONSHAPE($,$,(#62));",
+            "#64=IFCCARTESIANPOINT((5900.,7200.,2000.));",
+            "#65=IFCAXIS2PLACEMENT3D(#64,#23,#24);",
+            "#66=IFCLOCALPLACEMENT(#12,#65);",
+            f"#67={roof_class}('rf',$,'CAC-BC-Roof-W',$,{roof_obj},#66,#63,$,{roof_pre});",
+            # In-aisle sprinkler SPK-BC-1 at (2292, 7200, 1890..1990)
+            "#70=IFCCIRCLEPROFILEDEF(.AREA.,$,#22,25.);",
+            "#71=IFCEXTRUDEDAREASOLID(#70,#25,#23,100.);",
+            "#72=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#71));",
+            "#73=IFCPRODUCTDEFINITIONSHAPE($,$,(#72));",
+            "#74=IFCCARTESIANPOINT((2292.,7200.,1890.));",
+            "#75=IFCAXIS2PLACEMENT3D(#74,#23,#24);",
+            "#76=IFCLOCALPLACEMENT(#12,#75);",
+            "#77=IFCFIRESUPPRESSIONTERMINAL('sp',$,'SPK-BC-1',$,'Sprinkler',#76,#73,$,.SPRINKLER.);",
+            # Reached consumer CRAH-01 at x=900, y=9900, z=0
+            "#80=IFCCARTESIANPOINT((900.,9900.,0.));",
+            "#81=IFCAXIS2PLACEMENT3D(#80,$,$);",
+            "#82=IFCLOCALPLACEMENT(#12,#81);",
+            "#83=IFCFLOWTERMINAL('cr',$,'CRAH-01',$,$,#82,$,$);",
+            "#84=IFCRELCONNECTSELEMENTS('rel',$,$,$,#50,#83);",
+            "ENDSEC;",
+            "END-ISO-10303-21;",
+        ]
+    )
+
+
+def test_offset_deliverable_runs_3d_z_clearances_on_disk_and_zip(tmp_path):
+    bad_ifc = _build_offset_ifc(proxy_roof=True, stack_gap_mm=186.0)
+    out = tmp_path / "bad_disk" / "dc_model__hall_seed005_d100__mep_routing" / "output"
+    out.mkdir(parents=True)
+    (out / "solution.py").write_text("def route():\n    return [600.0]\n", encoding="utf-8")
+    (out / "model.ifc").write_text(bad_ifc, encoding="utf-8")
+    bad_res = verify_deliverables(tmp_path / "bad_disk")
+    assert bad_res["passed"] is False
+    bad_names = {c["name"]: c for c in bad_res["checks"]}
+    assert bad_names["ifc_clear_height_check"]["passed"] is False
+    assert bad_names["ifc_tray_stack_headroom_check"]["passed"] is False
+    joined = "\n".join(bad_res["blocking_errors"])
+    assert "SPK-BC-1" in joined
+    assert "CHW-ENTRY" in joined
+
+    good_ifc = _build_offset_ifc(proxy_roof=False, stack_gap_mm=303.0)
+    zip_dir = tmp_path / "good_zip"
+    zip_dir.mkdir()
+    with zipfile.ZipFile(zip_dir / "routing.zip", "w") as zf:
+        zf.writestr(
+            "dc_model__hall_seed005_d100__mep_routing/output/solution.py",
+            "def route():\n    return [600.0]\n",
+        )
+        zf.writestr(
+            "dc_model__hall_seed005_d100__mep_routing/output/model.ifc",
+            good_ifc,
+        )
+    good_res = verify_deliverables(zip_dir)
+    assert good_res["passed"] is True, good_res["blocking_errors"]
+    good_names = {c["name"]: c for c in good_res["checks"]}
+    assert good_names["ifc_hard_clash_check"]["passed"] is True
+    assert good_names["ifc_clear_height_check"]["passed"] is True
+    assert good_names["ifc_tray_stack_headroom_check"]["passed"] is True
+    assert good_res["blocking_errors"] == []
+

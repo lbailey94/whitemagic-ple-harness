@@ -1018,8 +1018,11 @@ class Agent:
         self._late_turn_edit_guard_sent = False
         self._runnable_gate_turns_sent: set[int] = set()
         self._early_verify_gate_turns_sent: set[int] = set()
+        self._auto_domain_verify_t75_ran = False
         self._verify_checkpoint_called = False
         self._verified_g1_achieved = False
+        self._g1_snapshot_stale = False
+        self._checkpoint_deliverable_hashes: dict[str, str] = {}
         self.project_roots: list[str] = extract_project_roots(
             self.session.instruction, self.session.workdir
         )
@@ -1714,7 +1717,43 @@ class Agent:
                     break
 
         if self.max_turns >= 40 and not self._verify_checkpoint_called:
-            if self.turn_counter >= 70 and 70 not in self._early_verify_gate_turns_sent:
+            if self.turn_counter >= 75 and not self._auto_domain_verify_t75_ran:
+                self._auto_domain_verify_t75_ran = True
+                self._early_verify_gate_turns_sent.update({65, 70, 75})
+                if disk_status is None and (self.expects_output or self.expected_deliverables):
+                    disk_status = await self._check_deliverables_on_disk()
+                domain_paths = [
+                    vf["path"]
+                    for vf in ((disk_status or {}).get("valid_files") or [])
+                    if isinstance(vf, dict) and vf.get("path")
+                ]
+                result = await self._run_domain_verifier(deliverable_paths=domain_paths or None)
+                if result.get("matched") and not result.get("passed"):
+                    signature = self._domain_error_signature(result)
+                    self._domain_verifier_signatures.add(signature)
+                    errors = [str(item) for item in (result.get("blocking_errors") or ["domain verification failed"])]
+                    repair_dirs = [str(item) for item in (result.get("repair_directives") or []) if str(item).strip()]
+                    msg = (
+                        f"[EARLY-VERIFY-GATE] [DOMAIN-VERIFIER] Auto-verification at turn {self.turn_counter}/{self.max_turns} "
+                        "(no `verify_and_checkpoint()` call yet) FAILED:\n"
+                        + "\n".join(f"- {item}" for item in errors[:10])
+                    )
+                    if repair_dirs:
+                        msg += "\nRepair directives:\n" + "\n".join(f"- {d}" for d in repair_dirs[:6])
+                    msg += "\nFix these blocking errors immediately and call `verify_and_checkpoint()` on your on-disk deliverable(s)."
+                    self._append_user_steering(msg)
+                elif result.get("matched") and result.get("passed"):
+                    self._append_user_steering(
+                        f"[EARLY-VERIFY-GATE] [DOMAIN-VERIFIER] Auto-verification at turn {self.turn_counter}/{self.max_turns} PASSED, "
+                        "but `verify_and_checkpoint()` has NOT been called yet. Call `verify_and_checkpoint()` NOW to lock your G=1 checkpoint."
+                    )
+                else:
+                    self._append_user_steering(
+                        f"[EARLY-VERIFY-GATE] Turn {self.turn_counter}/{self.max_turns}: "
+                        "auto domain verification ran (`matched=False`) and `verify_and_checkpoint()` has STILL NOT been called "
+                        "on an actual on-disk deliverable. Generate the deliverable(s) and call `verify_and_checkpoint()` IMMEDIATELY."
+                    )
+            elif self.turn_counter >= 70 and 70 not in self._early_verify_gate_turns_sent:
                 self._early_verify_gate_turns_sent.add(65)
                 self._early_verify_gate_turns_sent.add(70)
                 self._append_user_steering(
@@ -2150,8 +2189,13 @@ class Agent:
         await self.session.log(f"receipt_sha256={receipt.receipt_sha256}")
 
     async def finish(self, why: str) -> str:
-        # Ensure container has verified G=1 snapshot if an interrupted step broke G=1
-        if self.g1_container_snapshot and self.last_verification.get("score_breakdown", {}).get("G") == 0:
+        # Ensure container has verified G=1 snapshot if an interrupted step broke G=1,
+        # but never clobber post-checkpoint deliverable edits with a stale snapshot.
+        if (
+            self.g1_container_snapshot
+            and not self._g1_snapshot_stale
+            and self.last_verification.get("score_breakdown", {}).get("G") == 0
+        ):
             await self._restore_container_g1()
         # Roll back any dirty `.py` deliverable whose final edit fails smoke-run when a runnable snapshot exists
         if self._dirty_py_deliverables:
@@ -2650,6 +2694,8 @@ class Agent:
         runnable_notes: list[str] = []
         if result.get("exit_code") == 0:
             runnable_notes = await self._snapshot_runnable_py_from_bash(command)
+        if self._verified_g1_achieved or self.last_verification.get("score_breakdown", {}).get("G") == 1:
+            await self._invalidate_if_bash_modified_deliverables()
         note = " (timed out)" if result.get("timed_out") else ""
         out = f"exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
         limit = self._tool_result_limit()
@@ -2844,6 +2890,52 @@ class Agent:
             expects_output=self.expects_output,
         )
 
+    def _invalidate_post_checkpoint_g1(self) -> None:
+        """Invalidate prior G=1 verification and mark container snapshot stale after deliverable edits."""
+        if not (self._verified_g1_achieved or self.g1_container_snapshot or self.last_verification):
+            return
+        self._verified_g1_achieved = False
+        if self.g1_container_snapshot:
+            self._g1_snapshot_stale = True
+        if isinstance(self.last_verification, dict) and self.last_verification:
+            sb = self.last_verification.get("score_breakdown")
+            if isinstance(sb, dict):
+                sb["G"] = 0
+            else:
+                self.last_verification["score_breakdown"] = {"G": 0}
+            if "passed" in self.last_verification:
+                self.last_verification["passed"] = False
+            self.last_verification["invalidated_after_checkpoint"] = True
+
+    async def _invalidate_if_bash_modified_deliverables(self) -> bool:
+        """Detect post-checkpoint deliverable edits/deletions from bash and invalidate G=1 state."""
+        modified = False
+        for cpath, prev_hash in list(self._checkpoint_deliverable_hashes.items()):
+            try:
+                data = await self.session.read_file(cpath)
+            except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
+                modified = True
+                break
+            cur_hash = hashlib.sha256(data).hexdigest()
+            if not prev_hash or cur_hash != prev_hash:
+                modified = True
+                break
+        if not modified and (self.expects_output or self.expected_deliverables):
+            disk_status = await self._check_deliverables_on_disk()
+            for vf in disk_status.get("valid_files") or []:
+                if not isinstance(vf, dict) or not vf.get("path"):
+                    continue
+                vpath = posixpath.normpath(self.path(str(vf["path"])))
+                vhash = str(vf.get("sha256") or "")
+                if vpath not in self._checkpoint_deliverable_hashes or (
+                    vhash and self._checkpoint_deliverable_hashes[vpath] != vhash
+                ):
+                    modified = True
+                    break
+        if modified:
+            self._invalidate_post_checkpoint_g1()
+        return modified
+
     def _record_deliverable_write(
         self, path: str, cpath: str, content: str, size: int, append: bool = False
     ) -> str:
@@ -2856,6 +2948,7 @@ class Agent:
             self._midrun_deliverable_paths_touched.append(cpath)
         digest = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()
         self._deliverable_write_hashes[cpath] = f"append:{size}:{digest}" if append else digest
+        self._invalidate_post_checkpoint_g1()
         if cpath.lower().endswith(".py"):
             self._dirty_py_deliverables.add(cpath)
             turns_left = self.max_turns - self.turn_counter
@@ -2872,6 +2965,8 @@ class Agent:
         note = ""
         if size > 0:
             note = self._record_deliverable_write(path, cpath, content, size, append=bool(append))
+        elif not append and self._is_deliverable_path(path, cpath):
+            self._invalidate_post_checkpoint_g1()
         return f"{path} now holds {size} bytes{note}"
 
     async def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
@@ -2887,6 +2982,8 @@ class Agent:
         note = ""
         if updated:
             note = self._record_deliverable_write(path, cpath, updated, len(updated.encode("utf-8")))
+        elif self._is_deliverable_path(path, cpath):
+            self._invalidate_post_checkpoint_g1()
         return f"replaced {count if replace_all else 1} occurrence(s) in {path}{note}"
 
     async def index_workspace(self, workdir: str | None = None, max_files: int = 200) -> str:
@@ -3187,6 +3284,7 @@ class Agent:
         }
         ver = self.verifier.verify(spec, deliverable, self.waterfall.list_pins())
         ver_dict = ver.to_dict()
+        prev_snapshot = dict(self.g1_container_snapshot)
         file_errors: list[str] = []
         if deliverable_files and ver.score_breakdown.G == 1:
             file_errors = await self._snapshot_container_files(deliverable_files)
@@ -3391,11 +3489,32 @@ class Agent:
             ver_dict["file_errors"] = file_errors
 
         g_final = 1 if (ver.score_breakdown.G == 1 and not file_errors) else 0
+        if g_final == 0 and isinstance(ver_dict.get("score_breakdown"), dict):
+            ver_dict["score_breakdown"]["G"] = 0
+            if "passed" in ver_dict:
+                ver_dict["passed"] = False
         self.last_verification = ver_dict
         self.last_deliverable = deliverable
 
         if g_final == 1:
             self._verified_g1_achieved = True
+            self._g1_snapshot_stale = False
+            ckpt_hashes: dict[str, str] = {}
+            for cpath, data in self.g1_container_snapshot.items():
+                ckpt_hashes[posixpath.normpath(cpath)] = hashlib.sha256(data).hexdigest()
+            for vf in (disk_status or {}).get("valid_files") or []:
+                if isinstance(vf, dict) and vf.get("path") and vf.get("sha256"):
+                    ckpt_hashes[posixpath.normpath(self.path(str(vf["path"])))] = str(vf["sha256"])
+            for target in check_targets:
+                norm_t = posixpath.normpath(self.path(str(target)))
+                if norm_t not in ckpt_hashes:
+                    try:
+                        raw_t = await self.session.read_file(norm_t)
+                        if raw_t:
+                            ckpt_hashes[norm_t] = hashlib.sha256(raw_t).hexdigest()
+                    except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
+                        pass
+            self._checkpoint_deliverable_hashes = ckpt_hashes
             if not (self.expects_output or self.expected_deliverables) or (
                 disk_status is not None and disk_status.get("all_satisfied")
             ):
@@ -3427,9 +3546,12 @@ class Agent:
                 resp_payload["pin_audit"] = ver_dict["pin_audit"]
             return json.dumps(resp_payload)
 
+        self._verified_g1_achieved = False
+        self.g1_container_snapshot = prev_snapshot
         restored = []
         if self.g1_container_snapshot:
             restored = await self._restore_container_g1()
+            self._g1_snapshot_stale = False
         self.waterfall.add_lesson(
             f"gate_fail_{self.turn_counter}",
             "; ".join(ver.repair_directives or file_errors)[:400],
