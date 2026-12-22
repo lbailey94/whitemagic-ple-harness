@@ -90,3 +90,9 @@ python3 scripts/ablate.py --tasks-dir ./dev_tasks --mock --output-dir ./runs/abl
 - Never commit API keys, `.env*` files, or local absolute user paths.
 - Never read dev-set graders/answers or branch on task IDs.
 - `runs/`, `dev_tasks/`, and `.env*` are ignored in `.gitignore`.
+
+---
+
+## Links
+
+Docs & ecosystem: [whitemagic.dev](https://www.whitemagic.dev) · [`whitemagic`](https://github.com/lbailey94/whitemagic) · [`continuity-receipt`](https://github.com/lbailey94/continuity-receipt)
