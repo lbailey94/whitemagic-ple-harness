@@ -141,7 +141,7 @@ class ObjectiveOptimizer:
         ver = self._evaluate(task_spec, candidate_deliverable, pins, workspace_dir)
         sc = ver.score_breakdown
 
-        # Strict G=1 gate: any hard constraint regression triggers immediate rollback
+        # Strict monotonic CEGIS gate: any G (1 -> 0) or p regression triggers immediate rollback
         if sc.G != 1:
             self.checkpoint.restore_g1(task_id, workspace_dir=workspace_dir)
             step = OptimizationStep(
@@ -156,6 +156,23 @@ class ObjectiveOptimizer:
                 accepted=False,
                 rolled_back=True,
                 reason="hard_constraint_regression_G0_rolled_back",
+            )
+            return step, best_score, best_params, best_deliverable, best_ver, checkpoint_path
+
+        if sc.p < best_score.p - 1e-9:
+            self.checkpoint.restore_g1(task_id, workspace_dir=workspace_dir)
+            step = OptimizationStep(
+                iteration=iteration,
+                method=method,
+                params=dict(candidate_params),
+                objective_O=sc.O,
+                O_prime=sc.O_prime,
+                G=sc.G,
+                p=sc.p,
+                score_s=sc.s,
+                accepted=False,
+                rolled_back=True,
+                reason="cegis_p_regression_rolled_back",
             )
             return step, best_score, best_params, best_deliverable, best_ver, checkpoint_path
 

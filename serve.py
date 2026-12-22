@@ -93,6 +93,13 @@ from harness.deliverables import (
     format_turn0_api_reminders,
     is_deliverable_path,
 )
+from harness.as3_upgrades import (
+    BlindFirstVerifier,
+    MonotonicCEGISGuard,
+    SpecLedger,
+    check_parametric_ssot,
+    extract_iis_unsat_core,
+)
 from harness.cgr_oracle import (
     check_ifc_aabbs,
     check_workbook_argmax,
@@ -993,6 +1000,9 @@ class Agent:
         self.verifier = EngineeringVerifier()
         self.g1_checkpoint = EarlyWriteCheckpoint(self.state_dir / "g1_checkpoints")
         self.optimizer = ObjectiveOptimizer(self.verifier, self.g1_checkpoint)
+        self.spec_ledger = SpecLedger()
+        self.blind_verifier = BlindFirstVerifier()
+        self.cegis_guard = MonotonicCEGISGuard()
         self.sandbox = CodeSandbox(
             workdir=self.state_dir / "sandbox",
             spill_dir=self.state_dir / "spills",
@@ -3527,7 +3537,46 @@ class Agent:
         if file_errors:
             ver_dict["file_errors"] = file_errors
 
+        # AS-III: Blind-first Measure-Then-Claim + ReLoop L2 check on persisted targets
+        reloop_report = None
+        existing_targets = [Path(t) for t in check_targets if Path(t).exists()]
+        claimed_q = (deliverable or {}).get("quantities")
+        if existing_targets and isinstance(claimed_q, dict) and claimed_q:
+            reloop_report = self.blind_verifier.verify_claims(
+                claimed_metrics=claimed_q,
+                artifact_paths=existing_targets,
+                require_disk_evidence=False,
+            )
+            if not reloop_report.passed:
+                for delta in reloop_report.mismatches:
+                    file_errors.append(f"[RELOOP-L2] {delta.repair_action}")
+                    if delta.repair_action not in ver.repair_directives:
+                        ver.repair_directives.append(delta.repair_action)
+
+        # AS-III: Optional workspace SSOT.json / SPEC_LEDGER.json guards
+        ssot_path = self.state_dir / "SSOT.json"
+        if existing_targets and ssot_path.exists():
+            try:
+                ssot_manifest = json.loads(ssot_path.read_text(encoding="utf-8"))
+                ssot_rep = check_parametric_ssot(ssot_manifest, existing_targets)
+                if not ssot_rep.ok:
+                    for rdir in ssot_rep.repair_directives:
+                        file_errors.append(rdir)
+                        if rdir not in ver.repair_directives:
+                            ver.repair_directives.append(rdir)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                pass
+
         g_final = 1 if (ver.score_breakdown.G == 1 and not file_errors) else 0
+        cegis_decision = self.cegis_guard.evaluate_step(
+            step_id=self.turn_counter,
+            G=g_final,
+            p=ver.score_breakdown.p,
+            O=ver.score_breakdown.O,
+            O_prime=ver.score_breakdown.O_prime,
+            score_s=ver.score_breakdown.s,
+            deliverable=deliverable or {},
+        )
         if g_final == 0 and isinstance(ver_dict.get("score_breakdown"), dict):
             ver_dict["score_breakdown"]["G"] = 0
             if "passed" in ver_dict:
@@ -3629,6 +3678,18 @@ class Agent:
             "file_errors": file_errors,
             "rolled_back_files": restored,
         }
+        if reloop_report is not None and not reloop_report.passed:
+            fail_payload["reloop_deltas"] = [m.to_dict() for m in reloop_report.mismatches]
+        if cegis_decision.rolled_back:
+            fail_payload["cegis_rollback"] = {
+                "reason": cegis_decision.reason,
+                "best_tuple": cegis_decision.best_tuple,
+                "current_tuple": cegis_decision.current_tuple,
+            }
+        if constraints:
+            iis_rep = extract_iis_unsat_core(constraints, variables=(deliverable or {}).get("quantities"))
+            if not iis_rep.feasible:
+                fail_payload["iis_diagnostics"] = iis_rep.to_dict()
         if self._last_cgr_counterexample:
             fail_payload["cgr_counterexample"] = self._last_cgr_counterexample
         if ver_dict.get("domain_verification"):
