@@ -547,9 +547,8 @@ def test_complementary_exec_recovery_cannot_import_generic_runtime_and_sandbox(
         missing_packages=["ezdxf"],
         extensions=[".ifc", ".dxf"],
     )
-    assert "[API-QUICKREF ifcopenshell (0.8.4)]" in ifc_ref
-    assert "system.assign_system" in ifc_ref
-    assert "IfcDistributionSystem.PredefinedType" in ifc_ref
+    # Evolution #7: bloated Turn-0 ifcopenshell quickrefs removed; reactive hints stay in exec_recovery.py.
+    assert "[API-QUICKREF ifcopenshell" not in ifc_ref
     assert "[API-QUICKREF ezdxf]" not in ifc_ref
 
 

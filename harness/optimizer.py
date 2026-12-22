@@ -71,6 +71,8 @@ class OptimizationResult:
     steps: list[OptimizationStep] = field(default_factory=list)
     rollbacks_count: int = 0
     used_scipy: bool = False
+    lexicographic_phase: str = "optimize"
+    lock_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +87,8 @@ class OptimizationResult:
             "steps": [s.to_dict() for s in self.steps],
             "rollbacks_count": self.rollbacks_count,
             "used_scipy": self.used_scipy,
+            "lexicographic_phase": self.lexicographic_phase,
+            "lock_reason": self.lock_reason,
         }
 
 
@@ -226,6 +230,8 @@ class ObjectiveOptimizer:
                 checkpoint_path=None,
                 steps=[],
                 rollbacks_count=0,
+                lexicographic_phase="feasibility_locked",
+                lock_reason="Two-phase lexicographic lock: satisfy G=1 hard feasibility before optimizing O'.",
             )
 
         ckpt = str(
@@ -311,6 +317,8 @@ class ObjectiveOptimizer:
                 checkpoint_path=None,
                 steps=[],
                 rollbacks_count=0,
+                lexicographic_phase="feasibility_locked",
+                lock_reason="Two-phase lexicographic lock: satisfy G=1 hard feasibility before optimizing O'.",
             )
 
         ckpt: str | None = str(

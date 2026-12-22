@@ -97,15 +97,9 @@ def test_turn0_api_reminders_ifcopenshell_system_and_predefined_type() -> None:
         installed_packages={"ifcopenshell": "0.8.4"},
         extensions=[".ifc", ".py"],
     )
-    assert "[API-QUICKREF ifcopenshell (0.8.4)]" in quickref
-    assert "system.assign_system" in quickref
-    assert "products=[elem]" in quickref
-    assert "system=sys_obj" in quickref
-    assert "NOT `relating_system=`" in quickref
-    assert "IfcDistributionSystem.PredefinedType" in quickref
-    for tok in ("CHILLEDWATER", "ELECTRICAL", "DATA", "VENTILATION", "NOTDEFINED"):
-        assert tok in quickref
-    assert 'NOT `"POWER"`' in quickref
+    # Evolution #7: bloated Turn-0 ifcopenshell quickrefs removed from Turn-0 prompt;
+    # reactive micro-hints live in harness/exec_recovery.py only.
+    assert "[API-QUICKREF ifcopenshell" not in quickref
 
 
 # ---------------------------------------------------------------------------

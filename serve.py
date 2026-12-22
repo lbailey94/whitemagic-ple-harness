@@ -93,6 +93,11 @@ from harness.deliverables import (
     format_turn0_api_reminders,
     is_deliverable_path,
 )
+from harness.cgr_oracle import (
+    check_ifc_aabbs,
+    check_workbook_argmax,
+    format_cgr_counterexample,
+)
 from harness.exec_recovery import diagnose_exec_error
 from harness.optimizer import ObjectiveOptimizer
 from harness.planner import EngineeringPlanner, build_remote_index_command
@@ -1023,6 +1028,11 @@ class Agent:
         self._verified_g1_achieved = False
         self._g1_snapshot_stale = False
         self._checkpoint_deliverable_hashes: dict[str, str] = {}
+        self._no_empty_tool_window = max(0, int(os.environ.get("WM_NO_EMPTY_TOOL_WINDOW", "35")))
+        self._no_empty_tool_retries = 0
+        self._last_cgr_counterexample: str | None = None
+        self.visual_last_sanity_cap = max(0, int(os.environ.get("WM_VISUAL_LAST_SANITY_CAP", "2")))
+        self._visual_last_sanity_calls = 0
         self.project_roots: list[str] = extract_project_roots(
             self.session.instruction, self.session.workdir
         )
@@ -2127,6 +2137,28 @@ class Agent:
                                 nudges = 0
                                 continue
 
+                            no_empty_start = max(1, self.max_turns - self._no_empty_tool_window)
+                            if (
+                                self._no_empty_tool_window > 0
+                                and self.turn_counter >= no_empty_start
+                                and not self._verified_g1_achieved
+                                and self._no_empty_tool_retries < 4
+                                and (self._last_cgr_counterexample is not None or self.max_turns >= 40)
+                            ):
+                                self._no_empty_tool_retries += 1
+                                nudges = 0
+                                cgr_hint = (
+                                    f"\n{self._last_cgr_counterexample}"
+                                    if self._last_cgr_counterexample
+                                    else "\nRun a deterministic bash self-check or call verify_and_checkpoint() to localize remaining G=0 failures."
+                                )
+                                self._append_user_steering(
+                                    f"[NO-EMPTY-TOOL-GUARD] Turn {self.turn_counter}/{self.max_turns}: "
+                                    f"empty-tool prose turn rejected while G=0 (retry {self._no_empty_tool_retries}/4)."
+                                    f"{cgr_hint}"
+                                )
+                                continue
+
                         if self._dirty_py_deliverables:
                             await self._smoke_check_dirty_py(rollback_on_fail=True)
                         await self._emit_receipt()
@@ -2803,6 +2835,11 @@ class Agent:
             cap_reason = (
                 f"turn_lock: turn {self.turn_counter} >= 60 with no non-stub or verified deliverable yet"
             )
+        elif self._verified_g1_achieved and self._visual_last_sanity_calls >= self.visual_last_sanity_cap:
+            cap_reason = (
+                f"visual_last_cap: symbolic feasibility passed; "
+                f"{self._visual_last_sanity_calls}/{self.visual_last_sanity_cap} final sanity view_image check(s) used"
+            )
         elif self._view_image_calls >= self.max_view_image_calls:
             cap_reason = (
                 f"total_cap: {self._view_image_calls}/{self.max_view_image_calls} view_image calls used"
@@ -2846,6 +2883,8 @@ class Agent:
             page=rendered_page,
         )
         self._view_image_calls += 1
+        if self._verified_g1_achieved:
+            self._visual_last_sanity_calls += 1
         self._view_image_seen[view_key] = seen_count + 1
         return json.dumps({
             "ok": True,
@@ -3530,6 +3569,7 @@ class Agent:
                 f"G=1 persisted s={ver.score_breakdown.s} p={ver.score_breakdown.p} O'={ver.score_breakdown.O_prime}",
                 turn=self.turn_counter,
             )
+            self._last_cgr_counterexample = None
             resp_payload: dict[str, Any] = {
                 "G": 1,
                 "score_breakdown": ver.score_breakdown.to_dict(),
@@ -3552,6 +3592,31 @@ class Agent:
         if self.g1_container_snapshot:
             restored = await self._restore_container_g1()
             self._g1_snapshot_stale = False
+        cgr_ifc = None
+        cgr_argmax = None
+        for target in check_targets:
+            tp = Path(target)
+            if not tp.exists():
+                continue
+            low = tp.name.lower()
+            if low.endswith(".ifc") and cgr_ifc is None:
+                rep = check_ifc_aabbs(tp, tol_mm=2.0, top_k=5)
+                if not rep.ok:
+                    cgr_ifc = rep
+            elif low.endswith((".xlsx", ".xlsm", ".zip")) and cgr_argmax is None:
+                rep_a = check_workbook_argmax(tp)
+                if not rep_a.ok:
+                    cgr_argmax = rep_a
+        if (cgr_ifc is not None) or (cgr_argmax is not None):
+            self._last_cgr_counterexample = format_cgr_counterexample(
+                ifc_report=cgr_ifc,
+                argmax_report=cgr_argmax,
+            )
+        elif ver.repair_directives or file_errors:
+            self._last_cgr_counterexample = (
+                "[CGR-ORACLE] Last G=0 failure: "
+                + "; ".join((ver.repair_directives or file_errors)[:4])[:800]
+            )
         self.waterfall.add_lesson(
             f"gate_fail_{self.turn_counter}",
             "; ".join(ver.repair_directives or file_errors)[:400],
@@ -3564,6 +3629,8 @@ class Agent:
             "file_errors": file_errors,
             "rolled_back_files": restored,
         }
+        if self._last_cgr_counterexample:
+            fail_payload["cgr_counterexample"] = self._last_cgr_counterexample
         if ver_dict.get("domain_verification"):
             fail_payload["domain_verification"] = ver_dict["domain_verification"]
         if warnings_list:
@@ -3602,6 +3669,9 @@ class Agent:
             await self._snapshot_container_files(deliverable_files)
         return json.dumps({
             "baseline_g_feasible": res.baseline_g_feasible,
+            "lexicographic_phase": res.lexicographic_phase,
+            "lock_reason": res.lock_reason,
+            "cgr_counterexample": self._last_cgr_counterexample if not res.baseline_g_feasible else None,
             "initial_score": res.initial_score.to_dict(),
             "best_score": res.best_score.to_dict(),
             "rollbacks_count": res.rollbacks_count,
