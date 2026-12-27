@@ -10,6 +10,7 @@ from harness.domain_verifiers.verifier_data_hall_mep_routing import (
     check_chw_pipe_velocity,
     check_datahall_cooling_airflow,
     check_ifc_mep_z_clearances,
+    check_routed_ifc_text,
     check_service_clearance,
     check_voltage_drop_3ph,
     verify_deliverables,
@@ -662,5 +663,200 @@ def test_ifc_3d_gate25_tray_stack_headroom_and_busway_trunking():
     assert violations[("CHW-ENTRY", "CT-ENTRY")] == pytest.approx(185.85, abs=0.1)
     assert violations[("CHW-SPINE-S2", "BW-HDR-AB")] == pytest.approx(175.85, abs=0.1)
     assert violations[("CT-TOUCH", "BW-TOUCH")] == pytest.approx(0.0, abs=0.1)
+
+
+def test_routed_ifc_repair_directives_delta_and_no_coordinate_leak(tmp_path):
+    ifc_text = (
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#11=IFCCARTESIANPOINT((2000.,0.,0.));\n"
+        "#12=IFCPOLYLINE((#10,#11));\n"
+        "#13=IFCSHAPEREPRESENTATION($,'Body','Curve2D',(#12));\n"
+        "#14=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
+        "#15=IFCLOCALPLACEMENT($,#14);\n"
+        "#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));\n"
+        "#17=IFCPIPESEGMENT('1',$,'CHW-MAIN',$,$,#15,#16,$);\n"
+        "#20=IFCCARTESIANPOINT((2050.,0.,0.));\n"
+        "#21=IFCAXIS2PLACEMENT3D(#20,$,$);\n"
+        "#22=IFCLOCALPLACEMENT($,#21);\n"
+        "#23=IFCFLOWTERMINAL('t1',$,'PDU-NEAR',$,$,#22,$,$);\n"
+        "#30=IFCCARTESIANPOINT((5000.,1000.,500.));\n"
+        "#31=IFCAXIS2PLACEMENT3D(#30,$,$);\n"
+        "#32=IFCLOCALPLACEMENT($,#31);\n"
+        "#33=IFCFLOWTERMINAL('t2',$,'CRAH-FAR',$,$,#32,$,$);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    # Note: PDU-NEAR is 50 mm away (<= 1500 mm proximity), so wait:
+    # check_routed_ifc_text considers <= _PROXIMITY_MM (1500 mm) as reached!
+    # To test dist_mm <= 100.0 unreached in verify_deliverables, test check_routed_ifc_text
+    # directly when a consumer is > 1500 mm OR verify that > 1500 mm gets proximity gap
+    # and check <= 100.0 logic via a synthetic CheckResult or custom consumer > 1500?
+    # Wait: _PROXIMITY_MM is 1500 mm, so let's verify CRAH-FAR (dx=3000, dy=1000, dz=500, dist=3201.56)
+    res = check_routed_ifc_text(ifc_text)
+    assert res.passed is False
+    assert res.measured["unreached_consumers"] == ["CRAH-FAR"]
+    details = res.measured["unreached_details"]
+    assert len(details) == 1
+    assert details[0]["label"] == "CRAH-FAR"
+    assert details[0]["dx_mm"] == pytest.approx(3000.0)
+    assert details[0]["dy_mm"] == pytest.approx(1000.0)
+    assert details[0]["dz_mm"] == pytest.approx(500.0)
+    assert details[0]["dist_mm"] == pytest.approx(3201.56, abs=0.05)
+    assert "coordinate" not in res.message.lower()
+
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "solution.py").write_text(
+        "def route():\n    return {'segments': 1}\n", encoding="utf-8"
+    )
+    (out_dir / "hall.ifc").write_text(ifc_text, encoding="utf-8")
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    assert "coordinate" not in "\n".join(report["blocking_errors"]).lower()
+    directives = "\n".join(report["repair_directives"])
+    assert "CRAH-FAR" in directives
+    assert "dx_mm=3000.00" in directives
+    assert "dy_mm=1000.00" in directives
+    assert "dz_mm=500.00" in directives
+    assert "dist_mm=3201.56" in directives
+    assert "coordinate" not in directives.lower()
+
+
+def test_hard_clash_escape_vectors_filtered_by_clear_height_and_stack_headroom(tmp_path):
+    ifc = _MiniIfc4Builder()
+    # Two clashing segments right above 2600 mm clear height:
+    # A: x=[0, 1000], y=[5000, 5200], z=[2610, 2710]
+    # B: x=[950, 1150], y=[5140, 5600], z=[2610, 2710] -> ox=50, oy=60, oz=100
+    # -Z shift (2610 - 102 = 2508 < 2600) is filtered by clear height.
+    # +Z shift (oz+2 = 102 -> gap 2 < 300; oz+300 = 400 -> z_max 3110) is blocked by blocker C at z=[2950, 3050].
+    # So only +/-X (52 mm) and +/-Y (62 mm) survive, with +/-X ranked top at 52.0 mm!
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-A", 500.0, 5100.0, 2610.0, 1000.0, 200.0, 100.0
+    )
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-B", 1050.0, 5370.0, 2610.0, 200.0, 460.0, 100.0
+    )
+    ifc.add_rect_segment(
+        "IFCPIPESEGMENT", "CHW-OVER", 800.0, 5200.0, 3050.0, 1200.0, 600.0, 100.0
+    )
+
+    results = check_ifc_mep_z_clearances(ifc.build())
+    clash_res = next(r for r in results if r.name == "ifc_hard_clash_check")
+    assert clash_res.passed is False
+    clash = clash_res.measured["clashes"][0]
+    assert clash["min_escape_axis"] in {"-X", "+X"}
+    evs = clash["escape_vectors"]
+    assert evs, "Expected valid X/Y escape vectors"
+    assert evs[0]["shift_mm"] == pytest.approx(52.0)
+    assert all(ev["direction"] != "-Z" for ev in evs)
+    assert all(ev["direction"] != "+Z" for ev in evs)
+
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "solution.py").write_text(
+        "def route():\n    return {'segments': 3}\n", encoding="utf-8"
+    )
+    (out_dir / "hall.ifc").write_text(ifc.build(), encoding="utf-8")
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    directives = "\n".join(report["repair_directives"])
+    assert "min_escape_axis" in directives
+    assert "52.00 mm" in directives
+
+
+def test_clear_height_and_tray_stack_repair_directives(tmp_path):
+    ifc = _MiniIfc4Builder()
+    # Proxy containment panel + protected sprinkler at 1890 mm -> raise_z_mm = 710.0 + convert_to_IfcCovering
+    ifc.add_rect_segment(
+        "IFCBUILDINGELEMENTPROXY",
+        "CAC-BC-Roof-W",
+        5900.0,
+        7200.0,
+        2000.0,
+        8200.0,
+        1400.0,
+        55.5,
+        object_type="'ContainmentRoof'",
+        predefined_type=".USERDEFINED.",
+    )
+    ifc.add_cyl_element(
+        "IFCFIRESUPPRESSIONTERMINAL", "SPK-BC-1", 2292.0, 7200.0, 1890.0, 25.0, 25.0, "Z"
+    )
+    # Tray stack violation: CT-1 z=[2610, 2737], CHW-1 z=[2915.85, 3084.15] -> gap=178.85, raise_upper_z_mm=121.2
+    ifc.add_rect_segment(
+        "IFCCABLECARRIERSEGMENT", "CT-AISLE-EF", 9300.0, 15660.0, 2610.0, 16600.0, 683.0, 127.0
+    )
+    ifc.add_cyl_element(
+        "IFCPIPESEGMENT", "CHW-AISLE-EF", 1000.0, 15300.0, 3000.0, 84.15, 16800.0, "X"
+    )
+
+    results = check_ifc_mep_z_clearances(ifc.build())
+    clear_res = next(r for r in results if r.name == "ifc_clear_height_check")
+    assert clear_res.passed is False
+    clear_v = clear_res.measured["violations"][0]
+    assert clear_v["raise_z_mm"] == pytest.approx(710.0)
+    assert clear_v["proxy_panel"] == "CAC-BC-Roof-W"
+
+    stack_res = next(r for r in results if r.name == "ifc_tray_stack_headroom_check")
+    assert stack_res.passed is False
+    stack_v = stack_res.measured["violations"][0]
+    assert stack_v["lower_z_max_mm"] == pytest.approx(2737.0)
+    assert stack_v["upper_z_min_mm"] == pytest.approx(2915.85)
+    assert stack_v["raise_upper_z_mm"] == pytest.approx(121.2)
+
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "solution.py").write_text(
+        "def route():\n    return {'segments': 3}\n", encoding="utf-8"
+    )
+    (out_dir / "hall.ifc").write_text(ifc.build(), encoding="utf-8")
+    report = verify_deliverables(tmp_path)
+    assert report["passed"] is False
+    directives = "\n".join(report["repair_directives"])
+    assert "convert_to_IfcCovering(PredefinedType='CLADDING')" in directives
+    assert "CAC-BC-Roof-W" in directives
+    assert "raise_z_mm=710.0" in directives
+    assert "raise_upper_z_mm=121.2" in directives
+    assert "[2737.00, 2915.85]" in directives
+
+
+def test_solution_assign_system_relating_system_ast_guard(tmp_path):
+    out_dir = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+    out_dir.mkdir(parents=True)
+    sol = out_dir / "solution.py"
+
+    sol.write_text(
+        "import ifcopenshell.api\n"
+        "def route(model, prod, sys_ent):\n"
+        "    ifcopenshell.api.run('system.assign_system', model, products=[prod], relating_system=sys_ent)\n"
+        "    return 1\n",
+        encoding="utf-8",
+    )
+    bad_report = verify_deliverables(tmp_path)
+    assert bad_report["passed"] is False
+    ast_check = next(
+        c for c in bad_report["checks"] if c["name"] == "solution_assign_system_kwarg"
+    )
+    assert ast_check["passed"] is False
+    assert ast_check["severity"] == "fatal"
+    assert any("relating_system" in err for err in bad_report["blocking_errors"])
+    assert any(
+        "Replace relating_system=... with system=... in system.assign_system(...) (line 3)"
+        in d
+        for d in bad_report["repair_directives"]
+    )
+
+    sol.write_text(
+        "import ifcopenshell.api\n"
+        "def route(model, prod, sys_ent):\n"
+        "    ifcopenshell.api.run('system.assign_system', model, products=[prod], system=sys_ent)\n"
+        "    return 1\n",
+        encoding="utf-8",
+    )
+    good_report = verify_deliverables(tmp_path)
+    assert good_report["passed"] is True
+    assert good_report["blocking_errors"] == []
+    assert good_report["repair_directives"] == []
+
 
 

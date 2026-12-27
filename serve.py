@@ -3290,7 +3290,15 @@ class Agent:
             return empty
 
     def _domain_error_signature(self, result: dict[str, Any]) -> str:
-        blob = json.dumps(result.get("blocking_errors") or result.get("checks") or ["domain"], sort_keys=True)[:800]
+        payload = {
+            "blocking_errors": result.get("blocking_errors") or result.get("checks") or ["domain"],
+            "repair_directives": [
+                str(item).strip()
+                for item in (result.get("repair_directives") or [])
+                if str(item).strip()
+            ][:8],
+        }
+        blob = json.dumps(payload, sort_keys=True)[:1200]
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:20]
 
     async def _maybe_steer_domain_verifier(self, deliverable_paths: list[str] | None = None) -> bool:
@@ -3306,12 +3314,15 @@ class Agent:
         self._domain_verifier_signatures.add(signature)
         self._domain_verifier_nudges += 1
         errors = [str(item) for item in (result.get("blocking_errors") or ["domain verification failed"])]
-        self._append_user_steering(
-            "[DOMAIN-VERIFIER] Domain checks failed:\n"
-            + "\n".join(f"- {item}" for item in errors[:8])
-            + "\nEnsure every required sheet, constraint register, CAD/DXF drawing, PDF/report, "
+        repair_dirs = [str(item) for item in (result.get("repair_directives") or []) if str(item).strip()]
+        msg = "[DOMAIN-VERIFIER] Domain checks failed:\n" + "\n".join(f"- {item}" for item in errors[:8])
+        if repair_dirs:
+            msg += "\nRepair vectors:\n" + "\n".join(f"- {d}" for d in repair_dirs[:8])
+        msg += (
+            "\nEnsure every required sheet, constraint register, CAD/DXF drawing, PDF/report, "
             "and finite engineering calculation is fully populated before finalizing."
         )
+        self._append_user_steering(msg)
         return True
 
     async def verify_and_checkpoint(

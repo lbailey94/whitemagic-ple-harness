@@ -1401,6 +1401,7 @@ class EngineeringVerifier:
                 "score_estimate": 0.0,
                 "checks": [],
                 "blocking_errors": [],
+                "repair_directives": [],
                 "governing_standards": [],
             }
         root_path = Path(root_dir)
@@ -1408,6 +1409,10 @@ class EngineeringVerifier:
         payload: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
         res = normalize_domain_result(payload, task_id=entry.task_id, entry=entry)
         repair_directives: list[str] = []
+        for d in res.get("repair_directives") or []:
+            text = str(d).strip()
+            if text and text not in repair_directives:
+                repair_directives.append(text)
 
         # P0-3: Constraint register completeness floor
         reg_ok, reg_errors, reg_dirs = self.check_register_completeness(res, root_dir=root_path)
@@ -1417,8 +1422,9 @@ class EngineeringVerifier:
                 if err not in res["blocking_errors"]:
                     res["blocking_errors"].append(err)
             for d in reg_dirs:
-                if d not in repair_directives:
-                    repair_directives.append(d)
+                text = str(d).strip()
+                if text and text not in repair_directives:
+                    repair_directives.append(text)
 
         # P1-2: checks-judge automatic unit consistency & multi-package manifest checks
         if entry.grading == "checks-judge" or entry.task_id in (
@@ -1439,8 +1445,9 @@ class EngineeringVerifier:
                     if err not in res["blocking_errors"]:
                         res["blocking_errors"].append(err)
                 for d in judge_dirs:
-                    if d not in repair_directives:
-                        repair_directives.append(d)
+                    text = str(d).strip()
+                    if text and text not in repair_directives:
+                        repair_directives.append(text)
 
         if repair_directives:
             res["repair_directives"] = repair_directives

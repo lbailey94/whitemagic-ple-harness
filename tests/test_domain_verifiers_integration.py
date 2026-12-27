@@ -18,6 +18,7 @@ from harness.domain_verifiers import (
     list_domain_verifiers,
     load_domain_verifiers,
     match_domain_verifiers,
+    normalize_domain_result,
 )
 from harness.verifier import EngineeringVerifier
 from tests.test_protocol import _text_turn
@@ -212,8 +213,60 @@ def test_verify_domain_matched_dict_dataclass_and_unmatched(tmp_path: Path, monk
         "score_estimate": 0.0,
         "checks": [],
         "blocking_errors": [],
+        "repair_directives": [],
         "governing_standards": [],
     }
+
+
+def test_normalize_and_verify_domain_preserve_repair_directives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    norm = normalize_domain_result(
+        {
+            "passed": False,
+            "score_estimate": 0.5,
+            "checks": [],
+            "blocking_errors": ["bad calc"],
+            "repair_directives": ["Fix A", "  ", "Fix B"],
+        },
+        task_id="synth-task",
+    )
+    assert norm["repair_directives"] == ["Fix A", "Fix B"]
+
+    pkg = _write_synthetic_package(tmp_path)
+    (pkg / "verifier_gamma.py").write_text(
+        '''
+TASK_SPEC = {
+    "id": "gamma-directives",
+    "title": "Directive preservation check",
+    "domain": "structural",
+    "grading": "checks",
+    "deliverables": ["output/sub.zip"],
+    "governing_standards": ["ASCE 7-22"],
+}
+
+def verify_deliverables(root_dir, final_message=""):
+    return {
+        "passed": False,
+        "score_estimate": 0.25,
+        "checks": [{"name": "chord", "passed": False, "detail": "out of band"}],
+        "blocking_errors": ["chord_error"],
+        "repair_directives": ["  Set chord_force_kip in band  ", "Set chord_force_kip in band", ""],
+    }
+''',
+        encoding="utf-8",
+    )
+    registry = load_domain_verifiers(pkg)
+    monkeypatch.setattr(domain_verifiers, "load_domain_verifiers", lambda *args, **kwargs: registry)
+
+    verifier = EngineeringVerifier()
+    root = tmp_path / "ws_gamma"
+    root.mkdir()
+    res = verifier.verify_domain(root, task_id="gamma-directives")
+    assert res["matched"] is True
+    assert res["passed"] is False
+    assert res["repair_directives"] == ["Set chord_force_kip in band"]
 
 
 @pytest.mark.asyncio

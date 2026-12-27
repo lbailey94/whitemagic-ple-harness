@@ -332,3 +332,43 @@ async def test_verify_and_checkpoint_file_errors_resets_g1_and_preserves_prior_s
     assert agent.last_verification["passed"] is False
     # Prior v1 snapshot must NOT be overwritten by failing v2; rollback restores v1
     assert report_path.read_text(encoding="utf-8") == v1_text
+
+
+@pytest.mark.asyncio
+async def test_maybe_steer_domain_verifier_injects_repair_vectors_and_hashes_directives(
+    tmp_path: Path,
+) -> None:
+    workdir = tmp_path / "ws_steer_vec"
+    (workdir / "output").mkdir(parents=True)
+    session = _make_session(workdir, "Produce output/report.json and verify it.")
+    agent = serve.Agent(
+        session,
+        client=object(),
+        model_name="gemini-4-hydrogen",
+        state_dir=tmp_path / "st_steer_vec",
+        max_turns=100,
+    )
+
+    state = {"dirs": ["Split Zone Z1 around RO-1", "Set S07 chord in [15.0, 22.0] kip"]}
+    agent.verifier.verify_domain = lambda *_a, **_kw: {  # type: ignore[method-assign]
+        "matched": True,
+        "passed": False,
+        "blocking_errors": ["zones_geometry_coverage_error"],
+        "repair_directives": list(state["dirs"]),
+    }
+
+    assert await agent._maybe_steer_domain_verifier() is True
+    msg1 = str(agent.messages[-1]["content"])
+    assert "[DOMAIN-VERIFIER]" in msg1
+    assert "Repair vectors:" in msg1
+    assert "- Split Zone Z1 around RO-1" in msg1
+    assert "- Set S07 chord in [15.0, 22.0] kip" in msg1
+
+    # Identical blocking_errors + repair_directives is deduplicated
+    assert await agent._maybe_steer_domain_verifier() is False
+
+    # Updated repair_directives yields a distinct signature and steers again
+    state["dirs"] = ["Add filler [0,18]x[0,24]"]
+    assert await agent._maybe_steer_domain_verifier() is True
+    msg2 = str(agent.messages[-1]["content"])
+    assert "- Add filler [0,18]x[0,24]" in msg2

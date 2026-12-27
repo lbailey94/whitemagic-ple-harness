@@ -1003,15 +1003,22 @@ def _fpx_gross_shortfall_ratio(
     return 1.0, None
 
 
-def _calc_summary_dcr_checks(
+_MODE_CANDIDATE_SCENARIOS: dict[str, str] = {
+    "gravity": "S01..S04",
+    "shear": "S05..S08, S10",
+    "uplift": "S09",
+}
+
+
+def _calc_summary_dcr_checks_detailed(
     deck_sheets: dict[str, list[list[Any]]],
     reachable_grav_by_zone: dict[str, float] | None = None,
     fpx_ratio: float = 1.0,
-) -> tuple[list[CheckResult], list[str]]:
-    """Verify CalcSummary zone DCRs <= 1.0 and governing_scenario matches max mode DCR."""
+) -> tuple[list[CheckResult], list[str], list[str]]:
+    """Verify CalcSummary zone DCRs <= 1.0, governing_scenario matches max mode DCR, and emit directives."""
     rows = deck_sheets.get("CalcSummary")
     if not rows or len(rows) < 2:
-        return [], []
+        return [], [], []
     headers = [_norm_header(h) for h in rows[0]]
     col_idx = {h: i for i, h in enumerate(headers) if h}
     zone_col = col_idx.get("zone_id", col_idx.get("zone"))
@@ -1026,10 +1033,11 @@ def _calc_summary_dcr_checks(
         if d_key in col_idx and c_key in col_idx:
             mode_cols.append((mode, col_idx[d_key], col_idx[c_key]))
     if not mode_cols:
-        return [], []
+        return [], [], []
 
     overstress_hits: list[str] = []
     gov_hits: list[str] = []
+    directives: list[str] = []
     for r_idx, row in enumerate(rows[1:], start=2):
         if all(c is None or str(c).strip() == "" for c in row):
             continue
@@ -1048,6 +1056,10 @@ def _calc_summary_dcr_checks(
             if c_val <= 0.0:
                 if d_val > 0.0:
                     overstress_hits.append(f"{zone_label} {mode} capacity={c_val:g} <= 0 with demand={d_val:g}")
+                    directives.append(
+                        f"Zone {zone_label} {mode}: capacity={c_val:g} <= 0 with demand={d_val:g}; "
+                        f"increase {mode} capacity so min_required_capacity = {d_val:g} (DCR <= 1.0)."
+                    )
                 continue
             dcr = d_val / c_val
             mode_dcrs[mode] = dcr
@@ -1055,6 +1067,10 @@ def _calc_summary_dcr_checks(
             if dcr > 1.0 + 1e-4:
                 overstress_hits.append(
                     f"{zone_label} {mode} DCR={dcr:.3f} > 1.0 (demand={d_val:g}, capacity={c_val:g})"
+                )
+                directives.append(
+                    f"Zone {zone_label} {mode}: DCR={dcr:.3f} > 1.0 (demand={d_val:g}, capacity={c_val:g}); "
+                    f"increase {mode} capacity so min_required_capacity = {d_val:g} (or reduce demand <= {c_val:g})."
                 )
 
         if gov_col is not None and gov_col < len(row) and len(mode_dcrs) >= 2:
@@ -1090,10 +1106,17 @@ def _calc_summary_dcr_checks(
                         or (grav_inflated and best_mode == "shear" and best_dcr >= declared_dcr - 0.02)
                     ):
                         dcr_summary = ", ".join(f"{m}_dcr={v:.3f}" for m, v in sorted(effective_dcrs.items()))
+                        cand_scens = _MODE_CANDIDATE_SCENARIOS.get(best_mode, "")
                         gov_hits.append(
                             f"{zone_label} declares governing_scenario={scen_code} "
                             f"({declared_mode}_dcr={mode_dcrs[declared_mode]:.3f}{reach_note}) "
-                            f"but {best_mode} governs ({dcr_summary})"
+                            f"but recommended_mode={best_mode} governs ({dcr_summary}; candidate scenarios: {cand_scens})"
+                        )
+                        directives.append(
+                            f"Zone {zone_label}: CalcSummary.governing_scenario={scen_code} "
+                            f"({declared_mode}_dcr={declared_dcr:.3f}) mismatches highest mode DCR; "
+                            f"set recommended_mode={best_mode} using candidate scenario code(s) {cand_scens} "
+                            f"(best_dcr={best_dcr:.3f})."
                         )
 
     checks: list[CheckResult] = []
@@ -1129,18 +1152,32 @@ def _calc_summary_dcr_checks(
                 1.0,
                 1.0,
             ))
+    return checks, errors, directives
+
+
+def _calc_summary_dcr_checks(
+    deck_sheets: dict[str, list[list[Any]]],
+    reachable_grav_by_zone: dict[str, float] | None = None,
+    fpx_ratio: float = 1.0,
+) -> tuple[list[CheckResult], list[str]]:
+    """Verify CalcSummary zone DCRs <= 1.0 and governing_scenario matches max mode DCR."""
+    checks, errors, _ = _calc_summary_dcr_checks_detailed(
+        deck_sheets,
+        reachable_grav_by_zone=reachable_grav_by_zone,
+        fpx_ratio=fpx_ratio,
+    )
     return checks, errors
 
 
-def _diaphragm_chord_issues(
+def _diaphragm_chord_issues_detailed(
     deck_sheets: dict[str, list[list[Any]]],
     reg_sheets: dict[str, list[list[Any]]] | None,
     md_text: str | None,
-) -> list[str]:
-    """Check Diaphragm directional L/d chord forces and detect collector-for-chord aliasing."""
+) -> tuple[list[str], list[str]]:
+    """Check Diaphragm directional L/d chord forces, detect collector aliasing, and emit directives."""
     rows = deck_sheets.get("Diaphragm") or []
     if len(rows) < 2:
-        return []
+        return [], []
     headers = [_norm_header(h) for h in rows[0]]
     col_idx = {h: i for i, h in enumerate(headers) if h}
     scen_col = col_idx.get("scenario")
@@ -1148,7 +1185,7 @@ def _diaphragm_chord_issues(
     chord_col = col_idx.get("chord_force_kip")
     coll_col = col_idx.get("collector_force_kip")
     if None in (scen_col, dir_col, chord_col):
-        return []
+        return [], []
 
     basis_map: dict[str, float] = {}
     for row in deck_sheets.get("DesignBasis") or []:
@@ -1179,11 +1216,14 @@ def _diaphragm_chord_issues(
             alias_scens.append(scen)
 
     issues: list[str] = []
+    directives: list[str] = []
     if len(alias_scens) >= 2:
-        issues.append(
+        msg = (
             f"Diaphragm chord_force_kip equals collector_force_kip across scenarios ({', '.join(alias_scens)}); "
             "extract chord forces from the perpendicular boundary chord lines (x=0,Lx for X-load; y=0,Ly for Y-load), not parallel collector lines"
         )
+        issues.append(msg)
+        directives.append(msg)
 
     if footprint is not None and footprint[0] > 0.0 and footprint[1] > 0.0:
         lx, ly = footprint
@@ -1220,6 +1260,11 @@ def _diaphragm_chord_issues(
                     f"{scen} ({dirn}, L/d={span_ft:g}/{depth_ft:g}): reported chord_force_kip={chord:.2f} kip "
                     f"is inconsistent with directional diaphragm beam estimate {t_beam:.2f} kip"
                 )
+                directives.append(
+                    f"Diaphragm ({scen}, {dirn}): t_beam = {force:g} * {span_ft:g} / (8 * {depth_ft:g}) = {t_beam:.2f} kip; "
+                    f"set chord_force_kip in acceptable band [{0.68 * t_beam:.2f}, {1.20 * t_beam:.2f}] kip "
+                    f"(reported {chord:.2f} kip)."
+                )
 
         aspect_ratio = lx / ly
         if abs(aspect_ratio - 1.0) >= 0.15:
@@ -1231,11 +1276,23 @@ def _diaphragm_chord_issues(
                         norm_ratio = (ty / fy) / (tx / fx)
                         expected_ld2 = aspect_ratio ** 2
                         if (aspect_ratio > 1.15 and norm_ratio < 1.0) or (aspect_ratio < 0.85 and norm_ratio > 1.0):
-                            issues.append(
+                            inv_msg = (
                                 f"{sx}/{sy} directional L/d inversion: normalized Y/X chord ratio is {norm_ratio:.2f} "
                                 f"whereas footprint {lx:g}x{ly:g} ft implies ~{expected_ld2:.2f}"
                             )
-    return issues[:6]
+                            issues.append(inv_msg)
+                            directives.append(inv_msg)
+    return issues[:6], directives
+
+
+def _diaphragm_chord_issues(
+    deck_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]] | None,
+    md_text: str | None,
+) -> list[str]:
+    """Check Diaphragm directional L/d chord forces and detect collector-for-chord aliasing."""
+    issues, _ = _diaphragm_chord_issues_detailed(deck_sheets, reg_sheets, md_text)
+    return issues
 
 
 def _cost_bound_margin_check(
@@ -1388,13 +1445,14 @@ def _cost_bound_margin_check(
     )
 
 
-def _net_uplift_convention_issues(
+def _net_uplift_convention_issues_detailed(
     deck_sheets: dict[str, list[list[Any]]],
     md_text: str | None,
     reg_sheets: dict[str, list[list[Any]]] | None = None,
-) -> list[str]:
-    """Detect gross-uplift-as-demand, per-gage counterweight omission, and capacity anti-patterns."""
+) -> tuple[list[str], list[str]]:
+    """Detect gross-uplift-as-demand, per-gage counterweight omission, and capacity anti-patterns with repair directives."""
     issues: list[str] = []
+    directives: list[str] = []
     zone_uplifts: list[tuple[str, float]] = []
     calc_rows = deck_sheets.get("CalcSummary") or []
     if len(calc_rows) >= 2:
@@ -1420,7 +1478,12 @@ def _net_uplift_convention_issues(
 
     uplift_demands = [val for _, val in zone_uplifts]
     if not md_text and not reg_sheets:
-        return issues
+        if issues:
+            directives.append(
+                "Compute per-zone net_uplift_psf = max(0, gross_uplift_psf - 0.6*(deck_sw_psf + roofing_dl_psf)) "
+                "and report it in CalcSummary.uplift_demand_psf."
+            )
+        return issues, directives
 
     sentences = re.split(r"\n|(?<!\d)\.(?!\d)\s+", md_text or "")
     gross_vals: set[float] = set()
@@ -1428,6 +1491,8 @@ def _net_uplift_convention_issues(
     net_vals: set[float] = set()
     has_positive_dead = False
     qh_val: float | None = None
+    roofing_dl: float | None = None
+    default_sw: float | None = None
 
     basis_rows = deck_sheets.get("DesignBasis") or []
     for row in basis_rows:
@@ -1439,6 +1504,10 @@ def _net_uplift_convention_issues(
                     has_positive_dead = True
                 if key_u in ("QH_PSF", "QH") and d_val > 0.0:
                     qh_val = d_val
+                if key_u in ("ROOFING_DL_PSF", "ROOFING_DL", "MEMBRANE_DL_PSF") and d_val >= 0.0:
+                    roofing_dl = d_val
+                if key_u in ("DECK_SW_PSF", "DECK_SW") and d_val > 0.0:
+                    default_sw = d_val
 
     if qh_val is None and md_text:
         m_qh = re.search(r"(?i)\bq_?h\s*(?:=|:|is)?\s*(\d+(?:\.\d+)?)\s*psf\b", md_text)
@@ -1513,8 +1582,11 @@ def _net_uplift_convention_issues(
             if float(m_d.group(1)) > 0.0:
                 has_positive_dead = True
         for m_r in roof_dl_re.finditer(sent):
-            if float(m_r.group(1)) > 0.0:
+            r_val = float(m_r.group(1))
+            if r_val > 0.0:
                 has_positive_dead = True
+                if roofing_dl is None:
+                    roofing_dl = r_val
 
         m_gcp = gcp_hdr_re.search(sent)
         if m_gcp:
@@ -1547,6 +1619,10 @@ def _net_uplift_convention_issues(
                             )
                             cap_anti_flagged = True
                             break
+                if roofing_dl is None:
+                    m_r = roof_dl_re.search(txt)
+                    if m_r and float(m_r.group(1)) > 0.0:
+                        roofing_dl = float(m_r.group(1))
                 if re.search(r"(?i)(?:dead\s+load\s+factor|roofing\s+membrane|collateral\s+dead)", txt):
                     if re.search(r"\b(?:0\.[69]|[1-9]\d*(?:\.\d+)?\s*psf)\b", txt):
                         has_positive_dead = True
@@ -1608,6 +1684,46 @@ def _net_uplift_convention_issues(
                 )
                 reported_dup_pairs = True
                 break
+
+    if issues:
+        dl_expr = f"{roofing_dl:g}" if roofing_dl is not None else "roofing_dl_psf"
+        if zone_uplifts:
+            for zid, u_val in zone_uplifts:
+                gages = sorted(zone_gages.get(zid, set()))
+                gage_val = gages[0] if gages else None
+                gage_tag = f"{gage_val} ga" if gage_val is not None else "deck"
+                sw_val = gage_sw.get(gage_val) if gage_val is not None else default_sw
+                if sw_val is None and default_sw is not None:
+                    sw_val = default_sw
+                sw_expr = f"{sw_val:g}" if sw_val is not None else "deck_sw_psf"
+                gross_match = next((rv for rv in sorted(raw_cc_vals) if abs(u_val - rv) <= 0.25), None)
+                g_expr = f"{gross_match:g}" if gross_match is not None else "gross_uplift_psf"
+                if gross_match is not None and sw_val is not None and roofing_dl is not None:
+                    net_val = max(0.0, gross_match - 0.6 * (sw_val + roofing_dl))
+                    formula = f"net_uplift_psf = max(0, {g_expr} - 0.6*({sw_expr} + {dl_expr})) = {net_val:.2f} psf"
+                else:
+                    formula = f"net_uplift_psf = max(0, {g_expr} - 0.6*({sw_expr} + {dl_expr}))"
+                directives.append(
+                    f"Zone {zid} ({gage_tag}): apply {formula} "
+                    "(net_uplift_psf = max(0, gross_uplift_psf - 0.6*(deck_sw_psf + roofing_dl_psf))) "
+                    "and report net uplift in CalcSummary.uplift_demand_psf."
+                )
+        else:
+            raw_hint = f" (extracted gross C&C values: {', '.join(f'{rv:g}' for rv in sorted(raw_cc_vals)[:4])} psf)" if raw_cc_vals else ""
+            directives.append(
+                f"Apply net_uplift_psf = max(0, gross_uplift_psf - 0.6*(deck_sw_psf + {dl_expr})) per zone/gage{raw_hint} "
+                "and report net uplift in CalcSummary.uplift_demand_psf."
+            )
+    return issues, directives
+
+
+def _net_uplift_convention_issues(
+    deck_sheets: dict[str, list[list[Any]]],
+    md_text: str | None,
+    reg_sheets: dict[str, list[list[Any]]] | None = None,
+) -> list[str]:
+    """Detect gross-uplift-as-demand, per-gage counterweight omission, and capacity anti-patterns."""
+    issues, _ = _net_uplift_convention_issues_detailed(deck_sheets, md_text, reg_sheets=reg_sheets)
     return issues
 
 
@@ -2066,17 +2182,97 @@ def _dedup_sorted_coords(vals: list[float], tol: float = 1e-6) -> list[float]:
     return out
 
 
-def _zones_geometry_issues(
+def _subtract_openings_from_rect(
+    rect: tuple[float, float, float, float],
+    openings: list[tuple[str, float, float, float, float]],
+) -> tuple[list[tuple[float, float, float, float]], list[str]]:
+    """Split a zone rectangle around all overlapping grid openings into disjoint sub-rectangles."""
+    pieces: list[tuple[float, float, float, float]] = [rect]
+    hit_names: list[str] = []
+    for op_name, ox0, oy0, ox1, oy1 in openings:
+        if (
+            max(rect[0], ox0) >= min(rect[2], ox1) - 1e-6
+            or max(rect[1], oy0) >= min(rect[3], oy1) - 1e-6
+        ):
+            continue
+        if op_name not in hit_names:
+            hit_names.append(op_name)
+        next_pieces: list[tuple[float, float, float, float]] = []
+        for px0, py0, px1, py1 in pieces:
+            ix0, ix1 = max(px0, ox0), min(px1, ox1)
+            iy0, iy1 = max(py0, oy0), min(py1, oy1)
+            if ix0 >= ix1 - 1e-6 or iy0 >= iy1 - 1e-6:
+                next_pieces.append((px0, py0, px1, py1))
+                continue
+            if ox0 > px0 + 1e-6:
+                next_pieces.append((px0, py0, min(px1, ox0), py1))
+            if ox1 < px1 - 1e-6:
+                next_pieces.append((max(px0, ox1), py0, px1, py1))
+            if oy0 > py0 + 1e-6:
+                next_pieces.append((ix0, py0, ix1, min(py1, oy0)))
+            if oy1 < py1 - 1e-6:
+                next_pieces.append((ix0, max(py0, oy1), ix1, py1))
+        pieces = next_pieces
+    pieces.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+    return pieces, hit_names
+
+
+def _decompose_gap_component(
+    comp_cells: set[tuple[int, int]],
+    xs: list[float],
+    ys: list[float],
+) -> list[tuple[float, float, float, float]]:
+    """Decompose a connected component of gap cells into disjoint grid-aligned axis-aligned rectangles."""
+    by_y: dict[int, list[int]] = {}
+    for ix, iy in comp_cells:
+        by_y.setdefault(iy, []).append(ix)
+    runs_by_y: dict[int, list[tuple[int, int]]] = {}
+    for iy, ixs in by_y.items():
+        ixs_sorted = sorted(ixs)
+        runs: list[tuple[int, int]] = []
+        start = prev = ixs_sorted[0]
+        for ix in ixs_sorted[1:]:
+            if ix == prev + 1:
+                prev = ix
+            else:
+                runs.append((start, prev + 1))
+                start = prev = ix
+        runs.append((start, prev + 1))
+        runs_by_y[iy] = runs
+
+    active: dict[tuple[int, int], tuple[int, int]] = {}
+    rects_idx: list[tuple[int, int, int, int]] = []
+    for iy in sorted(runs_by_y):
+        cur_runs = set(runs_by_y[iy])
+        next_active: dict[tuple[int, int], tuple[int, int]] = {}
+        for span, (iy0, iy1) in active.items():
+            if span in cur_runs and iy == iy1:
+                next_active[span] = (iy0, iy + 1)
+                cur_runs.remove(span)
+            else:
+                rects_idx.append((span[0], iy0, span[1], iy1))
+        for span in sorted(cur_runs):
+            next_active[span] = (iy, iy + 1)
+        active = next_active
+    for span, (iy0, iy1) in active.items():
+        rects_idx.append((span[0], iy0, span[1], iy1))
+
+    rects_idx.sort(key=lambda t: (xs[t[0]], ys[t[1]], xs[t[2]], ys[t[3]]))
+    return [(xs[ix0], ys[iy0], xs[ix1], ys[iy1]) for ix0, iy0, ix1, iy1 in rects_idx]
+
+
+def _zones_geometry_issues_detailed(
     deck_sheets: dict[str, list[list[Any]]],
     md_text: str | None,
     reg_sheets: dict[str, list[list[Any]]] | None = None,
-) -> list[str]:
-    """Check Zones rectangle bounds, overlaps, opening conflicts, and uncovered roof gaps."""
+) -> tuple[list[str], list[str]]:
+    """Check Zones rectangle bounds, overlaps, opening conflicts, and uncovered roof gaps with repair vectors."""
     rects, issues = _parse_zone_rects(deck_sheets)
+    directives: list[str] = []
     if not rects and not issues:
-        return []
+        return [], []
     if not rects:
-        return issues
+        return issues, [f"Fix Zones sheet geometry: {msg}" for msg in issues]
 
     footprint, openings = _parse_footprint_and_openings(deck_sheets, md_text, reg_sheets=reg_sheets)
     # Framed openings take out every framing-grid cell they touch (e.g. 6-ft grid).
@@ -2098,7 +2294,7 @@ def _zones_geometry_issues(
         else:
             grid_openings.append((op_name, ox0, oy0, ox1, oy1))
 
-    # Pairwise zone overlap check
+    # Pairwise zone overlap check (no early return so overlaps and gaps report together)
     for i in range(len(rects)):
         a = rects[i]
         for j in range(i + 1, len(rects)):
@@ -2110,21 +2306,50 @@ def _zones_geometry_issues(
                 issues.append(
                     f"Zones R{a['row']} ({a['zone_id']}) and R{b['row']} ({b['zone_id']}) overlap"
                 )
-                if len(issues) >= 5:
-                    return issues
+                directives.append(
+                    f"Eliminate overlap between Zones R{a['row']} ({a['zone_id']}) "
+                    f"[{a['x0']:g},{a['x1']:g}]x[{a['y0']:g},{a['y1']:g}] and R{b['row']} ({b['zone_id']}) "
+                    f"[{b['x0']:g},{b['x1']:g}]x[{b['y0']:g},{b['y1']:g}] so zone rectangles are disjoint."
+                )
 
-    # Zone vs framed opening overlap check
+    # Zone vs framed opening overlap check + exact clipped sub-rectangles outside snapped grid_openings
     for r in rects:
+        r_overlapped = False
         for op_name, ox0, oy0, ox1, oy1 in openings:
             if (
                 max(r["x0"], ox0) < min(r["x1"], ox1) - 1e-6
                 and max(r["y0"], oy0) < min(r["y1"], oy1) - 1e-6
             ):
+                r_overlapped = True
                 issues.append(
                     f"Zones R{r['row']} ({r['zone_id']}) [{r['x0']:g},{r['x1']:g}]x[{r['y0']:g},{r['y1']:g}] overlaps framed opening {op_name} [{ox0:g},{ox1:g}]x[{oy0:g},{oy1:g}]"
                 )
-                if len(issues) >= 5:
-                    return issues
+        if not r_overlapped:
+            for op_name, gx0, gy0, gx1, gy1 in grid_openings:
+                if (
+                    max(r["x0"], gx0) < min(r["x1"], gx1) - 1e-6
+                    and max(r["y0"], gy0) < min(r["y1"], gy1) - 1e-6
+                ):
+                    r_overlapped = True
+                    issues.append(
+                        f"Zones R{r['row']} ({r['zone_id']}) [{r['x0']:g},{r['x1']:g}]x[{r['y0']:g},{r['y1']:g}] overlaps snapped framed opening {op_name} [{gx0:g},{gx1:g}]x[{gy0:g},{gy1:g}]"
+                    )
+        if r_overlapped:
+            clipped, hit_ops = _subtract_openings_from_rect(
+                (r["x0"], r["y0"], r["x1"], r["y1"]),
+                grid_openings,
+            )
+            if clipped:
+                sub_str = ", ".join(f"[{px0:g},{px1:g}]x[{py0:g},{py1:g}]" for px0, py0, px1, py1 in clipped)
+                directives.append(
+                    f"Split Zones R{r['row']} ({r['zone_id']}) [{r['x0']:g},{r['x1']:g}]x[{r['y0']:g},{r['y1']:g}] "
+                    f"around framed opening(s) ({', '.join(hit_ops)}) into clipped non-overlapping sub-rectangles: {sub_str}"
+                )
+            else:
+                directives.append(
+                    f"Remove Zones R{r['row']} ({r['zone_id']}) [{r['x0']:g},{r['x1']:g}]x[{r['y0']:g},{r['y1']:g}] "
+                    f"because it lies entirely inside framed opening(s) ({', '.join(hit_ops)})."
+                )
 
     # Footprint bounds & 2D coordinate-compressed coverage check
     all_xs = [r["x0"] for r in rects] + [r["x1"] for r in rects]
@@ -2135,6 +2360,10 @@ def _zones_geometry_issues(
             if r["x0"] < -1e-6 or r["y0"] < -1e-6 or r["x1"] > fw + 1e-6 or r["y1"] > fd + 1e-6:
                 issues.append(
                     f"Zones R{r['row']} ({r['zone_id']}) extends outside {fw:g}x{fd:g} roof footprint"
+                )
+                directives.append(
+                    f"Clip Zones R{r['row']} ({r['zone_id']}) [{r['x0']:g},{r['x1']:g}]x[{r['y0']:g},{r['y1']:g}] "
+                    f"to roof footprint [0,{fw:g}]x[0,{fd:g}]."
                 )
         all_xs.extend([0.0, fw])
         all_ys.extend([0.0, fd])
@@ -2147,7 +2376,7 @@ def _zones_geometry_issues(
     nx = len(xs) - 1
     ny = len(ys) - 1
     if nx <= 0 or ny <= 0:
-        return issues
+        return issues, directives
 
     gap_grid = [[False] * ny for _ in range(nx)]
     for ix in range(nx):
@@ -2193,9 +2422,10 @@ def _zones_geometry_issues(
                 if exterior[ix][iy]:
                     gap_grid[ix][iy] = False
 
-    # Group uncovered gap cells into connected components for clear diagnostics
+    # Group uncovered gap cells into connected components for clear diagnostics and filler candidates
     visited = [[False] * ny for _ in range(nx)]
     gap_summaries: list[str] = []
+    gap_directives: list[str] = []
     total_gap_sf = 0.0
     for ix in range(nx):
         for iy in range(ny):
@@ -2203,10 +2433,12 @@ def _zones_geometry_issues(
                 continue
             comp_stack = [(ix, iy)]
             visited[ix][iy] = True
+            comp_cells: set[tuple[int, int]] = set()
             gx0, gy0, gx1, gy1 = xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]
             comp_area = 0.0
             while comp_stack:
                 cx_i, cy_i = comp_stack.pop()
+                comp_cells.add((cx_i, cy_i))
                 gx0 = min(gx0, xs[cx_i])
                 gy0 = min(gy0, ys[cy_i])
                 gx1 = max(gx1, xs[cx_i + 1])
@@ -2220,11 +2452,30 @@ def _zones_geometry_issues(
             if comp_area > 1e-3:
                 total_gap_sf += comp_area
                 gap_summaries.append(f"[{gx0:g},{gx1:g}]x[{gy0:g},{gy1:g}] ({comp_area:g} sf)")
+                filler_rects = _decompose_gap_component(comp_cells, xs, ys)
+                filler_str = ", ".join(
+                    f"[{fx0:g},{fx1:g}]x[{fy0:g},{fy1:g}]" for fx0, fy0, fx1, fy1 in filler_rects
+                )
+                gap_directives.append(
+                    f"Add Zones filler rectangle(s) for uncovered roof gap [{gx0:g},{gx1:g}]x[{gy0:g},{gy1:g}] "
+                    f"({comp_area:g} sf): {filler_str}"
+                )
     if total_gap_sf > 1e-2:
         issues.append(
             f"Uncovered roof area totaling {total_gap_sf:g} sf not accounted for by framed openings: "
             + ", ".join(gap_summaries[:4])
         )
+        directives.extend(gap_directives)
+    return issues, directives
+
+
+def _zones_geometry_issues(
+    deck_sheets: dict[str, list[list[Any]]],
+    md_text: str | None,
+    reg_sheets: dict[str, list[list[Any]]] | None = None,
+) -> list[str]:
+    """Check Zones rectangle bounds, overlaps, opening conflicts, and uncovered roof gaps."""
+    issues, _ = _zones_geometry_issues_detailed(deck_sheets, md_text, reg_sheets=reg_sheets)
     return issues
 
 
@@ -2257,18 +2508,18 @@ def _parse_obstruction_bounds(
     return None
 
 
-def _zones_vs_drifts_gravity_analysis(
+def _zones_vs_drifts_gravity_analysis_detailed(
     deck_sheets: dict[str, list[list[Any]]],
     reg_sheets: dict[str, list[list[Any]]],
     md_text: str | None,
-) -> tuple[list[str], dict[str, float]]:
+) -> tuple[list[str], dict[str, float], list[str], list[str]]:
     """Cross-reference Drifts bands, DesignBasis PF_PSF, Zones rects, and CalcSummary gravity_demand/capacity."""
     rects, _ = _parse_zone_rects(deck_sheets)
     drift_rows = deck_sheets.get("Drifts") or []
     calc_rows = deck_sheets.get("CalcSummary") or []
     basis_rows = deck_sheets.get("DesignBasis") or []
     if not rects or len(drift_rows) < 2 or len(calc_rows) < 2 or not basis_rows:
-        return [], {}
+        return [], {}, [], []
 
     basis_map: dict[str, float] = {}
     for row in basis_rows:
@@ -2278,7 +2529,7 @@ def _zones_vs_drifts_gravity_analysis(
                 basis_map[str(row[0]).strip().upper()] = v
     pf_psf = basis_map.get("PF_PSF")
     if pf_psf is None:
-        return [], {}
+        return [], {}, [], []
 
     # Determine collateral dead load and per-gage self-weight
     collateral_dl = basis_map.get("COLLATERAL_DL_PSF") or basis_map.get("DEAD_LOAD_PSF")
@@ -2316,7 +2567,7 @@ def _zones_vs_drifts_gravity_analysis(
     cap_col = c_idx.get("gravity_capacity_psf")
     dem_col = c_idx.get("gravity_demand_psf")
     if cz_col is None or cap_col is None:
-        return [], {}
+        return [], {}, [], []
     calc_by_zone: dict[str, tuple[float, float | None]] = {}
     for row in calc_rows[1:]:
         if cz_col >= len(row) or row[cz_col] in (None, ""):
@@ -2335,7 +2586,7 @@ def _zones_vs_drifts_gravity_analysis(
     bf_col = d_idx.get("band_from_ft")
     bt_col = d_idx.get("band_to_ft")
     if None in (loc_col, face_col, peak_col, bf_col, bt_col):
-        return [], {}
+        return [], {}, [], []
 
     footprint, _ = _parse_footprint_and_openings(deck_sheets, md_text, reg_sheets=reg_sheets)
     max_zx = footprint[0] if footprint else max(r["x1"] for r in rects)
@@ -2345,6 +2596,7 @@ def _zones_vs_drifts_gravity_analysis(
 
     max_surcharge_by_zone: dict[str, float] = {zid: 0.0 for zid in calc_by_zone}
     max_dl_by_zone: dict[str, float] = {}
+    max_sw_by_zone: dict[str, float] = {}
     for r in rects:
         zid = r["zone_id"]
         if zid in calc_by_zone:
@@ -2352,9 +2604,13 @@ def _zones_vs_drifts_gravity_analysis(
             if sw == 0.0 and not gage_sw and "DECK_SW_PSF" not in basis_map:
                 sw = 3.0
             dl = collateral_dl + sw
-            max_dl_by_zone[zid] = max(max_dl_by_zone.get(zid, dl), dl)
+            if zid not in max_dl_by_zone or dl > max_dl_by_zone[zid]:
+                max_dl_by_zone[zid] = dl
+                max_sw_by_zone[zid] = sw
 
     issues: list[str] = []
+    directives: list[str] = []
+    unresolved_drifts_obstructions: list[str] = []
     for row in drift_rows[1:]:
         if any(col >= len(row) for col in (loc_col, face_col, peak_col, bf_col, bt_col)):  # type: ignore[operator]
             continue
@@ -2373,6 +2629,14 @@ def _zones_vs_drifts_gravity_analysis(
             obs_bounds = _parse_obstruction_bounds(md_text, loc)
         else:
             obs_bounds = None
+
+        if loc.upper() != "PARAPET" and obs_bounds is None:
+            if loc not in unresolved_drifts_obstructions:
+                unresolved_drifts_obstructions.append(loc)
+                directives.append(
+                    f"Drifts.location '{loc}' is missing resolved (x0,x1,y0,y1) bounds in design_basis.md; "
+                    "document explicit x=... to ... and y=... to ... (or [x0,x1]x[y0,y1]) coordinates."
+                )
 
         if obs_bounds is not None:
             ox0_b, oy0_b, ox1_b, oy1_b = obs_bounds
@@ -2423,18 +2687,32 @@ def _zones_vs_drifts_gravity_analysis(
             else:
                 t_max = max(0.0, min(1.0, max((oy0 - bt) / denom, (oy1 - bt) / denom)))
             local_surcharge = peak * t_max
-            dl = collateral_dl + (gage_sw.get(r["gage"], default_sw) if r["gage"] is not None else default_sw)
+            sw_local = gage_sw.get(r["gage"], default_sw) if r["gage"] is not None else default_sw
+            dl = collateral_dl + sw_local
             local_demand = pf_psf + dl + local_surcharge
             grav_cap, grav_dem = calc_by_zone[zid]
+            gage_tag = f"{r['gage']} ga" if r["gage"] is not None else "default"
             if local_demand > grav_cap + 1e-4:
                 issues.append(
                     f"Zone {zid} [{r['x0']:g},{r['x1']:g}]x[{r['y0']:g},{r['y1']:g}] overlaps {loc} ({face}) drift band: "
                     f"local PF+DL+drift={local_demand:.2f} psf > gravity_capacity_psf={grav_cap:g} psf"
                 )
+                directives.append(
+                    f"Zone {zid} ({loc} {face}): pf_psf({pf_psf:g}) + collateral_dl({collateral_dl:g}) + "
+                    f"deck_sw({gage_tag}={sw_local:g}) + peak({peak:g}) * t_max({t_max:.4f}) = {local_demand:.2f} psf; "
+                    f"set target_demand_psf={local_demand:.2f} psf and min_required_capacity_psf >= {local_demand:.2f} psf "
+                    f"(current gravity_capacity_psf={grav_cap:g} psf)."
+                )
             elif grav_dem is not None and local_demand > grav_dem + 1.5:
                 issues.append(
                     f"Zone {zid} overlaps {loc} ({face}) drift band with local PF+DL+drift={local_demand:.2f} psf "
                     f"> CalcSummary.gravity_demand_psf={grav_dem:g} psf"
+                )
+                directives.append(
+                    f"Zone {zid} ({loc} {face}): pf_psf({pf_psf:g}) + collateral_dl({collateral_dl:g}) + "
+                    f"deck_sw({gage_tag}={sw_local:g}) + peak({peak:g}) * t_max({t_max:.4f}) = {local_demand:.2f} psf; "
+                    f"update CalcSummary.gravity_demand_psf >= {local_demand:.2f} psf and "
+                    f"min_required_capacity_psf >= {local_demand:.2f} psf."
                 )
 
     reachable_grav_by_zone: dict[str, float] = {}
@@ -2448,8 +2726,26 @@ def _zones_vs_drifts_gravity_analysis(
                 f"Zone {zid} CalcSummary.gravity_demand_psf={grav_dem:g} psf exceeds its spatially reachable "
                 f"gravity demand <= {max_reach:.2f} psf (likely copied from non-overlapping drift obstruction)"
             )
+            sw_z = max_sw_by_zone.get(zid, default_sw)
+            directives.append(
+                f"Zone {zid}: CalcSummary.gravity_demand_psf={grav_dem:g} psf exceeds max_reach={max_reach:.2f} psf "
+                f"(collateral_dl={collateral_dl:g} + deck_sw={sw_z:g} + max(Lr={lr_psf:g}, pf_psf={pf_psf:g} + "
+                f"max_surcharge={max_surcharge_by_zone[zid]:.2f})); reduce Zone {zid} gravity_demand_psf <= {max_reach:.2f} psf."
+            )
 
-    return issues[:5], reachable_grav_by_zone
+    return issues[:5], reachable_grav_by_zone, directives, unresolved_drifts_obstructions
+
+
+def _zones_vs_drifts_gravity_analysis(
+    deck_sheets: dict[str, list[list[Any]]],
+    reg_sheets: dict[str, list[list[Any]]],
+    md_text: str | None,
+) -> tuple[list[str], dict[str, float]]:
+    """Cross-reference Drifts bands, DesignBasis PF_PSF, Zones rects, and CalcSummary gravity_demand/capacity."""
+    issues, reachable_grav_by_zone, _, _ = _zones_vs_drifts_gravity_analysis_detailed(
+        deck_sheets, reg_sheets, md_text
+    )
+    return issues, reachable_grav_by_zone
 
 
 def _zones_vs_drifts_gravity_issues(
@@ -2712,15 +3008,16 @@ def _bom_reconciliation_issues(deck_sheets: dict[str, list[list[Any]]]) -> list[
     return issues
 
 
-def _constraint_register_hygiene_and_coverage(
+def _constraint_register_hygiene_and_coverage_detailed(
     reg_sheets: dict[str, list[list[Any]]],
     deck_sheets: dict[str, list[list[Any]]],
     max_rows: int,
     md_text: str | None = None,
-) -> tuple[list[CheckResult], list[str]]:
-    """Audit constraint_register.xlsx row hygiene, 28-family coverage, and cited-doc coverage."""
+) -> tuple[list[CheckResult], list[str], list[str]]:
+    """Audit constraint_register.xlsx row hygiene, 28-family coverage, and cited-doc coverage with directives."""
     checks: list[CheckResult] = []
     errors: list[str] = []
+    directives: list[str] = []
 
     has_standard_cols = False
     too_many_num_hits: list[str] = []
@@ -2728,6 +3025,7 @@ def _constraint_register_hygiene_and_coverage(
     all_row_texts: list[str] = []
     clean_row_texts: list[str] = []
     reg_row_norms: list[str] = []
+    max_nontrivial_std = 0
 
     for sname, rows in reg_sheets.items():
         if len(rows) < 2:
@@ -2811,8 +3109,14 @@ def _constraint_register_hygiene_and_coverage(
             if row_clean:
                 clean_row_texts.append(row_text)
 
+        if sheet_is_standard:
+            max_nontrivial_std = max(max_nontrivial_std, nontrivial_count)
         if sheet_is_standard and nontrivial_count > 150:
             other_hygiene_hits.append(f"{sname} has {nontrivial_count} rows (> 150 row read cap)")
+
+    effective_rows = max_nontrivial_std if has_standard_cols else max_rows
+    remaining_budget = max(0, 150 - effective_rows)
+    rules_hint = "1 doc/row, <=3 clauses, <=8 numbers, numeric catalog value required"
 
     if has_standard_cols:
         if too_many_num_hits:
@@ -2824,6 +3128,10 @@ def _constraint_register_hygiene_and_coverage(
                 8.0,
             ))
             errors.append("register_row_too_many_numbers")
+            for hit in too_many_num_hits:
+                directives.append(
+                    f"Split {hit} into separate constraint_register.xlsx rows ({rules_hint}; remaining row budget: {remaining_budget})."
+                )
         if other_hygiene_hits:
             checks.append(_fail(
                 "constraint_register_row_quality",
@@ -2833,6 +3141,10 @@ def _constraint_register_hygiene_and_coverage(
                 1.0,
             ))
             errors.append("register_row_hygiene_error")
+            for hit in other_hygiene_hits:
+                directives.append(
+                    f"Fix constraint_register.xlsx row hygiene: {hit} ({rules_hint}; remaining row budget: {remaining_budget})."
+                )
         if not too_many_num_hits and not other_hygiene_hits:
             checks.append(CheckResult(
                 "constraint_register_hygiene",
@@ -2891,13 +3203,28 @@ def _constraint_register_hygiene_and_coverage(
             msg_parts: list[str] = []
             if missing_domains:
                 msg_parts.append("core domain(s): " + "; ".join(missing_domains))
+                for dom in missing_domains:
+                    directives.append(
+                        f"Add constraint_register.xlsx row(s) for missing domain '{dom}' "
+                        f"(remaining row budget: {remaining_budget}; {rules_hint})."
+                    )
             if missing_families:
                 msg_parts.append("28-family register gap(s): " + "; ".join(missing_families))
+                for fam in missing_families:
+                    directives.append(
+                        f"Add constraint_register.xlsx row(s) for missing family {fam} "
+                        f"(remaining row budget: {remaining_budget}; {rules_hint})."
+                    )
             if missing_cited_docs:
                 msg_parts.append(
                     "governing document(s) cited in design_basis.md omitted from register: "
                     + ", ".join(missing_cited_docs[:12])
                 )
+                for doc in missing_cited_docs:
+                    directives.append(
+                        f"Add constraint_register.xlsx row(s) citing governing document '{doc}' from design_basis.md "
+                        f"(remaining row budget: {remaining_budget}; {rules_hint})."
+                    )
             total_dom = len(_FULL_28_FAMILY_REGISTER_CHECKS) if is_full_scale_bundle else len(_REGISTER_DOMAINS)
             missing_cnt = len(missing_families) if is_full_scale_bundle else len(missing_domains)
             checks.append(_fail(
@@ -2921,12 +3248,29 @@ def _constraint_register_hygiene_and_coverage(
                 float(dom_cnt),
             ))
 
+    return checks, errors, directives
+
+
+def _constraint_register_hygiene_and_coverage(
+    reg_sheets: dict[str, list[list[Any]]],
+    deck_sheets: dict[str, list[list[Any]]],
+    max_rows: int,
+    md_text: str | None = None,
+) -> tuple[list[CheckResult], list[str]]:
+    """Audit constraint_register.xlsx row hygiene, 28-family coverage, and cited-doc coverage."""
+    checks, errors, _ = _constraint_register_hygiene_and_coverage_detailed(
+        reg_sheets, deck_sheets, max_rows, md_text=md_text
+    )
     return checks, errors
 
 
-def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[CheckResult], list[str]]:
+def _check_ple_bundle_detailed(
+    archive: zipfile.ZipFile,
+    names: list[str],
+) -> tuple[list[CheckResult], list[str], list[str]]:
     checks: list[CheckResult] = []
     errors: list[str] = []
+    directives: list[str] = []
     deck_member = _find_zip_member(names, "deck_design.xlsx")
     assert deck_member is not None
     try:
@@ -2934,7 +3278,8 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     except Exception as exc:
         checks.append(_fail("deck_design_xlsx", "critical", f"Could not parse deck_design.xlsx: {exc}", 0.0, 1.0))
         errors.append("invalid_deck_design_xlsx")
-        return checks, errors
+        directives.append(f"Fix invalid deck_design.xlsx workbook so openpyxl can parse it: {exc}")
+        return checks, errors, directives
 
     missing_sheets = [s for s in _REQUIRED_DECK_SHEETS if s not in deck_sheets]
     if missing_sheets:
@@ -2946,6 +3291,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             float(len(_REQUIRED_DECK_SHEETS)),
         ))
         errors.append("missing_deck_sheets")
+        directives.append("Add missing sheets to deck_design.xlsx: " + ", ".join(missing_sheets))
     else:
         checks.append(CheckResult("deck_design_sheets", True, "info", "deck_design.xlsx has all 6 required sheets.", float(len(_REQUIRED_DECK_SHEETS)), float(len(_REQUIRED_DECK_SHEETS))))
 
@@ -2959,6 +3305,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             float(len(_REQUIRED_DECK_SHEETS)),
         ))
         errors.append("stub_deck_sheets")
+        directives.append("Populate >=2 data rows in deck_design.xlsx sheet(s): " + ", ".join(stub_sheets))
     else:
         checks.append(CheckResult("deck_design_multirow", True, "info", "All 6 deck_design.xlsx sheets have multi-row entries.", float(len(_REQUIRED_DECK_SHEETS)), float(len(_REQUIRED_DECK_SHEETS))))
 
@@ -2966,7 +3313,8 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     cost_bound_hits = _sheet_cost_bound_issues(deck_sheets)
     basis_sheet_hits = _design_basis_sheet_issues(deck_sheets)
     if deck_issues or finite_scalar_hits or cost_bound_hits or basis_sheet_hits:
-        detail = "; ".join((deck_issues + finite_scalar_hits + cost_bound_hits + basis_sheet_hits)[:5])
+        detail_list = deck_issues + finite_scalar_hits + cost_bound_hits + basis_sheet_hits
+        detail = "; ".join(detail_list[:5])
         checks.append(_fail(
             "deck_design_finite",
             "critical",
@@ -2977,6 +3325,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
         errors.append("nonfinite_or_formula_error")
         if finite_scalar_hits or cost_bound_hits:
             errors.append("nonfinite_cost_or_ratio")
+        directives.extend(f"Fix deck_design.xlsx value/formula error: {d}" for d in detail_list)
     else:
         checks.append(CheckResult("deck_design_finite", True, "info", "deck_design.xlsx values are finite with zero formula errors.", 1.0, 1.0))
 
@@ -3004,9 +3353,11 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
                 2.0,
             ))
             errors.append("duplicate_placeholder_drifts")
+            directives.append("Populate distinct computed obstruction/parapet drift rows in Drifts sheet.")
         elif not has_positive:
             checks.append(_fail("deck_drifts_nonduplicate", "critical", "Drifts sheet lacks positive finite drift values.", 0.0, 1.0))
             errors.append("missing_drift_values")
+            directives.append("Populate positive finite surcharge/band values in Drifts sheet.")
         else:
             checks.append(CheckResult("deck_drifts_nonduplicate", True, "info", "Drifts sheet contains distinct computed drift entries.", float(len(norm_rows)), 2.0))
 
@@ -3014,12 +3365,14 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     if dxf_member is None:
         checks.append(_fail("roof_deck_plan_dxf", "critical", "ZIP is missing roof_deck_plan.dxf.", 0.0, 1.0))
         errors.append("missing_roof_deck_plan_dxf")
+        directives.append("Include non-stub roof_deck_plan.dxf inside submission.zip.")
     else:
         dxf_bytes = archive.read(dxf_member)
         dxf_text = dxf_bytes.decode("latin-1", errors="ignore").upper()
         if len(dxf_bytes) < _MIN_DXF_BYTES or ("SECTION" not in dxf_text and "ENTITIES" not in dxf_text):
             checks.append(_fail("roof_deck_plan_dxf", "critical", f"roof_deck_plan.dxf is missing or a stub ({len(dxf_bytes)} bytes).", float(len(dxf_bytes)), float(_MIN_DXF_BYTES)))
             errors.append("stub_roof_deck_plan_dxf")
+            directives.append("Regenerate roof_deck_plan.dxf with full SECTION/ENTITIES roof plan geometry.")
         else:
             checks.append(CheckResult("roof_deck_plan_dxf", True, "info", "roof_deck_plan.dxf is present and non-stub.", float(len(dxf_bytes)), float(_MIN_DXF_BYTES)))
 
@@ -3028,6 +3381,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     if md_member is None:
         checks.append(_fail("design_basis_md", "critical", "ZIP is missing design_basis.md.", 0.0, 1.0))
         errors.append("missing_design_basis_md")
+        directives.append("Include design_basis.md inside submission.zip.")
     else:
         md_bytes = archive.read(md_member)
         md_text = md_bytes.decode("utf-8", errors="replace")
@@ -3035,9 +3389,11 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
         if len(md_bytes) < _MIN_MD_BYTES:
             checks.append(_fail("design_basis_md", "critical", f"design_basis.md is a stub ({len(md_bytes)} bytes < {_MIN_MD_BYTES}).", float(len(md_bytes)), float(_MIN_MD_BYTES)))
             errors.append("stub_design_basis_md")
+            directives.append(f"Expand design_basis.md to at least {_MIN_MD_BYTES} bytes documenting all design inputs and calculations.")
         elif md_basis_issues:
             checks.append(_fail("design_basis_md", "critical", "design_basis.md rejected: " + "; ".join(md_basis_issues), 0.0, 1.0))
             errors.extend(md_basis_issues)
+            directives.extend(f"Fix design_basis.md issue: {issue}" for issue in md_basis_issues)
         else:
             checks.append(CheckResult("design_basis_md", True, "info", "design_basis.md is present and non-stub.", float(len(md_bytes)), float(_MIN_MD_BYTES)))
 
@@ -3046,6 +3402,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     if reg_member is None:
         checks.append(_fail("constraint_register", "critical", "ZIP is missing constraint_register.xlsx.", 0.0, 1.0))
         errors.append("missing_constraint_register")
+        directives.append("Include constraint_register.xlsx inside submission.zip.")
     else:
         try:
             reg_sheets, reg_issues = _extract_xlsx_sheets(archive.read(reg_member), "constraint_register.xlsx")
@@ -3054,6 +3411,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             if reg_issues:
                 checks.append(_fail("constraint_register", "critical", "constraint_register.xlsx errors: " + "; ".join(reg_issues[:5]), 0.0, 1.0))
                 errors.append("invalid_constraint_register")
+                directives.extend(f"Fix constraint_register.xlsx error: {issue}" for issue in reg_issues)
             elif max_rows < _MIN_REGISTER_ROWS:
                 checks.append(_fail(
                     "constraint_register",
@@ -3063,18 +3421,25 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
                     float(_MIN_REGISTER_ROWS),
                 ))
                 errors.append("sparse_constraint_register")
+                directives.append(
+                    f"Populate constraint_register.xlsx with >= {_MIN_REGISTER_ROWS} non-trivial clause rows (up to 150 rows)."
+                )
             else:
                 checks.append(CheckResult("constraint_register", True, "info", f"constraint_register.xlsx has {max_rows} clause rows.", float(max_rows), float(_MIN_REGISTER_ROWS)))
-                reg_checks, reg_errors = _constraint_register_hygiene_and_coverage(
+                reg_checks, reg_errors, reg_directives = _constraint_register_hygiene_and_coverage_detailed(
                     reg_sheets, deck_sheets, max_rows, md_text=md_text
                 )
                 checks.extend(reg_checks)
                 errors.extend(reg_errors)
+                directives.extend(reg_directives)
         except Exception as exc:
             checks.append(_fail("constraint_register", "critical", f"Could not parse constraint_register.xlsx: {exc}", 0.0, 1.0))
             errors.append("invalid_constraint_register")
+            directives.append(f"Fix invalid constraint_register.xlsx workbook: {exc}")
 
-    uplift_issues = _net_uplift_convention_issues(deck_sheets, md_text, reg_sheets=reg_sheets_parsed)
+    uplift_issues, uplift_directives = _net_uplift_convention_issues_detailed(
+        deck_sheets, md_text, reg_sheets=reg_sheets_parsed
+    )
     calc_summary_rows = deck_sheets.get("CalcSummary") or []
     calc_summary_headers = [_norm_header(h) for h in calc_summary_rows[0]] if calc_summary_rows else []
     if uplift_issues:
@@ -3086,6 +3451,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
         errors.append("gross_uplift_convention_error")
+        directives.extend(uplift_directives)
     elif "uplift_demand_psf" in calc_summary_headers:
         checks.append(CheckResult(
             "calc_summary_net_uplift",
@@ -3107,6 +3473,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
                 1.0,
             ))
             errors.append("design_basis_incomplete")
+            directives.extend(f"Update design_basis.md: {issue}" for issue in narrative_issues)
         else:
             checks.append(CheckResult(
                 "design_basis_completeness",
@@ -3117,7 +3484,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
                 1.0,
             ))
 
-    geom_issues = _zones_geometry_issues(deck_sheets, md_text, reg_sheets=reg_sheets_parsed)
+    geom_issues, geom_directives = _zones_geometry_issues_detailed(deck_sheets, md_text, reg_sheets=reg_sheets_parsed)
     if geom_issues:
         checks.append(_fail(
             "zones_geometry_coverage",
@@ -3127,6 +3494,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
         errors.append("zones_geometry_coverage_error")
+        directives.extend(geom_directives)
     elif _parse_zone_rects(deck_sheets)[0]:
         checks.append(CheckResult(
             "zones_geometry_coverage",
@@ -3137,9 +3505,20 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
 
-    drift_grav_issues, reachable_grav_by_zone = _zones_vs_drifts_gravity_analysis(
-        deck_sheets, reg_sheets_parsed, md_text
+    drift_grav_issues, reachable_grav_by_zone, drift_directives, unresolved_drifts = (
+        _zones_vs_drifts_gravity_analysis_detailed(deck_sheets, reg_sheets_parsed, md_text)
     )
+    if unresolved_drifts:
+        checks.append(CheckResult(
+            "unresolved_drifts_obstructions",
+            True,
+            "warning",
+            "Drifts location(s) missing resolved (x0,x1,y0,y1) bounds in design_basis.md: "
+            + ", ".join(unresolved_drifts),
+            0.0,
+            1.0,
+        ))
+    directives.extend(drift_directives)
     if drift_grav_issues:
         checks.append(_fail(
             "zones_vs_drifts_gravity",
@@ -3154,13 +3533,14 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
     if fpx_msg is not None:
         checks.append(CheckResult("design_basis_fpx_gross", True, "warning", fpx_msg, fpx_ratio, 1.0))
 
-    dcr_checks, dcr_errors = _calc_summary_dcr_checks(
+    dcr_checks, dcr_errors, dcr_directives = _calc_summary_dcr_checks_detailed(
         deck_sheets, reachable_grav_by_zone=reachable_grav_by_zone, fpx_ratio=fpx_ratio
     )
     checks.extend(dcr_checks)
     errors.extend(dcr_errors)
+    directives.extend(dcr_directives)
 
-    chord_issues = _diaphragm_chord_issues(deck_sheets, reg_sheets_parsed, md_text)
+    chord_issues, chord_directives = _diaphragm_chord_issues_detailed(deck_sheets, reg_sheets_parsed, md_text)
     if chord_issues:
         checks.append(_fail(
             "diaphragm_chord_forces",
@@ -3170,6 +3550,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
         errors.append("diaphragm_chord_error")
+        directives.extend(chord_directives)
     elif "Diaphragm" in deck_sheets and any(
         "chord_force_kip" == _norm_header(h) for h in (deck_sheets["Diaphragm"][0] if deck_sheets["Diaphragm"] else [])
     ):
@@ -3192,6 +3573,7 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
         errors.append("register_zones_inconsistency")
+        directives.extend(reg_zone_issues)
 
     bom_issues = _bom_reconciliation_issues(deck_sheets)
     if bom_issues:
@@ -3203,37 +3585,48 @@ def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[
             1.0,
         ))
         errors.append("bom_reconciliation_error")
+        directives.extend(bom_issues)
 
     cost_check = _cost_bound_margin_check(deck_sheets, reg_sheets_parsed, md_text)
     if cost_check is not None:
         checks.append(cost_check)
 
+    return checks, errors, directives
+
+
+def _check_ple_bundle(archive: zipfile.ZipFile, names: list[str]) -> tuple[list[CheckResult], list[str]]:
+    checks, errors, _ = _check_ple_bundle_detailed(archive, names)
     return checks, errors
 
 
-def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
+def _check_zip_detailed(path: Path) -> tuple[list[CheckResult], list[str], list[str]]:
     checks: list[CheckResult] = []
     errors: list[str] = []
+    directives: list[str] = []
     if not path.is_file():
         checks.append(_fail("deliverable_exists", "critical", f"Missing deliverable ZIP at {path}.", 0.0, 1.0))
         errors.append(f"missing:{path}")
-        return checks, errors
+        directives.append(f"Write deliverable ZIP archive to {path}.")
+        return checks, errors, directives
     if path.stat().st_size <= 0 or not zipfile.is_zipfile(path):
         checks.append(_fail("deliverable_zip", "critical", "Submission is empty or not a readable ZIP archive.", float(path.stat().st_size), 1.0))
         errors.append("corrupt_or_empty_zip")
-        return checks, errors
+        directives.append(f"Regenerate readable ZIP archive at {path}.")
+        return checks, errors, directives
     text: str | None = None
     claims_bytes: bytes | None = None
     with zipfile.ZipFile(path, "r") as archive:
         names = archive.namelist()
         if _find_zip_member(names, "deck_design.xlsx") is not None:
-            bundle_checks, bundle_errors = _check_ple_bundle(archive, names)
+            bundle_checks, bundle_errors, bundle_directives = _check_ple_bundle_detailed(archive, names)
             checks.extend(bundle_checks)
             errors.extend(bundle_errors)
+            directives.extend(bundle_directives)
         elif _REQUIRED_MEMBER not in names:
             checks.append(_fail("deliverable_member", "critical", f"ZIP is missing {_REQUIRED_MEMBER} (or deck_design.xlsx).", float(len(names)), 1.0))
             errors.append("missing_member")
-            return checks, errors
+            directives.append(f"Include deck_design.xlsx (or {_REQUIRED_MEMBER}) inside {path.name}.")
+            return checks, errors, directives
         if _REQUIRED_MEMBER in names:
             text = archive.read(_REQUIRED_MEMBER).decode("utf-8", errors="replace")
         claims_member = _find_zip_member(names, "deck_claims.json")
@@ -3256,8 +3649,10 @@ def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
         )
         if missing:
             errors.append("missing_tokens:" + ",".join(missing))
+            directives.append(f"Include required tokens in {_REQUIRED_MEMBER}: " + ", ".join(missing))
         if number_count < 3:
             errors.append("insufficient_numeric_results")
+            directives.append(f"Include at least three numeric results in {_REQUIRED_MEMBER}.")
         basis_issues = _text_basis_issues(text)
         if basis_issues:
             checks.append(
@@ -3270,11 +3665,18 @@ def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
                 )
             )
             errors.extend(basis_issues)
+            directives.extend(f"Fix {_REQUIRED_MEMBER} basis issue: {issue}" for issue in basis_issues)
 
     if claims_bytes is not None:
         claim_checks, claim_errors = _evaluate_deck_claims(claims_bytes)
         checks.extend(claim_checks)
         errors.extend(claim_errors)
+        directives.extend(claim_errors)
+    return checks, errors, directives
+
+
+def _check_zip(path: Path) -> tuple[list[CheckResult], list[str]]:
+    checks, errors, _ = _check_zip_detailed(path)
     return checks, errors
 
 
@@ -3283,11 +3685,13 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
     root = Path(root_dir)
     checks: list[CheckResult] = []
     errors: list[str] = []
+    directives: list[str] = []
     for deliverable in TASK_SPEC["deliverables"]:
         target = _resolve_submission(root, deliverable)
-        file_checks, file_errors = _check_zip(target)
+        file_checks, file_errors, file_directives = _check_zip_detailed(target)
         checks.extend(file_checks)
         errors.extend(file_errors)
+        directives.extend(file_directives)
     message = final_message or ""
     if message.strip() and (
         any(flag in message.lower() for flag in ("todo", "placeholder", "not calculated"))
@@ -3295,9 +3699,15 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
     ):
         checks.append(_fail("final_message", "major", "Final message is incomplete or reports non-finite results.", 0.0, 1.0))
         errors.append("incomplete_final_message")
+        directives.append("Ensure final_message reports finite completed results without TODO/placeholder text.")
     if not checks:
         checks.append(_fail("deliverable_exists", "critical", "No deliverables were declared.", 0.0, 1.0))
         errors.append("no_deliverables")
+    dedup_directives: list[str] = []
+    for item in directives:
+        text = str(item).strip()
+        if text and text not in dedup_directives:
+            dedup_directives.append(text)
     passed_count = sum(1 for item in checks if item.passed)
     score = passed_count / float(len(checks))
     return {
@@ -3305,4 +3715,5 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict:
         "score_estimate": score,
         "checks": [item.as_dict() for item in checks],
         "blocking_errors": errors,
+        "repair_directives": dedup_directives,
     }

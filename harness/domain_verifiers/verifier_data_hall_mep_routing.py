@@ -689,13 +689,28 @@ def check_routed_ifc_text(text: str) -> CheckResult:
                 queue.append(nxt)
 
     unreached: list[str] = []
+    unreached_details: list[dict[str, Any]] = []
     for eid, label, cpos in consumers:
         ok = eid in reached
         if not ok and cpos is not None and endpoints:
             ok = any(_pt_dist(cpos, ep) <= _PROXIMITY_MM for ep in endpoints)
         if not ok:
             unreached.append(label)
+            if endpoints and cpos is not None:
+                nearest_ep = min(endpoints, key=lambda ep: _pt_dist(cpos, ep))
+                unreached_details.append(
+                    {
+                        "label": label,
+                        "dx_mm": round(cpos[0] - nearest_ep[0], 2),
+                        "dy_mm": round(cpos[1] - nearest_ep[1], 2),
+                        "dz_mm": round(cpos[2] - nearest_ep[2], 2),
+                        "dist_mm": round(_pt_dist(cpos, nearest_ep), 2),
+                    }
+                )
     unreached = _surface_unreached(unreached)
+    unreached_details.sort(
+        key=lambda d: (0 if str(d["label"]).upper().startswith("CRAH") else 1, str(d["label"]))
+    )
     routed_mm = round(routed_mm, 3)
     passed = routed_mm > 0.0 and not unreached
     if routed_mm <= 0.0:
@@ -714,7 +729,11 @@ def check_routed_ifc_text(text: str) -> CheckResult:
         passed=passed,
         severity="info" if passed else "fatal",
         message=message,
-        measured={"routed_mm": float(routed_mm), "unreached_consumers": list(unreached)},
+        measured={
+            "routed_mm": float(routed_mm),
+            "unreached_consumers": list(unreached),
+            "unreached_details": unreached_details[:25],
+        },
         expected={"routed_mm_gt": 0.0, "unreached_consumers": []},
     )
 
@@ -1185,6 +1204,143 @@ def _extract_ifc_3d_aabbs(
     return scene.segments, scene.sprinklers
 
 
+def _shifted_aabb(elem: _IfcElementAABB, dx: float, dy: float, dz: float) -> _IfcElementAABB:
+    return _IfcElementAABB(
+        eid=elem.eid,
+        ifc_type=elem.ifc_type,
+        name=elem.name,
+        x_min=elem.x_min + dx,
+        x_max=elem.x_max + dx,
+        y_min=elem.y_min + dy,
+        y_max=elem.y_max + dy,
+        z_min=elem.z_min + dz,
+        z_max=elem.z_max + dz,
+        predefined_type=elem.predefined_type,
+        object_type=elem.object_type,
+        description=elem.description,
+    )
+
+
+def _shifted_segment_is_valid(
+    orig: _IfcElementAABB,
+    shifted: _IfcElementAABB,
+    orig_idx: int,
+    segments: list[_IfcElementAABB],
+    crah_units: list[_IfcElementAABB],
+    floor_z: float,
+    min_clear_height_mm: float,
+    min_stack_headroom_mm: float,
+    clash_tol_mm: float,
+) -> bool:
+    was_underfloor = orig.z_min <= floor_z + _PLAN_EPS_MM
+    crah_exempt = shifted.ifc_type in _SEGMENT_TYPES and any(
+        _within_plan_mm(shifted, crah) and shifted.z_min >= crah.z_max - _PLAN_EPS_MM
+        for crah in crah_units
+    )
+    if not (was_underfloor and shifted.z_min <= floor_z + _PLAN_EPS_MM) and not crah_exempt:
+        if shifted.z_min + 1e-6 < floor_z + min_clear_height_mm:
+            return False
+
+    for k, seg in enumerate(segments):
+        if k == orig_idx:
+            continue
+        sx = min(shifted.x_max, seg.x_max) - max(shifted.x_min, seg.x_min)
+        sy = min(shifted.y_max, seg.y_max) - max(shifted.y_min, seg.y_min)
+        sz = min(shifted.z_max, seg.z_max) - max(shifted.z_min, seg.z_min)
+        if sx > clash_tol_mm and sy > clash_tol_mm and sz > clash_tol_mm:
+            return False
+        if sx > _PLAN_EPS_MM and sy > _PLAN_EPS_MM and sz <= clash_tol_mm:
+            lower, upper = (shifted, seg) if shifted.z_max <= seg.z_max else (seg, shifted)
+            gap = upper.z_min - lower.z_max
+            if not (
+                _segment_service_kind(lower) == _segment_service_kind(upper)
+                and gap <= _PLAN_EPS_MM
+            ):
+                if gap + 1e-6 < min_stack_headroom_mm:
+                    return False
+    return True
+
+
+def _compute_clash_escape_vectors(
+    a_idx: int,
+    b_idx: int,
+    segments: list[_IfcElementAABB],
+    crah_units: list[_IfcElementAABB],
+    floor_z: float,
+    min_clear_height_mm: float,
+    min_stack_headroom_mm: float,
+    clash_tol_mm: float,
+) -> list[dict[str, Any]]:
+    candidates: list[tuple[tuple[float, int, int, int], dict[str, Any]]] = []
+    seen: set[tuple[str, str]] = set()
+    axis_order = {"X": 0, "Y": 1, "Z": 2}
+
+    for elem_rank, (target_idx, partner_idx) in enumerate(((a_idx, b_idx), (b_idx, a_idx))):
+        target = segments[target_idx]
+        partner = segments[partner_idx]
+        for axis in ("X", "Y", "Z"):
+            if axis == "X":
+                t_min, t_max = target.x_min, target.x_max
+                o_min, o_max = partner.x_min, partner.x_max
+            elif axis == "Y":
+                t_min, t_max = target.y_min, target.y_max
+                o_min, o_max = partner.y_min, partner.y_max
+            else:
+                t_min, t_max = target.z_min, target.z_max
+                o_min, o_max = partner.z_min, partner.z_max
+
+            for sign in (-1, 1):
+                direction = f"{'+' if sign > 0 else '-'}{axis}"
+                base_clear = (t_max - o_min) if sign < 0 else (o_max - t_min)
+                margins = [clash_tol_mm]
+                if axis == "Z" and min_stack_headroom_mm > clash_tol_mm:
+                    margins.append(min_stack_headroom_mm)
+                for margin in margins:
+                    shift_mm = base_clear + margin
+                    if shift_mm <= 0.0:
+                        continue
+                    dx = sign * shift_mm if axis == "X" else 0.0
+                    dy = sign * shift_mm if axis == "Y" else 0.0
+                    dz = sign * shift_mm if axis == "Z" else 0.0
+                    shifted = _shifted_aabb(target, dx, dy, dz)
+                    if not _shifted_segment_is_valid(
+                        target,
+                        shifted,
+                        target_idx,
+                        segments,
+                        crah_units,
+                        floor_z,
+                        min_clear_height_mm,
+                        min_stack_headroom_mm,
+                        clash_tol_mm,
+                    ):
+                        continue
+                    key = (target.name, direction)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    vec = {
+                        "element": target.name,
+                        "axis": axis,
+                        "direction": direction,
+                        "shift_mm": round(shift_mm, 2),
+                        "dx_mm": round(dx, 2),
+                        "dy_mm": round(dy, 2),
+                        "dz_mm": round(dz, 2),
+                    }
+                    sort_key = (
+                        round(shift_mm, 4),
+                        elem_rank,
+                        axis_order[axis],
+                        0 if sign > 0 else 1,
+                    )
+                    candidates.append((sort_key, vec))
+                    break
+
+    candidates.sort(key=lambda item: item[0])
+    return [vec for _, vec in candidates]
+
+
 def check_ifc_mep_z_clearances(
     text: str,
     min_clear_height_mm: float = 2600.0,
@@ -1195,11 +1351,12 @@ def check_ifc_mep_z_clearances(
     scene = _extract_ifc_3d_scene_aabbs(text)
     segments = scene.segments
     sprinklers = scene.sprinklers
+    floor_z = min((s.z_min for s in scene.spaces), default=0.0)
 
     # 1. Hard clash check across 3D routed MEP segments
     clashes: list[dict[str, Any]] = []
     for idx, a in enumerate(segments):
-        for b in segments[idx + 1 :]:
+        for offset_j, b in enumerate(segments[idx + 1 :], start=idx + 1):
             ox = min(a.x_max, b.x_max) - max(a.x_min, b.x_min)
             if ox <= clash_tol_mm:
                 continue
@@ -1209,11 +1366,23 @@ def check_ifc_mep_z_clearances(
             oz = min(a.z_max, b.z_max) - max(a.z_min, b.z_min)
             if oz <= clash_tol_mm:
                 continue
+            escape_vectors = _compute_clash_escape_vectors(
+                idx,
+                offset_j,
+                segments,
+                scene.crah_units,
+                floor_z,
+                min_clear_height_mm,
+                min_stack_headroom_mm,
+                clash_tol_mm,
+            )
             clashes.append(
                 {
                     "a": a.name,
                     "b": b.name,
                     "overlap_mm": [round(ox, 2), round(oy, 2), round(oz, 2)],
+                    "escape_vectors": escape_vectors,
+                    "min_escape_axis": escape_vectors[0]["direction"] if escape_vectors else None,
                 }
             )
     clash_ok = len(clashes) == 0
@@ -1240,7 +1409,6 @@ def check_ifc_mep_z_clearances(
     )
 
     # 2. Clear-height check (>= 2600 mm above finished floor; matches Harbor dcgrade.rules.clear_height)
-    floor_z = min((s.z_min for s in scene.spaces), default=0.0)
     clear_violations: list[dict[str, Any]] = []
     checked_count = 0
     underfloor_exempt = 0
@@ -1250,11 +1418,13 @@ def check_ifc_mep_z_clearances(
         checked_count += 1
         height = space.z_max - space.z_min
         if height < min_clear_height_mm - _PLAN_EPS_MM:
+            z_min_mm = round(height, 2)
             clear_violations.append(
                 {
                     "name": space.name,
                     "type": space.ifc_type,
-                    "z_min_mm": round(height, 2),
+                    "z_min_mm": z_min_mm,
+                    "raise_z_mm": round(min_clear_height_mm - z_min_mm, 1),
                 }
             )
     for elem in (*segments, *sprinklers):
@@ -1276,10 +1446,12 @@ def check_ifc_mep_z_clearances(
         checked_count += 1
         headroom = elem.z_min - floor_z
         if headroom + 1e-6 < min_clear_height_mm:
+            z_min_mm = round(headroom, 2)
             entry: dict[str, Any] = {
                 "name": elem.name,
                 "type": elem.ifc_type,
-                "z_min_mm": round(headroom, 2),
+                "z_min_mm": z_min_mm,
+                "raise_z_mm": round(min_clear_height_mm - z_min_mm, 1),
             }
             if elem.ifc_type in _SPRINKLER_TYPES:
                 proxy = _find_protecting_panel(elem, scene.proxy_panels)
@@ -1365,6 +1537,9 @@ def check_ifc_mep_z_clearances(
                         "lower": lower.name,
                         "upper": upper.name,
                         "gap_mm": round(gap, 2),
+                        "lower_z_max_mm": round(lower.z_max, 2),
+                        "upper_z_min_mm": round(upper.z_min, 2),
+                        "raise_upper_z_mm": round(min_stack_headroom_mm - gap, 1),
                     }
                 )
     stack_ok = len(stack_violations) == 0
@@ -1415,6 +1590,129 @@ def _resolve_deliverable(root: Path, spec: str) -> Path:
     return root / spec.lstrip("/")
 
 
+def _is_assign_system_relating_kwarg_call(node: ast.Call) -> bool:
+    if not any(kw.arg == "relating_system" for kw in node.keywords):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "assign_system":
+        return True
+    if isinstance(func, ast.Name) and func.id == "assign_system":
+        return True
+    is_run = (isinstance(func, ast.Attribute) and func.attr == "run") or (
+        isinstance(func, ast.Name) and func.id == "run"
+    )
+    if is_run:
+        if (
+            node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "system.assign_system"
+        ):
+            return True
+        for kw in node.keywords:
+            if (
+                kw.arg == "usecase"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value == "system.assign_system"
+            ):
+                return True
+    return False
+
+
+def _find_assign_system_relating_kwarg_lines(tree: ast.AST) -> list[int]:
+    lines = {
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _is_assign_system_relating_kwarg_call(node)
+    }
+    return sorted(lines)
+
+
+def _emit_routed_repair_directives(
+    ifc_name: str, routed: CheckResult, repair_directives: list[str]
+) -> None:
+    if routed.passed:
+        return
+    routed_val = float(routed.measured.get("routed_mm", 0.0))
+    details = routed.measured.get("unreached_details") or []
+    unreached = routed.measured.get("unreached_consumers") or []
+    if routed_val <= 0.0:
+        suffix = f" (unreached: {', '.join(unreached[:25])})" if unreached else ""
+        repair_directives.append(
+            f"{ifc_name}: Populate non-zero routed IfcFlowSegment/IfcFlowFitting geometry and connect consumers{suffix}."
+        )
+        return
+    detailed_labels: set[str] = set()
+    for d in details:
+        label = str(d["label"])
+        detailed_labels.add(label)
+        dx = float(d["dx_mm"])
+        dy = float(d["dy_mm"])
+        dz = float(d["dz_mm"])
+        dist = float(d["dist_mm"])
+        if dist <= 100.0:
+            repair_directives.append(
+                f"{ifc_name}: Consumer {label} is within {dist:.2f} mm of a routed endpoint "
+                f"(dx_mm={dx:.2f}, dy_mm={dy:.2f}, dz_mm={dz:.2f}, dist_mm={dist:.2f}) but disconnected; "
+                "add IfcRelConnectsPorts/IfcRelConnectsElements."
+            )
+        else:
+            repair_directives.append(
+                f"{ifc_name}: Consumer {label} has a proximity gap "
+                f"(dx_mm={dx:.2f}, dy_mm={dy:.2f}, dz_mm={dz:.2f}, dist_mm={dist:.2f}); "
+                "extend routed branch by relative delta and connect via IfcRelConnectsPorts/IfcRelConnectsElements."
+            )
+    for label in unreached:
+        if label not in detailed_labels:
+            repair_directives.append(
+                f"{ifc_name}: Connect unreached consumer {label} via IfcRelConnectsPorts/IfcRelConnectsElements."
+            )
+
+
+def _emit_z_clearance_repair_directives(
+    ifc_name: str, z_check: CheckResult, repair_directives: list[str]
+) -> None:
+    if z_check.passed:
+        return
+    if z_check.name == "ifc_hard_clash_check":
+        for c in z_check.measured.get("clashes") or []:
+            ox, oy, oz = c["overlap_mm"]
+            evs = c.get("escape_vectors") or []
+            if evs:
+                top = evs[0]
+                repair_directives.append(
+                    f"{ifc_name}: Hard clash {c['a']} x {c['b']} ({ox:.1f}x{oy:.1f}x{oz:.1f} mm): "
+                    f"shift {top['element']} along min_escape_axis {top['direction']} by {top['shift_mm']:.2f} mm "
+                    f"(dx_mm={top['dx_mm']:.2f}, dy_mm={top['dy_mm']:.2f}, dz_mm={top['dz_mm']:.2f})."
+                )
+            else:
+                repair_directives.append(
+                    f"{ifc_name}: Hard clash {c['a']} x {c['b']} ({ox:.1f}x{oy:.1f}x{oz:.1f} mm): "
+                    "reroute one segment to eliminate 3D overlap while preserving >= 2600 mm clear height and >= 300 mm stack headroom."
+                )
+    elif z_check.name == "ifc_clear_height_check":
+        min_clear = float(z_check.expected.get("min_clear_height_mm", 2600.0))
+        for v in z_check.measured.get("violations") or []:
+            if "proxy_panel" in v:
+                repair_directives.append(
+                    f"{ifc_name}: Clear height violation on {v['name']} (z_min_mm={v['z_min_mm']:.1f} < {min_clear:.1f}): "
+                    f"convert_to_IfcCovering(PredefinedType='CLADDING') for {v['proxy_panel']} "
+                    f"(or raise {v['name']} by raise_z_mm={v['raise_z_mm']:.1f} mm)."
+                )
+            else:
+                repair_directives.append(
+                    f"{ifc_name}: Clear height violation on {v['name']} (z_min_mm={v['z_min_mm']:.1f} < {min_clear:.1f}): "
+                    f"raise {v['name']} by raise_z_mm={v['raise_z_mm']:.1f} mm."
+                )
+    elif z_check.name == "ifc_tray_stack_headroom_check":
+        min_headroom = float(z_check.expected.get("min_stack_headroom_mm", 300.0))
+        for v in z_check.measured.get("violations") or []:
+            repair_directives.append(
+                f"{ifc_name}: Tray stack headroom violation between {v['lower']} and {v['upper']} "
+                f"([{v['lower_z_max_mm']:.2f}, {v['upper_z_min_mm']:.2f}] mm, gap={v['gap_mm']:.2f} < {min_headroom:.1f} mm): "
+                f"raise {v['upper']} by raise_upper_z_mm={v['raise_upper_z_mm']:.1f} mm."
+            )
+
+
 def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[str, Any]:
     """Check the TASK_SPEC solution.py path under ``root_dir``.
 
@@ -1425,6 +1723,7 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
     root = Path(root_dir)
     checks: list[dict[str, Any]] = []
     blocking: list[str] = []
+    repair_directives: list[str] = []
     spec = TASK_SPEC["deliverables"][0]
     path = _resolve_deliverable(root, spec)
     if not path.is_file():
@@ -1472,9 +1771,10 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                 blocking.append("Deliverable is not valid UTF-8 Python")
                 text = ""
             syntax_ok = False
+            parsed_tree: ast.AST | None = None
             if text:
                 try:
-                    ast.parse(text)
+                    parsed_tree = ast.parse(text)
                     syntax_ok = True
                 except SyntaxError as exc:
                     blocking.append(f"solution.py has a Python syntax error: {exc.msg}")
@@ -1502,6 +1802,30 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
                     expected={"has_def": 1.0, "has_number": 1.0},
                 ).to_dict()
             )
+            if syntax_ok and parsed_tree is not None:
+                bad_assign_lines = _find_assign_system_relating_kwarg_lines(parsed_tree)
+                if bad_assign_lines:
+                    line_list = ", ".join(str(ln) for ln in bad_assign_lines)
+                    blocking.append(
+                        f"solution.py: system.assign_system(..., relating_system=...) on line(s) {line_list} causes ifcopenshell TypeError; use system=..."
+                    )
+                    checks.append(
+                        CheckResult(
+                            name="solution_assign_system_kwarg",
+                            passed=False,
+                            severity="fatal",
+                            message=(
+                                "solution.py passes relating_system=... to system.assign_system "
+                                f"on line(s) {line_list}; use system=..."
+                            ),
+                            measured={"bad_lines": bad_assign_lines, "count": len(bad_assign_lines)},
+                            expected={"bad_call_count": 0},
+                        ).to_dict()
+                    )
+                    for ln in bad_assign_lines:
+                        repair_directives.append(
+                            f"Replace relating_system=... with system=... in system.assign_system(...) (line {ln}) to avoid ifcopenshell TypeError."
+                        )
     for ifc_path in _ifc_outputs(root):
         try:
             ifc_text = ifc_path.read_text(encoding="utf-8", errors="replace")
@@ -1511,10 +1835,12 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         checks.append(routed.to_dict())
         if not routed.passed:
             blocking.append(f"{ifc_path.name}: {routed.message}")
+            _emit_routed_repair_directives(ifc_path.name, routed, repair_directives)
         for z_check in check_ifc_mep_z_clearances(ifc_text):
             checks.append(z_check.to_dict())
             if not z_check.passed:
                 blocking.append(f"{ifc_path.name}: {z_check.message}")
+                _emit_z_clearance_repair_directives(ifc_path.name, z_check, repair_directives)
     if final_message.strip():
         checks.append(
             CheckResult(
@@ -1534,9 +1860,11 @@ def verify_deliverables(root_dir: str | Path, final_message: str = "") -> dict[s
         score = n_pass / n
     else:
         score = 0.0
+    dedup_directives = list(dict.fromkeys(repair_directives))
     return {
         "passed": bool(n) and n_pass == n and not blocking,
         "score_estimate": float(score),
         "checks": checks,
         "blocking_errors": blocking,
+        "repair_directives": dedup_directives,
     }

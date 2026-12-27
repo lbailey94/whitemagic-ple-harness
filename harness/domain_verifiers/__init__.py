@@ -204,6 +204,9 @@ def normalize_domain_result(
     checks_raw = data.get("checks") or []
     checks = [_check_to_dict(item) for item in checks_raw]
     blocking = [str(item) for item in (data.get("blocking_errors") or [])]
+    repair_directives = [
+        str(item) for item in (data.get("repair_directives") or []) if str(item).strip()
+    ]
     if entry is not None:
         standards = list(entry.governing_standards)
         domain = entry.domain
@@ -225,6 +228,7 @@ def normalize_domain_result(
         "score_estimate": score,
         "checks": checks,
         "blocking_errors": blocking,
+        "repair_directives": repair_directives,
         "governing_standards": standards,
     }
 

@@ -1178,3 +1178,204 @@ def test_v212_cost_bound_margin_warning_is_non_blocking(tmp_path: Path):
     assert "234,532.64" in cost_checks[0]["message"]
     assert "cost_bound" not in res["blocking_errors"]
 
+
+def test_v215_zones_geometry_overlap_and_gap_repair_directives(tmp_path: Path):
+    # Z3 covers RO-1 [96,108]x[48,60], while [0,18]x[0,24] is left uncovered -> both report together.
+    zones_both = [
+        ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+        ["Z1", 0, 24, 18, 120, 18, "36/9", "SCREW-10", 4],
+        ["Z2", 18, 0, 42, 120, 20, "36/9", "BP", 4],
+        ["Z3", 42, 0, 120, 120, 18, "36/7", "SCREW-10", 3],
+    ]
+    res = verify_deliverables(_write_ple_zip(
+        tmp_path / "geom_both",
+        deck_bytes=_v210_clean_deck_bytes(zones_rows=zones_both),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res["passed"] is False
+    assert "zones_geometry_coverage_error" in res["blocking_errors"]
+    geom_msg = next(c["message"] for c in res["checks"] if c["name"] == "zones_geometry_coverage")
+    assert "overlaps framed opening RO-1" in geom_msg
+    assert "Uncovered roof area" in geom_msg
+    dirs_blob = "\n".join(res["repair_directives"])
+    assert "[96,108]x[0,48]" in dirs_blob
+    assert "[96,108]x[60,120]" in dirs_blob
+    assert "[0,18]x[0,24]" in dirs_blob
+
+
+def test_v215_drifts_unresolved_obstruction_warning_and_term_by_term_directives(tmp_path: Path):
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    # 1. Unresolved obstruction without x-bounds triggers non-blocking warning + repair_directive
+    deck_unres = _make_minimal_xlsx_bytes({
+        "Zones": [
+            ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+            ["Z1", 0, 0, 120, 120, 18, "36/9", "SCREW-10", 4],
+        ],
+        "DesignBasis": [
+            ["key", "value"],
+            ["PG_PSF", 63.0],
+            ["IS", 1.1],
+            ["PF_PSF", 43.66],
+            ["COLLATERAL_DL_PSF", 10.5],
+            ["DECK_SW_PSF", 2.0],
+            ["IE", 1.25],
+        ],
+        "Drifts": [
+            ["location", "face", "peak_surcharge_psf", "band_from_ft", "band_to_ft"],
+            ["MEP-PH-1", "W", 104.28, 60.0, 41.2],
+            ["SCR-N", "S", 89.46, 103.67, 87.54],
+        ],
+        "CalcSummary": [
+            ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
+            ["Z1", "S04", 160.94, 180.0, 600.0, 1039.5, 67.2, 99.44],
+        ],
+        "Diaphragm": [
+            ["scenario", "direction", "max_shear_plf", "max_deflection_in", "chord_force_kip", "collector_force_kip", "classification"],
+            ["S07", "X", 450.0, 0.85, 22.0, 30.0, "SEMI-RIGID"],
+            ["S08", "Y", 600.0, 1.10, 24.0, 48.0, "SEMI-RIGID"],
+        ],
+        "BOM": [
+            ["item", "quantity", "unit"],
+            ["deck area 18 gage", 14400, "sf"],
+        ],
+    })
+    md_unres = (_v210_clean_md_bytes().decode("utf-8") + "- `SCR-N` (grid `104 ft`, resolved IFC face `y = 103.67` to `87.54 ft`) face S.\n").encode("utf-8")
+    res_unres = verify_deliverables(_write_ple_zip(
+        tmp_path / "unres_obs",
+        deck_bytes=deck_unres,
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=md_unres,
+    ))
+    unres_checks = [c for c in res_unres["checks"] if c["name"] == "unresolved_drifts_obstructions"]
+    assert len(unres_checks) == 1
+    assert unres_checks[0]["passed"] is True
+    assert unres_checks[0]["severity"] == "warning"
+    assert "SCR-N" in unres_checks[0]["message"]
+    assert any("SCR-N" in d and "(x0,x1,y0,y1)" in d for d in res_unres["repair_directives"])
+
+    # 2. Local demand > gravity_capacity AND non-overlapping copied demand > max_reach
+    calc_bad = [
+        ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
+        ["Z1", "S04", 160.94, 176.23, 850.0, 1039.5, 94.2, 119.75],
+        ["Z2", "S07", 90.2, 106.0, 450.0, 521.5, 67.9, 80.0],
+        ["Z3", "S04", 160.94, 140.0, 600.0, 742.7, 67.2, 99.44],
+    ]
+    res_bad = verify_deliverables(_write_ple_zip(
+        tmp_path / "drift_dirs",
+        deck_bytes=_v210_clean_deck_bytes(calc_rows=calc_bad),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    dirs_blob = "\n".join(res_bad["repair_directives"])
+    assert "pf_psf(" in dirs_blob and "collateral_dl(" in dirs_blob and "peak(" in dirs_blob
+    assert "min_required_capacity_psf >=" in dirs_blob
+    assert "max_reach=" in dirs_blob
+
+
+def test_v215_calc_summary_dcr_min_capacity_and_recommended_mode(tmp_path: Path):
+    calc_over = [
+        ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
+        ["Z1", "S04", 90.2, 176.23, 950.0, 900.0, 60.0, 119.75],
+        ["Z2", "S07", 90.2, 106.0, 450.0, 521.5, 67.9, 80.0],
+        ["Z3", "S04", 160.94, 176.23, 600.0, 742.7, 67.2, 99.44],
+    ]
+    res = verify_deliverables(_write_ple_zip(
+        tmp_path / "dcr_dirs",
+        deck_bytes=_v210_clean_deck_bytes(calc_rows=calc_over),
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert res["passed"] is False
+    dirs_blob = "\n".join(res["repair_directives"])
+    assert "min_required_capacity = 950" in dirs_blob
+    assert "recommended_mode=shear" in dirs_blob
+    assert "S05..S08, S10" in dirs_blob
+
+
+def test_v215_net_uplift_formula_and_diaphragm_t_beam_band_directives(tmp_path: Path):
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    deck_bad = _make_minimal_xlsx_bytes({
+        "Zones": [
+            ["zone_id", "x0_ft", "y0_ft", "x1_ft", "y1_ft", "gage", "support_pattern", "sidelap_type", "sidelap_per_span"],
+            ["Z1", 0, 0, 120, 120, 18, "36/9", "SCREW-10", 4],
+        ],
+        "DesignBasis": [
+            ["key", "value"],
+            ["ROOF_WIDTH_FT", 240.0],
+            ["ROOF_DEPTH_FT", 180.0],
+            ["PG_PSF", 63.0],
+            ["IS", 1.1],
+            ["PF_PSF", 43.66],
+            ["COLLATERAL_DL_PSF", 10.5],
+            ["ROOFING_DL_PSF", 4.0],
+            ["DECK_SW_PSF", 2.5],
+            ["IE", 1.25],
+            ["WIND_X_KIP", 120.0],
+        ],
+        "Drifts": [
+            ["location", "face", "peak_surcharge_psf", "band_from_ft", "band_to_ft"],
+            ["MEP-PH-1", "W", 104.28, 60.0, 41.2],
+            ["PARAPET", "N", 34.01, 119.33, 107.07],
+        ],
+        "CalcSummary": [
+            ["zone_id", "governing_scenario", "gravity_demand_psf", "gravity_capacity_psf", "shear_demand_plf", "shear_capacity_plf", "uplift_demand_psf", "uplift_capacity_psf"],
+            ["Z1", "S08", 90.2, 176.23, 850.0, 1039.5, 74.2, 119.75],
+        ],
+        "Diaphragm": [
+            ["scenario", "direction", "max_shear_plf", "max_deflection_in", "chord_force_kip", "collector_force_kip", "classification"],
+            ["S05", "X", 400.0, 0.7, 30.0, 22.0, "SEMI-RIGID"],
+            ["S08", "Y", 850.0, 1.3, 24.0, 48.0, "SEMI-RIGID"],
+        ],
+        "BOM": [
+            ["item", "quantity", "unit"],
+            ["deck area 18 gage", 14400, "sf"],
+        ],
+    })
+    md_gross = (
+        _v210_clean_md_bytes().decode("utf-8")
+        + "\nZone Z1 gross uplift qh(GCp - GCpi) = 74.2 psf with 4.0 psf roofing membrane.\n"
+    ).encode("utf-8")
+    res = verify_deliverables(_write_ple_zip(
+        tmp_path / "uplift_chord_dirs",
+        deck_bytes=deck_bad,
+        reg_bytes=_v210_clean_register_bytes(),
+        md_bytes=md_gross,
+    ))
+    assert "gross_uplift_convention_error" in res["blocking_errors"]
+    assert "diaphragm_chord_error" in res["blocking_errors"]
+    dirs_blob = "\n".join(res["repair_directives"])
+    assert "net_uplift_psf = max(0," in dirs_blob
+    assert "0.6*(2.5 + 4)" in dirs_blob
+    assert "t_beam = 120 * 180 / (8 * 240) = 11.25 kip" in dirs_blob
+    assert "[7.65, 13.50] kip" in dirs_blob
+
+
+def test_v215_constraint_register_per_family_directives_and_row_budget(tmp_path: Path):
+    from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
+
+    reg_rows = [
+        ["document", "clause", "value", "applies_to"],
+        ["EOR-DC-RD-01 Rev 2", "Clause 4.2", "Lr = 20 psf live load", "All zones"],
+        ["ASCE 7-22", "Chapter 30", "10, 20, 30, 40, 50, 60, 70, 80, 90", "All zones"],
+        ["2024 IBC", "1604.3", "L/240 live deflection; 0.75 in construction load", "All zones"],
+        ["Deck Stock Availability", "Lead Time", "4 weeks; maximum 4 patterns", "Procurement"],
+        ["29 CFR 1926.754(e)(3)", "Safety", "Opening cover secured; Cost Plan 3.05 USD/sf rate", "Openings"],
+        ["S-101", "Plan", "RO-1 opening [96,108]x[48,60]", "Openings"],
+        ["T-118", "Section 1", "Rev C governs; superseded revisions excluded", "Precedence"],
+        ["DC2-A-STR_Roof_Structure_Model_RevC.ifc", "Model", "120 ft x 120 ft footprint; 6 ft module", "Roof"],
+    ]
+    res = verify_deliverables(_write_ple_zip(
+        tmp_path / "reg_dirs",
+        deck_bytes=_v210_clean_deck_bytes(),
+        reg_bytes=_make_minimal_xlsx_bytes({"Register": reg_rows}),
+        md_bytes=_v210_clean_md_bytes(),
+    ))
+    assert "register_row_too_many_numbers" in res["blocking_errors"]
+    assert "incomplete_constraint_register_coverage" in res["blocking_errors"]
+    dirs = res["repair_directives"]
+    assert any("H01" in d and "remaining row budget: 142" in d and "1 doc/row, <=3 clauses, <=8 numbers" in d for d in dirs)
+    assert any("numeric literals (> 8 max)" in d for d in dirs)
+
