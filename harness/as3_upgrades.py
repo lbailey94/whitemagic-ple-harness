@@ -1108,6 +1108,8 @@ class BlindFirstVerifier:
         repair_directives: list[str] = []
 
         for raw_key, claimed_val in claimed_metrics.items():
+            if isinstance(claimed_val, dict) and "value" in claimed_val:
+                claimed_val = claimed_val["value"]
             nk = _norm_key(raw_key)
             if nk not in blind:
                 unverified.append(raw_key)
