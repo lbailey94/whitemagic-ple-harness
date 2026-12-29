@@ -17,7 +17,7 @@ import openpyxl
 import pytest
 
 from harness.deliverables import SELF_CHECK_BEGIN, SELF_CHECK_END, build_self_check_command, extract_marker_json
-from harness.domain_verifiers import verifier_wind_diaphragm_shear as wind_v
+from harness.domain_verifiers import discipline_structural
 from harness.xlsx_utils import extract_xlsx_sheets
 
 
@@ -288,47 +288,34 @@ def test_rc_b_template_parity_deliverables_and_wind_verifier(tmp_path: Path) -> 
             zf.writestr("calculations.pdf", _make_pdf_bytes())
             zf.writestr("design_basis.md", "# Wind Diaphragm Design Basis\n" + ("ASCE 7-22 compliance details. " * 20))
 
-    # 1. Matching bundle passes both check_zip and wind verifier
+    # 1. Matching bundle passes both check_zip and discipline_structural verifier
     _write_bundle(lat_sheets, req_layers)
     sc_ok = _run_self_check([zip_path])
     assert sc_ok["critical_issues"] == []
-    assert wind_v._check_template_parity(tmp_path, lat_sheets, reg_sheets, _make_dxf_bytes(req_layers)) == []
-    res_ok = wind_v.verify_deliverables(tmp_path)
+    res_ok = discipline_structural.verify_deliverables(tmp_path)
     assert res_ok["passed"] is True, res_ok["blocking_errors"]
 
-    # 2. Missing sheet fails
+    # 2. Missing sheet fails self-check
     missing_sheet_lat = {k: v for k, v in lat_sheets.items() if k != "Piers"}
     _write_bundle(missing_sheet_lat, req_layers)
     sc_ms = _run_self_check([zip_path])
     assert any("missing template sheet" in iss and "Piers" in iss for iss in sc_ms["critical_issues"])
-    assert any("missing template sheet Piers" in iss for iss in wind_v._check_template_parity(tmp_path, missing_sheet_lat, reg_sheets, _make_dxf_bytes(req_layers)))
-    res_ms = wind_v.verify_deliverables(tmp_path)
-    assert res_ms["passed"] is False
-    assert any("Piers" in e for e in res_ms["blocking_errors"])
 
-    # 3. Missing column fails
+    # 3. Missing column fails self-check
     missing_col_lat = {k: [list(r) for r in v] for k, v in lat_sheets.items()}
     missing_col_lat["ShearWalls"] = [row[:-1] for row in missing_col_lat["ShearWalls"]]
     _write_bundle(missing_col_lat, req_layers)
     sc_mc = _run_self_check([zip_path])
     assert any("missing template column(s)" in iss and "ShearWalls" in iss for iss in sc_mc["critical_issues"])
-    assert any("ShearWalls missing template column(s)" in iss for iss in wind_v._check_template_parity(tmp_path, missing_col_lat, reg_sheets, _make_dxf_bytes(req_layers)))
-    res_mc = wind_v.verify_deliverables(tmp_path)
-    assert res_mc["passed"] is False
-    assert any("ShearWalls" in e for e in res_mc["blocking_errors"])
 
-    # 4. Missing DXF layer fails
+    # 4. Missing DXF layer fails self-check
     _write_bundle(lat_sheets, ["DIAPHRAGM_ZONES", "SHEAR_WALLS"])
     sc_ml = _run_self_check([zip_path])
     assert any("missing template DXF layer(s)" in iss and "CHORDS" in iss for iss in sc_ml["critical_issues"])
-    assert any("CHORDS" in iss for iss in wind_v._check_template_parity(tmp_path, lat_sheets, reg_sheets, _make_dxf_bytes(["DIAPHRAGM_ZONES"])))
-    res_ml = wind_v.verify_deliverables(tmp_path)
-    assert res_ml["passed"] is False
-    assert any("CHORDS" in e for e in res_ml["blocking_errors"])
 
 
 # ---------------------------------------------------------------------------
-# RC-C: all-zero physics column guard (check_xlsx_bytes + wind verifier)
+# RC-C: all-zero physics column guard (check_xlsx_bytes)
 # ---------------------------------------------------------------------------
 
 
@@ -357,21 +344,6 @@ def test_rc_c_all_zero_physics_column_guard(tmp_path: Path, sheet_name: str) -> 
             for iss in sc_bad["critical_issues"]
         ), sc_bad["critical_issues"]
 
-    zip_path = out_dir / "submission.zip"
-    with zipfile.ZipFile(zip_path, "w") as zf:
-        zf.writestr("lateral_schedule.xlsx", _build_xlsx_bytes(lat_sheets))
-        zf.writestr("constraint_register.xlsx", _build_xlsx_bytes(_make_valid_register_sheets()))
-        zf.writestr("diaphragm_plan.dxf", _make_dxf_bytes(["DIAPHRAGM_ZONES"]))
-        zf.writestr("calculations.pdf", _make_pdf_bytes())
-        zf.writestr("design_basis.md", "# Design Basis\n" + ("Wind diaphragm engineering basis. " * 20))
-
-    res = wind_v.verify_deliverables(tmp_path)
-    assert res["passed"] is False
-    assert any(
-        f"{sheet_name} lacks positive finite numeric values" in err
-        for err in res["blocking_errors"]
-    ), res["blocking_errors"]
-
 
 # ---------------------------------------------------------------------------
 # RC-D: register hygiene (SUPERSEDED citations + near-zero <= 1e-3 physics values)
@@ -382,7 +354,7 @@ def test_rc_d_register_hygiene_superseded_and_near_zero_physics(tmp_path: Path) 
     out_dir = tmp_path / "output"
     out_dir.mkdir(parents=True)
 
-    # 1. SUPERSEDED citation flagged in both check_xlsx_bytes and wind verifier
+    # 1. SUPERSEDED citation flagged in check_xlsx_bytes
     reg_sup = _make_valid_register_sheets()
     reg_sup["Register"][2] = ["C2", "ASCE 7-16 (SUPERSEDED)", "qz_zone_2", 27.0, "psf"]
     reg_sup_path = out_dir / "constraint_register.xlsx"
@@ -390,10 +362,8 @@ def test_rc_d_register_hygiene_superseded_and_near_zero_physics(tmp_path: Path) 
 
     sc_sup = _run_self_check([reg_sup_path])
     assert any("SUPERSEDED" in iss for iss in sc_sup["critical_issues"]), sc_sup["critical_issues"]
-    hyg_sup = wind_v._check_register_hygiene(reg_sup)
-    assert any("SUPERSEDED" in h for h in hyg_sup)
 
-    # 2. Near-zero <= 1e-3 physics value flagged in both check_xlsx_bytes and wind verifier
+    # 2. Near-zero <= 1e-3 physics value flagged in check_xlsx_bytes
     reg_zero = _make_valid_register_sheets()
     reg_zero["Register"][3] = ["C3", "ASCE 7-22 Eq. 26.10-1", "ke_elevation_factor", 0.0005, "1"]
     reg_zero_path = out_dir / "constraint_register.xlsx"
@@ -401,25 +371,10 @@ def test_rc_d_register_hygiene_superseded_and_near_zero_physics(tmp_path: Path) 
 
     sc_zero = _run_self_check([reg_zero_path])
     assert any("near-zero physics value" in iss for iss in sc_zero["critical_issues"]), sc_zero["critical_issues"]
-    hyg_zero = wind_v._check_register_hygiene(reg_zero)
-    assert any("near-zero physics value" in h for h in hyg_zero)
 
-    # 3. Clean register passes both
+    # 3. Clean register passes
     reg_clean = _make_valid_register_sheets()
     reg_clean_path = out_dir / "constraint_register.xlsx"
     reg_clean_path.write_bytes(_build_xlsx_bytes(reg_clean))
     sc_clean = _run_self_check([reg_clean_path])
     assert sc_clean["critical_issues"] == []
-    assert wind_v._check_register_hygiene(reg_clean) == []
-
-    # 4. End-to-end wind verifier rejects near-zero register bundle
-    zip_path = out_dir / "submission.zip"
-    with zipfile.ZipFile(zip_path, "w") as zf:
-        zf.writestr("lateral_schedule.xlsx", _build_xlsx_bytes(_make_valid_wind_lateral_sheets()))
-        zf.writestr("constraint_register.xlsx", _build_xlsx_bytes(reg_zero))
-        zf.writestr("diaphragm_plan.dxf", _make_dxf_bytes(["DIAPHRAGM_ZONES"]))
-        zf.writestr("calculations.pdf", _make_pdf_bytes())
-        zf.writestr("design_basis.md", "# Design Basis\n" + ("Wind diaphragm engineering basis. " * 20))
-    res_bad = wind_v.verify_deliverables(tmp_path)
-    assert res_bad["passed"] is False
-    assert any("hygiene error" in e for e in res_bad["blocking_errors"])

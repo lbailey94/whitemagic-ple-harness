@@ -17,7 +17,6 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 from harness.context_waterfall import Pin
 from harness.domain_verifiers import (
-    get_domain_verifier,
     match_domain_verifiers,
     normalize_domain_result,
 )
@@ -1059,16 +1058,11 @@ class EngineeringVerifier:
             zips = [
                 root_dir / "output" / "submission.zip",
                 root_dir / "submission.zip",
-                root_dir / "dc_structural__foundation_strategy__blind" / "output" / "submission.zip",
-                root_dir / "filesystem" / "dc_structural__foundation_strategy__blind" / "output" / "submission.zip",
-                root_dir / "field_eng__constructability_4d__blind" / "output" / "submission.zip",
-                root_dir / "filesystem" / "field_eng__constructability_4d__blind" / "output" / "submission.zip",
-                root_dir / "dc_structural__eor_revision__blind" / "output" / "submission.zip",
-                root_dir / "filesystem" / "dc_structural__eor_revision__blind" / "output" / "submission.zip",
-                root_dir / "electrical__lv_cable_sizing__blind" / "output" / "submission.zip",
-                root_dir / "filesystem" / "electrical__lv_cable_sizing__blind" / "output" / "submission.zip",
             ]
             zpath = next((z for z in zips if z.is_file()), None)
+            if zpath is None:
+                found_zips = sorted(root_dir.rglob("submission.zip"))
+                zpath = found_zips[0] if found_zips else None
             if zpath is not None and zipfile.is_zipfile(zpath):
                 try:
                     with zipfile.ZipFile(zpath, "r") as zf:
@@ -1199,174 +1193,91 @@ class EngineeringVerifier:
             return findings, blocking, directives
 
         try:
+            import csv as _csv
+            from harness.domain_verifiers.discipline_electrical import verify_voltage_drop_rows
+
             with zipfile.ZipFile(zpath, "r") as zf:
                 names = [n for n in zf.namelist() if not n.endswith("/")]
-                if task_id == "eor-review-corrections":
-                    member = next((n for n in names if n.endswith("eor_corrections.json")), None)
-                    if member:
-                        obj = json.loads(zf.read(member).decode("utf-8", "replace"))
-                        pkgs = obj.get("packages") if isinstance(obj, dict) else None
-                        pkg_ids = [
-                            str(p.get("package_id") or "").strip()
-                            for p in (pkgs or [])
-                            if isinstance(p, dict) and str(p.get("package_id") or "").strip()
-                        ]
-                        if not isinstance(pkgs, list) or len(set(pkg_ids)) < 2:
-                            msg = (
-                                f"Multi-package completeness failed: eor_corrections.json has {len(set(pkg_ids))} "
-                                f"distinct bid package(s); expected >= 2."
-                            )
-                            blocking.append(msg)
-                            directives.append("Include corrections for both distinct bid packages in eor_corrections.json.")
-
-                elif task_id == "foundation-strategy":
-                    member = next((n for n in names if n.endswith("foundation_strategy.json")), None)
-                    if member:
-                        obj = json.loads(zf.read(member).decode("utf-8", "replace"))
-                        pads = obj.get("pads") if isinstance(obj, dict) else None
-                        if not isinstance(pads, list) or len(pads) != 6:
-                            msg = f"Multi-package manifest incomplete: expected 6 building pads, found {len(pads) if isinstance(pads, list) else 0}."
-                            blocking.append(msg)
-                            directives.append("Populate all 6 building pads in foundation_strategy.json.")
-                        else:
-                            for i, pad in enumerate(pads):
-                                if not isinstance(pad, dict):
-                                    continue
-                                pid = str(pad.get("id") or f"pad_{i + 1}")
-                                for pkey in ("q_allow_ksf", "q_service_ksf"):
-                                    raw_p = pad.get(pkey)
-                                    if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
-                                        if not math.isfinite(float(raw_p)):
-                                            msg = f"Non-finite bearing pressure on {pid}.{pkey}={raw_p}."
-                                            blocking.append(msg)
-                                            directives.append(f"Provide a finite positive ksf value for {pid}.{pkey}.")
-                                            continue
-                                        punit = str(pad.get("pressure_unit") or "ksf")
-                                        f_u = self.check_unit_consistency(
-                                            check_id=f"{pid}:{pkey}",
-                                            value=float(raw_p),
-                                            actual_unit=punit,
-                                            expected_unit="ksf",
-                                        )
-                                        findings.append(f_u)
-                                        if not f_u.passed:
-                                            blocking.append(f_u.message)
-                                            if f_u.repair_directive:
-                                                directives.append(f_u.repair_directive)
-                                        elif punit.strip().lower() == "ksf" and float(raw_p) > 200.0:
-                                            msg = (
-                                                f"Unit/scale trap on {pid}.{pkey}={raw_p} ksf "
-                                                f"(likely psf entered without /1000 conversion to ksf)."
-                                            )
-                                            blocking.append(msg)
-                                            directives.append(
-                                                f"Convert {pid}.{pkey} from psf to ksf (divide by 1000) so bearing pressure is in ksf."
-                                            )
-                                fs_val = pad.get("bearing_fs") if "bearing_fs" in pad else pad.get("fs")
-                                if isinstance(fs_val, (int, float)) and not isinstance(fs_val, bool):
-                                    fs_f = float(fs_val)
-                                    if not math.isfinite(fs_f) or fs_f < 3.0:
-                                        msg = f"Foundation pad {pid} static bearing FS={fs_val} < 3.0."
-                                        blocking.append(msg)
-                                        directives.append(f"Resize {pid} footing/piers so static bearing FS >= 3.0.")
-
-                elif task_id == "lv-cable-sizing":
-                    import csv as _csv
+                for nm in names:
+                    low = nm.lower()
                     rows: list[dict[str, Any]] = []
-                    for nm in names:
-                        low = nm.lower()
-                        if low.endswith(".json"):
-                            obj = json.loads(zf.read(nm).decode("utf-8", "replace"))
-                            if isinstance(obj, dict) and isinstance(obj.get("circuits"), list):
-                                rows.extend(r for r in obj["circuits"] if isinstance(r, dict))
-                            elif isinstance(obj, list):
-                                rows.extend(r for r in obj if isinstance(r, dict))
-                        elif low.endswith(".csv"):
-                            for r in _csv.DictReader(io.StringIO(zf.read(nm).decode("utf-8", "replace"))):
-                                rows.append(dict(r))
-                    if rows:
-                        req = ("current_a", "length_ft", "circular_mils", "voltage_v", "ampacity_a", "phases")
-                        for idx, r in enumerate(rows):
-                            cid = str(r.get("circuit_id") or r.get("id") or f"circuit_{idx + 1}")
-                            missing_f = [k for k in req if r.get(k) in (None, "")]
-                            if missing_f:
-                                blocking.append(f"Circuit {cid} missing required schedule field(s): {missing_f}.")
-                                directives.append(f"Populate {missing_f} for circuit {cid} in LV schedule.")
-                                continue
-                            v_unit = str(r.get("voltage_unit") or "V")
-                            l_unit = str(r.get("length_unit") or "ft")
-                            c_unit = str(r.get("current_unit") or "A")
-                            for fid, rval, u_act, u_exp in (
-                                (f"{cid}:voltage", r.get("voltage_v"), v_unit, "V"),
-                                (f"{cid}:length", r.get("length_ft"), l_unit, "ft"),
-                                (f"{cid}:current", r.get("current_a"), c_unit, "A"),
-                            ):
-                                try:
-                                    fv = float(rval)
-                                except (TypeError, ValueError):
+                    if low.endswith(".json"):
+                        obj = json.loads(zf.read(nm).decode("utf-8", "replace"))
+                        if isinstance(obj, dict):
+                            # Generic multi-package manifest completeness (any JSON with `packages` list)
+                            pkgs = obj.get("packages")
+                            if isinstance(pkgs, list) and pkgs and all(isinstance(p, dict) for p in pkgs):
+                                pkg_ids = [
+                                    str(p.get("package_id") or "").strip()
+                                    for p in pkgs
+                                    if str(p.get("package_id") or "").strip()
+                                ]
+                                if pkg_ids and len(set(pkg_ids)) < 2:
+                                    msg = (
+                                        f"Multi-package completeness failed: {nm} has {len(set(pkg_ids))} "
+                                        f"distinct bid package(s); expected >= 2."
+                                    )
+                                    blocking.append(msg)
+                                    directives.append(f"Include all distinct bid packages in {nm}.")
+                            # Generic bearing pressure & FS sanity on any list of foundation/pad dicts
+                            for val in obj.values():
+                                if isinstance(val, list) and val and all(isinstance(r, dict) for r in val):
+                                    rows.extend(val)
+                        elif isinstance(obj, list):
+                            rows.extend(r for r in obj if isinstance(r, dict))
+                    elif low.endswith(".csv"):
+                        for r in _csv.DictReader(io.StringIO(zf.read(nm).decode("utf-8", "replace"))):
+                            rows.append(dict(r))
+
+                    if not rows:
+                        continue
+
+                    # Generic bearing pressure scale trap (psf entered as ksf) & bearing FS floor
+                    for i, item in enumerate(rows):
+                        if not any(k in item for k in ("q_allow_ksf", "q_service_ksf", "bearing_fs")):
+                            continue
+                        rid = str(item.get("id") or f"item_{i + 1}")
+                        for pkey in ("q_allow_ksf", "q_service_ksf"):
+                            raw_p = item.get(pkey)
+                            if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
+                                if not math.isfinite(float(raw_p)):
+                                    msg = f"Non-finite bearing pressure on {rid}.{pkey}={raw_p}."
+                                    blocking.append(msg)
+                                    directives.append(f"Provide a finite positive ksf value for {rid}.{pkey}.")
                                     continue
-                                fu = self.check_unit_consistency(fid, fv, u_act, u_exp)
-                                findings.append(fu)
-                                if not fu.passed:
-                                    blocking.append(fu.message)
-                                    if fu.repair_directive:
-                                        directives.append(fu.repair_directive)
-                            # Check voltage drop multiplier trap (2 vs sqrt(3)) if vd_pct reported
-                            try:
-                                phases = int(float(r["phases"]))
-                                cur_a = float(r["current_a"])
-                                len_ft = float(r["length_ft"])
-                                cmil = float(r["circular_mils"])
-                                volts = float(r["voltage_v"])
-                            except (TypeError, ValueError) as exc:
-                                blocking.append(f"Circuit {cid} has non-numeric voltage-drop schedule field(s): {exc}.")
-                                directives.append(f"Provide finite numeric schedule fields for circuit {cid}.")
-                                continue
-                            if (
-                                not all(math.isfinite(v) for v in (cur_a, len_ft, cmil, volts))
-                                or phases not in (1, 3)
-                                or cmil <= 0
-                                or volts <= 0
-                            ):
-                                blocking.append(f"Circuit {cid} has non-finite or invalid voltage-drop inputs.")
-                                directives.append(f"Provide finite positive inputs and phases in {{1, 3}} for circuit {cid}.")
-                                continue
-                            rep_vd = r.get("vd_pct") if r.get("vd_pct") not in (None, "") else r.get("voltage_drop_pct")
-                            if rep_vd not in (None, ""):
-                                try:
-                                    rep_f = float(rep_vd)
-                                except (TypeError, ValueError):
-                                    blocking.append(f"Voltage-drop claim on {cid} is non-numeric: {rep_vd!r}.")
-                                    directives.append(f"Provide a finite numeric vd_pct for {cid}.")
-                                else:
-                                    if not math.isfinite(rep_f):
-                                        blocking.append(f"Voltage-drop claim on {cid} is non-finite: {rep_vd!r}.")
-                                        directives.append(f"Provide a finite numeric vd_pct for {cid}.")
-                                    else:
-                                        mat = str(r.get("conductor") or r.get("material") or "Cu").strip().lower()
-                                        k_const = 21.2 if mat in ("al", "aluminum", "aluminium") else 12.9
-                                        exp_mult = math.sqrt(3.0) if phases == 3 else 2.0
-                                        trap_mult = 2.0 if phases == 3 else math.sqrt(3.0)
-                                        exp_pct = (exp_mult * k_const * cur_a * len_ft / cmil) / volts * 100.0
-                                        trap_pct = (trap_mult * k_const * cur_a * len_ft / cmil) / volts * 100.0
-                                        if exp_pct > 0 and abs(rep_f - trap_pct) / max(trap_pct, 1e-9) < 0.03 and abs(rep_f - exp_pct) / exp_pct > 0.08:
-                                            if phases == 3:
-                                                msg = (
-                                                    f"3-phase voltage drop factor trap on {cid}: reported vd_pct={rep_f:.3f}% "
-                                                    f"matches single-phase 2*K*I*L ({trap_pct:.3f}%) instead of 3-phase sqrt(3)*K*I*L ({exp_pct:.3f}%)."
-                                                )
-                                                directives.append(
-                                                    f"Use 3-phase sqrt(3)*K*I*L and L-L voltage base for {cid} %VD instead of single-phase factor 2."
-                                                )
-                                            else:
-                                                msg = (
-                                                    f"1-phase voltage drop factor trap on {cid}: reported vd_pct={rep_f:.3f}% "
-                                                    f"matches 3-phase sqrt(3)*K*I*L ({trap_pct:.3f}%) instead of 1-phase 2*K*I*L ({exp_pct:.3f}%)."
-                                                )
-                                                directives.append(
-                                                    f"Use 1-phase 2*K*I*L for {cid} %VD instead of 3-phase factor sqrt(3)."
-                                                )
-                                            blocking.append(msg)
+                                punit = str(item.get("pressure_unit") or "ksf")
+                                f_u = self.check_unit_consistency(
+                                    check_id=f"{rid}:{pkey}",
+                                    value=float(raw_p),
+                                    actual_unit=punit,
+                                    expected_unit="ksf",
+                                )
+                                findings.append(f_u)
+                                if not f_u.passed:
+                                    blocking.append(f_u.message)
+                                    if f_u.repair_directive:
+                                        directives.append(f_u.repair_directive)
+                                elif punit.strip().lower() == "ksf" and float(raw_p) > 200.0:
+                                    msg = (
+                                        f"Unit/scale trap on {rid}.{pkey}={raw_p} ksf "
+                                        f"(likely psf entered without /1000 conversion to ksf)."
+                                    )
+                                    blocking.append(msg)
+                                    directives.append(
+                                        f"Convert {rid}.{pkey} from psf to ksf (divide by 1000) so bearing pressure is in ksf."
+                                    )
+                        fs_val = item.get("bearing_fs") if "bearing_fs" in item else item.get("fs")
+                        if isinstance(fs_val, (int, float)) and not isinstance(fs_val, bool):
+                            fs_f = float(fs_val)
+                            if not math.isfinite(fs_f) or fs_f < 3.0:
+                                msg = f"Bearing item {rid} static bearing FS={fs_val} < 3.0."
+                                blocking.append(msg)
+                                directives.append(f"Resize {rid} footing/piers so static bearing FS >= 3.0.")
+
+                    # Generic electrical voltage-drop factor trap check (1-ph 2*K*I*L vs 3-ph sqrt(3)*K*I*L)
+                    vd_errs, vd_dirs = verify_voltage_drop_rows(rows, nm)
+                    blocking.extend(vd_errs)
+                    directives.extend(vd_dirs)
         except Exception as exc:
             blocking.append(f"checks-judge manifest check failed closed: {exc}")
             directives.append("Ensure submission.zip contains valid UTF-8 JSON/CSV deliverables matching the task schema.")
@@ -1382,16 +1293,13 @@ class EngineeringVerifier:
         deliverable_paths: Sequence[str] | None = None,
         deliverable: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Run the matched domain verifier, or return a clean unmatched payload."""
-        entry = get_domain_verifier(task_id) if task_id else None
-        if entry is None:
-            matched = match_domain_verifiers(
-                instruction=instruction,
-                deliverable_paths=deliverable_paths or (),
-                task_id=task_id,
-                max_matches=1,
-            )
-            entry = matched[0] if matched else None
+        """Run the matched discipline verifier, or return a clean unmatched payload."""
+        matched = match_domain_verifiers(
+            instruction=instruction,
+            deliverable_paths=deliverable_paths or (),
+            max_matches=1,
+        )
+        entry = matched[0] if matched else None
         if entry is None:
             return {
                 "matched": False,
@@ -1426,12 +1334,13 @@ class EngineeringVerifier:
                 if text and text not in repair_directives:
                     repair_directives.append(text)
 
-        # P1-2: checks-judge automatic unit consistency & multi-package manifest checks
-        if entry.grading == "checks-judge" or entry.task_id in (
-            "eor-review-corrections",
-            "foundation-strategy",
-            "lv-cable-sizing",
-        ):
+        # P1-2: Content-driven unit consistency & multi-package manifest checks
+        has_zip = (
+            (root_path / "output" / "submission.zip").is_file()
+            or (root_path / "submission.zip").is_file()
+            or (root_path.is_dir() and any(root_path.rglob("submission.zip")))
+        )
+        if entry.grading == "checks-judge" or deliverable is not None or has_zip:
             judge_findings, judge_errors, judge_dirs = self.check_checks_judge_deliverable(
                 entry.task_id,
                 root_path,

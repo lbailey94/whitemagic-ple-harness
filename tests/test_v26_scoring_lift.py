@@ -22,10 +22,7 @@ from harness.deliverables import (
     build_self_check_command,
     extract_marker_json,
 )
-from harness.domain_verifiers import (
-    verifier_roof_deck_design,
-    verifier_wind_diaphragm_shear,
-)
+from harness.domain_verifiers import discipline_structural
 from tests.test_deliverables_v22 import _make_minimal_xlsx_bytes
 from tests.test_protocol import _text_turn, _tool_turn
 from tests.test_vision_and_pacing import _run_ws_agent
@@ -403,70 +400,32 @@ def test_zdr_runtime_allows_internal_docker_and_rejects_remote_http() -> None:
 
 
 def test_ple_bundle_verifiers_and_check_xlsx_bytes(tmp_path: Path) -> None:
-    # A. Wind diaphragm real PLE ZIP: pass vs 1-row stub / inf / 3-row register
-    wind_root = tmp_path / "wind_ok"
-    wind_zip = wind_root / "output" / "submission.zip"
-    wind_zip.parent.mkdir(parents=True)
-    with zipfile.ZipFile(wind_zip, "w") as zf:
+    # A. Discipline-general structural verifier: pass vs non-finite cells
+    struct_ok = tmp_path / "struct_ok"
+    ok_zip = struct_ok / "output" / "submission.zip"
+    ok_zip.parent.mkdir(parents=True)
+    with zipfile.ZipFile(ok_zip, "w") as zf:
         zf.writestr("lateral_schedule.xlsx", _wind_lateral_xlsx_bytes())
         zf.writestr("constraint_register.xlsx", _register_xlsx_bytes(8))
         zf.writestr("diaphragm_plan.dxf", _good_dxf_bytes())
         zf.writestr("calculations.pdf", _good_pdf_bytes())
         zf.writestr("design_basis.md", _good_md_bytes())
-    assert verifier_wind_diaphragm_shear.verify_deliverables(wind_root)["passed"] is True
+    assert discipline_structural.verify_deliverables(struct_ok)["passed"] is True
 
-    wind_bad = tmp_path / "wind_bad"
-    wind_bad_zip = wind_bad / "output" / "submission.zip"
-    wind_bad_zip.parent.mkdir(parents=True)
-    with zipfile.ZipFile(wind_bad_zip, "w") as zf:
-        zf.writestr("lateral_schedule.xlsx", _wind_lateral_xlsx_bytes(stub=True, drift_inf=True))
+    struct_bad = tmp_path / "struct_bad"
+    bad_zip = struct_bad / "output" / "submission.zip"
+    bad_zip.parent.mkdir(parents=True)
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("lateral_schedule.xlsx", _wind_lateral_xlsx_bytes(stub=False, drift_inf=True))
         zf.writestr("constraint_register.xlsx", _register_xlsx_bytes(3))
         zf.writestr("diaphragm_plan.dxf", _good_dxf_bytes())
         zf.writestr("calculations.pdf", _good_pdf_bytes())
         zf.writestr("design_basis.md", _good_md_bytes())
-    wind_bad_res = verifier_wind_diaphragm_shear.verify_deliverables(wind_bad)
-    assert wind_bad_res["passed"] is False
-    assert any("1-row stub" in err or "non-finite" in err for err in wind_bad_res["blocking_errors"])
-    assert any("constraint_register.xlsx" in err for err in wind_bad_res["blocking_errors"])
+    bad_res = discipline_structural.verify_deliverables(struct_bad)
+    assert bad_res["passed"] is False
+    assert any("Non-finite" in err for err in bad_res["blocking_errors"])
 
-    # B. Roof deck real PLE ZIP: pass vs 1-row Z1 dummy / duplicate drifts / inf / 3-row register
-    roof_root = tmp_path / "roof_ok"
-    roof_zip = roof_root / "output" / "submission.zip"
-    roof_zip.parent.mkdir(parents=True)
-    with zipfile.ZipFile(roof_zip, "w") as zf:
-        zf.writestr("deck_design.xlsx", _roof_deck_xlsx_bytes())
-        zf.writestr("constraint_register.xlsx", _register_xlsx_bytes(8))
-        zf.writestr("roof_deck_plan.dxf", _good_dxf_bytes())
-        zf.writestr("design_basis.md", _good_md_bytes())
-    assert verifier_roof_deck_design.verify_deliverables(roof_root)["passed"] is True
-
-    roof_bad = tmp_path / "roof_bad"
-    roof_bad_zip = roof_bad / "output" / "submission.zip"
-    roof_bad_zip.parent.mkdir(parents=True)
-    with zipfile.ZipFile(roof_bad_zip, "w") as zf:
-        zf.writestr("deck_design.xlsx", _roof_deck_xlsx_bytes(one_row_z1=True))
-        zf.writestr("constraint_register.xlsx", _register_xlsx_bytes(3))
-        zf.writestr("roof_deck_plan.dxf", _good_dxf_bytes())
-        zf.writestr("design_basis.md", _good_md_bytes())
-    roof_bad_res = verifier_roof_deck_design.verify_deliverables(roof_bad)
-    assert roof_bad_res["passed"] is False
-    assert "stub_deck_sheets" in roof_bad_res["blocking_errors"]
-    assert "sparse_constraint_register" in roof_bad_res["blocking_errors"]
-
-    roof_dup = tmp_path / "roof_dup"
-    roof_dup_zip = roof_dup / "output" / "submission.zip"
-    roof_dup_zip.parent.mkdir(parents=True)
-    with zipfile.ZipFile(roof_dup_zip, "w") as zf:
-        zf.writestr("deck_design.xlsx", _roof_deck_xlsx_bytes(dup_drifts=True, inf_cell=True))
-        zf.writestr("constraint_register.xlsx", _register_xlsx_bytes(8))
-        zf.writestr("roof_deck_plan.dxf", _good_dxf_bytes())
-        zf.writestr("design_basis.md", _good_md_bytes())
-    roof_dup_res = verifier_roof_deck_design.verify_deliverables(roof_dup)
-    assert roof_dup_res["passed"] is False
-    assert "nonfinite_or_formula_error" in roof_dup_res["blocking_errors"]
-    assert "duplicate_placeholder_drifts" in roof_dup_res["blocking_errors"]
-
-    # C. check_xlsx_bytes generalizable checks: inf/nan, <8 register rows, >=50% 1-row skeleton sheets
+    # B. check_xlsx_bytes generalizable checks: inf/nan, <8 register rows, >=50% 1-row skeleton sheets
     bad_xlsx = tmp_path / "general_bad.xlsx"
     bad_xlsx.write_bytes(
         _make_minimal_xlsx_bytes({

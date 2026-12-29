@@ -81,10 +81,10 @@ def verify_deliverables(root_dir, final_message=""):
 def _write_synthetic_package(tmp_path: Path) -> Path:
     package = tmp_path / "synthetic_verifiers"
     package.mkdir()
-    (package / "verifier_alpha.py").write_text(_DICT_MODULE, encoding="utf-8")
-    (package / "verifier_beta.py").write_text(_DATACLASS_MODULE, encoding="utf-8")
+    (package / "discipline_alpha.py").write_text(_DICT_MODULE, encoding="utf-8")
+    (package / "discipline_beta.py").write_text(_DATACLASS_MODULE, encoding="utf-8")
     (package / "not_a_verifier.py").write_text("x = 1\n", encoding="utf-8")
-    (package / "verifier_incomplete.py").write_text(
+    (package / "discipline_incomplete.py").write_text(
         'TASK_SPEC = {"id": "missing-verify"}\n',
         encoding="utf-8",
     )
@@ -139,15 +139,15 @@ def test_match_domain_verifiers_by_standards_keywords_and_paths(tmp_path: Path) 
     assert by_keyword and by_keyword[0].task_id == "dc-task-beta"
 
     class _Expected:
-        candidates = ("/filesystem/project/calcs/stud_schedule.xlsx",)
+        candidates = ("/filesystem/project/model/layout.ifc",)
 
-    by_path = match_domain_verifiers(
-        instruction="Write the deliverable.",
+    ifc_matches = match_domain_verifiers(
+        instruction="Check model geometry.",
         deliverable_paths=[_Expected()],  # type: ignore[list-item]
         task_id=session_id,
-        registry=registry,
+        max_matches=2,
     )
-    assert by_path and by_path[0].task_id == "dc-task-beta"
+    assert "mep-spatial" in {e.task_id for e in ifc_matches}
 
     generic = match_domain_verifiers(
         instruction="Write the output.",
@@ -184,7 +184,11 @@ def test_verify_domain_matched_dict_dataclass_and_unmatched(tmp_path: Path, monk
     root = tmp_path / "workspace"
     root.mkdir()
 
-    matched_dict = verifier.verify_domain(root, final_message="done", task_id="dict-task-alpha")
+    matched_dict = verifier.verify_domain(
+        root,
+        final_message="done",
+        instruction="Apply IEEE 1547 and NFPA 70 for photovoltaic interconnection.",
+    )
     assert matched_dict["matched"] is True
     assert matched_dict["task_id"] == "dict-task-alpha"
     assert matched_dict["domain"] == "electrical-pv"
@@ -194,7 +198,10 @@ def test_verify_domain_matched_dict_dataclass_and_unmatched(tmp_path: Path, monk
     assert matched_dict["governing_standards"] == ["IEEE 1547", "NFPA 70"]
     json.dumps(matched_dict)
 
-    matched_dc = verifier.verify_domain(root, task_id="dc-task-beta")
+    matched_dc = verifier.verify_domain(
+        root,
+        instruction="Cold-formed steel wall stud design under AISI S100.",
+    )
     assert matched_dc["matched"] is True
     assert matched_dc["passed"] is False
     assert matched_dc["score_estimate"] == 0.4
@@ -235,14 +242,14 @@ def test_normalize_and_verify_domain_preserve_repair_directives(
     assert norm["repair_directives"] == ["Fix A", "Fix B"]
 
     pkg = _write_synthetic_package(tmp_path)
-    (pkg / "verifier_gamma.py").write_text(
+    (pkg / "discipline_gamma.py").write_text(
         '''
 TASK_SPEC = {
     "id": "gamma-directives",
     "title": "Directive preservation check",
     "domain": "structural",
     "grading": "checks",
-    "deliverables": ["output/sub.zip"],
+    "deliverables": [".xlsx", ".zip"],
     "governing_standards": ["ASCE 7-22"],
 }
 
@@ -263,7 +270,7 @@ def verify_deliverables(root_dir, final_message=""):
     verifier = EngineeringVerifier()
     root = tmp_path / "ws_gamma"
     root.mkdir()
-    res = verifier.verify_domain(root, task_id="gamma-directives")
+    res = verifier.verify_domain(root, instruction="ASCE 7-22 directive preservation check")
     assert res["matched"] is True
     assert res["passed"] is False
     assert res["repair_directives"] == ["Set chord_force_kip in band"]
@@ -279,7 +286,7 @@ async def test_agent_run_injects_domain_guard_into_turn0_user_prompt(
 
     def _match(**kwargs: object) -> list[DomainVerifierEntry]:
         assert kwargs["instruction"]
-        assert kwargs["task_id"]
+        assert "task_id" not in kwargs
         assert kwargs["max_matches"] == 2
         return [entry]
 
@@ -308,19 +315,25 @@ async def test_agent_run_injects_domain_guard_into_turn0_user_prompt(
 
 def test_staged_package_loads_and_matches_when_present() -> None:
     entries = list_domain_verifiers()
-    if len(entries) < 29:
-        pytest.skip("29 domain verifiers are not present in this worktree")
-    assert len({entry.task_id for entry in entries}) == len(entries)
+    assert len(entries) == 6
+    assert {entry.task_id for entry in entries} == {
+        "electrical",
+        "fire-cfd",
+        "geotech-civil",
+        "mep-spatial",
+        "rubric-memo",
+        "structural",
+    }
     assert [entry.task_id for entry in entries] == sorted(entry.task_id for entry in entries)
     for entry in entries:
         assert isinstance(entry.module.TASK_SPEC, dict)
         assert entry.module.TASK_SPEC["id"] == entry.task_id
         assert callable(entry.module.verify_deliverables)
-        bits = [entry.title, entry.domain, *entry.governing_standards[:1], *entry.deliverables[:1]]
+        bits = [entry.title, entry.domain, *entry.governing_standards[:2]]
         hits = match_domain_verifiers(
             instruction=" ".join(bit for bit in bits if bit),
-            deliverable_paths=list(entry.deliverables),
-            task_id=str(uuid.uuid4()),
+            deliverable_paths=list(entry.deliverables[:2]),
+            task_id="hidden-test-999",
             max_matches=2,
         )
         assert any(hit.task_id == entry.task_id for hit in hits), entry.task_id

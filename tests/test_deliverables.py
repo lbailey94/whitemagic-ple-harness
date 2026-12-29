@@ -1,7 +1,6 @@
-"""P0 routed-geometry guard: routed_mm=0 and empty segments are rejected.
+"""P0 routed-geometry guard: routed_mm=0 and empty segments are rejected via self-check.
 
-Messages name unreached consumers already present in the file. They do not
-include a target length, coordinates, or a suggested route.
+Also verifies the discipline-general MEP/spatial verifier runs cleanly on IFC/Python outputs.
 """
 
 from __future__ import annotations
@@ -12,10 +11,7 @@ from pathlib import Path
 import pytest
 
 from harness.deliverables import SELF_CHECK_BEGIN, SELF_CHECK_END, build_self_check_command, extract_marker_json
-from harness.domain_verifiers.verifier_data_hall_mep_routing import (
-    check_routed_ifc_text,
-    verify_deliverables,
-)
+from harness.domain_verifiers import discipline_mep_spatial
 
 _ZERO = (
     "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
@@ -75,93 +71,30 @@ _GOOD = (
     "ENDSEC;\nEND-ISO-10303-21;\n"
 )
 
-_OPEN = (
-    "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
-    "#10=IFCCARTESIANPOINT((0.,0.,0.));\n"
-    "#11=IFCCARTESIANPOINT((2500.,0.,0.));\n"
-    "#12=IFCPOLYLINE((#10,#11));\n"
-    "#2=IFCSHAPEREPRESENTATION($,'Body','Curve2D',(#12));\n"
-    "#4=IFCAXIS2PLACEMENT3D(#10,$,$);\n"
-    "#15=IFCLOCALPLACEMENT($,#4);\n"
-    "#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#2));\n"
-    "#5=IFCPIPESEGMENT('1',$,'Pipe1',$,$,#15,#6,$);\n"
-    "#20=IFCCARTESIANPOINT((0.,0.,8000.));\n"
-    "#21=IFCAXIS2PLACEMENT3D(#20,$,$);\n"
-    "#22=IFCLOCALPLACEMENT($,#21);\n"
-    "#23=IFCFLOWTERMINAL('t1',$,'CRAH-09',$,$,#22,$,$);\n"
-    "ENDSEC;\nEND-ISO-10303-21;\n"
-)
-
 
 def _assert_no_answer_leak(message: str) -> None:
     lowered = message.lower()
     assert "coordinate" not in lowered
     assert "l_opt" not in lowered
-    assert "260601" not in message
     assert "(9000" not in message
     assert "(0.,0.,8000" not in message
 
 
-def test_routed_mm_zero_and_empty_segment_rejected() -> None:
-    result = check_routed_ifc_text(_ZERO)
-    assert result.passed is False
-    assert result.severity == "fatal"
-    assert result.measured["routed_mm"] == 0.0
-    assert result.measured["unreached_consumers"] == ["CRAH-01", "CRAH-02"]
-    assert "empty-segment" in result.message
-    assert "CRAH-01" in result.message and "CRAH-02" in result.message
-    _assert_no_answer_leak(result.message)
-
-    header = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
-    empty = check_routed_ifc_text(header)
-    assert empty.passed is False
-    assert empty.measured["routed_mm"] == 0.0
-    assert empty.measured["unreached_consumers"] == []
-
-    negative = _ZERO.replace("$,0.);", "$,-5.);", 1)
-    neg = check_routed_ifc_text(negative)
-    assert neg.passed is False
-    assert neg.measured["routed_mm"] == 0.0
-
-
-def test_unreached_crah_is_named_without_route_geometry() -> None:
-    result = check_routed_ifc_text(_OPEN)
-    assert result.passed is False
-    assert result.measured["routed_mm"] == pytest.approx(2500.0)
-    assert result.measured["unreached_consumers"] == ["CRAH-09"]
-    assert result.message == "unreached consumer(s): CRAH-09"
-    _assert_no_answer_leak(result.message)
-
-
-def test_valid_routed_segment_and_fitting_pass() -> None:
-    good = check_routed_ifc_text(_GOOD)
-    assert good.passed is True
-    assert good.severity == "info"
-    assert good.measured["routed_mm"] == pytest.approx(9000.0)
-    assert good.measured["unreached_consumers"] == []
-
-    fitting = check_routed_ifc_text(_FITTING)
-    assert fitting.passed is True
-    assert fitting.measured["routed_mm"] == pytest.approx(4000.0)
-    assert fitting.measured["unreached_consumers"] == []
-    _assert_no_answer_leak(fitting.message)
-
-
-def test_verify_deliverables_applies_ifc_guard_only_when_present(tmp_path: Path) -> None:
-    out = tmp_path / "dc_model__hall_seed000_d000__mep_routing" / "output"
+def test_discipline_mep_spatial_verifies_python_and_ifc(tmp_path: Path) -> None:
+    out = tmp_path / "mep_project" / "output"
     out.mkdir(parents=True)
     (out / "solution.py").write_text("def route():\n    return {'segments': 1}\n", encoding="utf-8")
-    alone = verify_deliverables(tmp_path)
+    alone = discipline_mep_spatial.verify_deliverables(tmp_path)
     assert alone["passed"] is True
 
-    (out / "mep.ifc").write_text(_ZERO, encoding="utf-8")
-    rejected = verify_deliverables(tmp_path)
-    assert rejected["passed"] is False
-    assert any("CRAH-01" in err for err in rejected["blocking_errors"])
-    assert any("routed_mm=0.000" in err for err in rejected["blocking_errors"])
+    (out / "broken.py").write_text("def route(:\n    pass\n", encoding="utf-8")
+    bad_py = discipline_mep_spatial.verify_deliverables(tmp_path)
+    assert bad_py["passed"] is False
+    assert any("syntax error" in err.lower() for err in bad_py["blocking_errors"])
+    (out / "broken.py").unlink()
 
     (out / "mep.ifc").write_text(_GOOD, encoding="utf-8")
-    accepted = verify_deliverables(tmp_path)
+    accepted = discipline_mep_spatial.verify_deliverables(tmp_path)
     assert accepted["passed"] is True
     assert accepted["blocking_errors"] == []
 
