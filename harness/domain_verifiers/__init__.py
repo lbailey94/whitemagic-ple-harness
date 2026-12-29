@@ -1,10 +1,11 @@
 # Copyright 2026 WhiteMagic Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Discover Apache-2.0 domain verifiers and match them by engineering guardrails.
+"""Discover Apache-2.0 discipline-general verifiers and match by engineering domain.
 
-Matching uses task ids, deliverable path patterns, governing-standard codes, and
-domain/title keywords. It never injects answer keys.
+Fair-play invariant: matching uses ONLY governing-standard codes, engineering
+discipline/domain keywords, and generic artifact file extensions. It NEVER
+matches or branches on task IDs, dev paths, or answer keys.
 """
 
 from __future__ import annotations
@@ -22,14 +23,19 @@ from typing import Any, Mapping, Sequence
 
 _DEFAULT_REGISTRY: dict[str, DomainVerifierEntry] | None = None
 
-_GENERIC_PARTS = frozenset({
-    "filesystem",
-    "app",
-    "files",
-    "tools",
-    ".apps_data",
-    "output",
-    "submission.zip",
+_GENERIC_EXTS = frozenset({
+    ".ifc",
+    ".xlsx",
+    ".xls",
+    ".dxf",
+    ".dwg",
+    ".py",
+    ".md",
+    ".txt",
+    ".pdf",
+    ".zip",
+    ".json",
+    ".csv",
 })
 
 _ORGS = (
@@ -41,6 +47,7 @@ _ORGS = (
     "ASTM",
     "ASHRAE",
     "IBC",
+    "IFC",
     "AISC",
     "NEC",
     "IEC",
@@ -57,6 +64,11 @@ _ORGS = (
     "IPC",
     "IECC",
     "TMS",
+    "NDS",
+    "SFPE",
+    "SMACNA",
+    "FHWA",
+    "USACE",
 )
 _ORG_ALT = "|".join(_ORGS)
 _CODE_RE = re.compile(
@@ -64,7 +76,7 @@ _CODE_RE = re.compile(
     re.IGNORECASE,
 )
 _ORG_RE = re.compile(rf"\b({_ORG_ALT})\b", re.IGNORECASE)
-_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{3,}")
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{2,}")
 
 _STOPWORDS = frozenset({
     "with", "from", "that", "this", "into", "your", "have", "will", "must",
@@ -82,7 +94,7 @@ _STOPWORDS = frozenset({
 
 @dataclass(frozen=True)
 class DomainVerifierEntry:
-    """One discovered ``verifier_*.py`` module and its task spec."""
+    """One discovered ``discipline_*.py`` module and its discipline spec."""
 
     task_id: str
     module_name: str
@@ -93,13 +105,14 @@ class DomainVerifierEntry:
     governing_standards: tuple[str, ...]
     fatal_traps: tuple[str, ...]
     module: ModuleType
+    keywords: tuple[str, ...] = ()
 
 
 def load_domain_verifiers(
     package_dir: Path | None = None,
     force_reload: bool = False,
 ) -> dict[str, DomainVerifierEntry]:
-    """Load ``verifier_*.py`` modules from the package directory or ``package_dir``."""
+    """Load ``discipline_*.py`` modules from the package directory or ``package_dir``."""
     global _DEFAULT_REGISTRY
     if package_dir is None:
         if _DEFAULT_REGISTRY is not None and not force_reload:
@@ -111,16 +124,16 @@ def load_domain_verifiers(
 
 
 def list_domain_verifiers() -> list[DomainVerifierEntry]:
-    """Return discovered verifiers sorted by ``task_id``."""
+    """Return discovered discipline verifiers sorted by discipline id."""
     registry = load_domain_verifiers()
     return [registry[key] for key in sorted(registry)]
 
 
-def get_domain_verifier(task_id: str) -> DomainVerifierEntry | None:
-    """Return the verifier registered under ``task_id``, if any."""
-    if not task_id:
+def get_domain_verifier(discipline_id: str) -> DomainVerifierEntry | None:
+    """Return the discipline verifier registered under ``discipline_id``, if any."""
+    if not discipline_id:
         return None
-    return load_domain_verifiers().get(str(task_id))
+    return load_domain_verifiers().get(str(discipline_id))
 
 
 def match_domain_verifiers(
@@ -131,7 +144,12 @@ def match_domain_verifiers(
     min_score: float = 1.5,
     registry: Mapping[str, DomainVerifierEntry] | None = None,
 ) -> list[DomainVerifierEntry]:
-    """Rank verifiers by guardrail overlap. Fair-play: no answer keys."""
+    """Rank discipline verifiers by standards, keywords, and artifact extensions.
+
+    Fair-play rule: ``task_id`` is accepted solely for backward-compatible
+    function signatures and is COMPLETELY IGNORED during scoring and ranking.
+    """
+    del task_id  # Explicitly unused for Fair-Play compliance.
     if max_matches <= 0:
         return []
     entries = list((registry if registry is not None else load_domain_verifiers()).values())
@@ -139,8 +157,7 @@ def match_domain_verifiers(
     scored: list[tuple[float, DomainVerifierEntry]] = []
     for entry in entries:
         score = (
-            _score_task_id(entry, instruction, task_id)
-            + _score_paths(entry, paths, instruction)
+            _score_extensions(entry, paths, instruction)
             + _score_standards(entry, instruction)
             + _score_keywords(entry, instruction)
         )
@@ -237,7 +254,7 @@ def _discover(package_dir: Path, *, packaged: bool, reload: bool) -> dict[str, D
     registry: dict[str, DomainVerifierEntry] = {}
     if not package_dir.is_dir():
         return registry
-    for path in sorted(package_dir.glob("verifier_*.py")):
+    for path in sorted(package_dir.glob("discipline_*.py")):
         if not path.is_file():
             continue
         if packaged and __package__:
@@ -260,10 +277,10 @@ def _import_packaged(stem: str, reload: bool) -> ModuleType:
 def _import_file(path: Path) -> ModuleType:
     """Load a file module, registering it before exec so 3.12 dataclasses resolve."""
     token = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:10]
-    mod_name = f"_wm_domain_{path.stem}_{token}"
+    mod_name = f"_wm_discipline_{path.stem}_{token}"
     spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load domain verifier from {path}")
+        raise ImportError(f"Cannot load discipline verifier from {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     try:
@@ -279,19 +296,20 @@ def _entry_from_module(module: ModuleType) -> DomainVerifierEntry | None:
     verify = getattr(module, "verify_deliverables", None)
     if not isinstance(spec, dict) or not callable(verify):
         return None
-    task_id = str(spec.get("id") or "").strip()
-    if not task_id:
+    discipline_id = str(spec.get("id") or "").strip()
+    if not discipline_id:
         return None
     return DomainVerifierEntry(
-        task_id=task_id,
+        task_id=discipline_id,
         module_name=str(getattr(module, "__name__", "") or ""),
         title=str(spec.get("title") or ""),
-        domain=str(spec.get("domain") or ""),
+        domain=str(spec.get("domain") or discipline_id),
         grading=str(spec.get("grading") or ""),
         deliverables=_as_tuple(spec.get("deliverables")),
         governing_standards=_as_tuple(spec.get("governing_standards")),
         fatal_traps=_as_tuple(spec.get("fatal_traps")),
         module=module,
+        keywords=_as_tuple(spec.get("keywords")),
     )
 
 
@@ -325,56 +343,41 @@ def _coerce_paths(deliverable_paths: Sequence[Any] | None) -> list[str]:
     return paths
 
 
-def _meaningful_parts(path: str) -> list[str]:
-    parts: list[str] = []
-    for raw in str(path).replace("\\", "/").split("/"):
-        seg = raw.strip()
-        if not seg or seg in {".", ".."}:
+def _extract_extensions(items: Sequence[str]) -> set[str]:
+    exts: set[str] = set()
+    for raw in items:
+        s = str(raw).strip().lower()
+        if not s:
             continue
-        if seg.casefold() in _GENERIC_PARTS:
+        if s.startswith(".") and s in _GENERIC_EXTS:
+            exts.add(s)
             continue
-        parts.append(seg.casefold())
-    return parts
+        suf = Path(s).suffix.lower()
+        if suf in _GENERIC_EXTS:
+            exts.add(suf)
+    return exts
 
 
-def _score_task_id(entry: DomainVerifierEntry, instruction: str, task_id: str | None) -> float:
-    eid = entry.task_id.strip()
-    if not eid:
+def _score_extensions(entry: DomainVerifierEntry, paths: Sequence[str], instruction: str) -> float:
+    """Score solely on generic artifact extensions (e.g. .ifc, .dxf, .py, .xlsx)."""
+    entry_exts = _extract_extensions(entry.deliverables)
+    if not entry_exts:
         return 0.0
-    el = eid.casefold()
+    query_exts = _extract_extensions(paths)
+    # Only give strong signal for specialized engineering extensions; generic .zip/.md alone
+    # shouldn't spuriously match unrelated instructions.
+    special_exts = {".ifc": 1.6, ".dxf": 1.4, ".dwg": 1.4, ".py": 1.0, ".xlsx": 0.6, ".csv": 0.5, ".json": 0.4}
     score = 0.0
-    if task_id:
-        tl = str(task_id).strip().casefold()
-        if tl == el:
-            score += 6.0
-        elif len(el) >= 8 and (el in tl or (len(tl) >= 8 and tl in el)):
-            score += 4.0
-    if len(el) >= 8 and el in (instruction or "").casefold():
-        score += 4.0
-    return score
-
-
-def _score_paths(entry: DomainVerifierEntry, paths: Sequence[str], instruction: str) -> float:
-    best = 0.0
     haystack = (instruction or "").casefold()
-    entry_rels = [parts for parts in (_meaningful_parts(item) for item in entry.deliverables) if parts]
-    query_rels = [parts for parts in (_meaningful_parts(item) for item in paths) if parts]
-    for parts in entry_rels:
-        base = parts[-1]
-        rel = "/".join(parts)
-        if len(base) >= 5 and base in haystack:
-            best = max(best, 1.6)
-        if len(rel) >= 8 and rel in haystack:
-            best = max(best, 2.2)
-        for query in query_rels:
-            part = 0.0
-            if base == query[-1]:
-                part += 1.6
-            qrel = "/".join(query)
-            if len(parts) >= 2 and (rel in qrel or qrel in rel):
-                part += 0.6
-            best = max(best, part)
-    return best
+    for ext in entry_exts:
+        w = special_exts.get(ext, 0.0)
+        if w <= 0.0:
+            continue
+        if ext in query_exts:
+            score += w
+        elif ext in haystack:
+            score += w * 0.75
+    return min(2.4, score)
 
 
 def _norm_code(code: str) -> str:
@@ -417,7 +420,7 @@ def _keywords(*texts: str) -> list[str]:
             if "-" in token:
                 pieces.extend(part.casefold() for part in token.split("-"))
             for piece in pieces:
-                if len(piece) < 4 or piece in _STOPWORDS or piece in seen:
+                if len(piece) < 3 or piece in _STOPWORDS or piece in seen:
                     continue
                 seen.add(piece)
                 found.append(piece)
@@ -426,19 +429,23 @@ def _keywords(*texts: str) -> list[str]:
 
 def _score_keywords(entry: DomainVerifierEntry, instruction: str) -> float:
     inst = (instruction or "").casefold()
+    if not inst:
+        return 0.0
     score = 0.0
-    title = entry.title.strip()
-    if len(title) >= 8 and title.casefold() in inst:
-        score += 3.0
-    domain = entry.domain.strip()
-    if len(domain) >= 4 and domain.casefold() in inst:
-        score += 1.5
     hits = 0
-    for keyword in _keywords(entry.domain, entry.title):
-        if re.search(rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", inst):
+    # Explicit multi-word or domain keywords from TASK_SPEC
+    for kw in entry.keywords:
+        kl = kw.strip().casefold()
+        if not kl:
+            continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(kl)}(?![a-z0-9])", inst):
+            hits += 1
+    # Title / domain fallback tokens
+    for kw in _keywords(entry.domain, entry.title):
+        if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", inst):
             hits += 1
     if hits:
-        score += min(3.0, 0.8 * hits)
+        score += min(4.0, 0.9 * hits)
     return score
 
 

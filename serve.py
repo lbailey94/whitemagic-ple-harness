@@ -1834,9 +1834,6 @@ class Agent:
                 "scenario",
                 "diaphragm",
                 "roof deck",
-                "roof-deck",
-                "wind-diaphragm",
-                "seismic-diaphragm",
             )
         ):
             return True
@@ -2016,7 +2013,6 @@ class Agent:
             matched_domains = match_domain_verifiers(
                 instruction=self.session.instruction,
                 deliverable_paths=self.expected_deliverables,
-                task_id=self.task_id,
                 max_matches=2,
             )
             if matched_domains:
@@ -3207,7 +3203,6 @@ class Agent:
         def _invoke_verify(root_arg: Path) -> dict[str, Any]:
             call_kwargs: dict[str, Any] = {
                 "final_message": message,
-                "task_id": self.task_id,
                 "instruction": self.session.instruction or "",
                 "deliverable_paths": paths,
             }

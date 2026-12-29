@@ -475,9 +475,12 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
     ]
     with zipfile.ZipFile(fnd_bad / "output" / "submission.zip", "w") as zf:
         zf.writestr("foundation_strategy.json", json.dumps({"pads": bad_pads}))
-    res_fnd_bad = verifier.verify_domain(fnd_bad, task_id="foundation-strategy")
+    res_fnd_bad = verifier.verify_domain(
+        fnd_bad,
+        instruction="Evaluate foundation bearing pressure and settlement per IBC Chapter 18 and ASTM.",
+    )
     assert res_fnd_bad["passed"] is False
-    assert any("psf" in e or "6 building pads" in e for e in res_fnd_bad["blocking_errors"])
+    assert any("psf" in e or "scale trap" in e.lower() for e in res_fnd_bad["blocking_errors"])
 
     fnd_ok = tmp_path / "fnd_ok"
     (fnd_ok / "output").mkdir(parents=True)
@@ -489,12 +492,12 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
         zf.writestr("foundation_strategy.json", json.dumps({"pads": good_pads}))
     res_fnd_ok = verifier.verify_domain(
         fnd_ok,
-        task_id="foundation-strategy",
+        instruction="Evaluate foundation bearing pressure and settlement per IBC Chapter 18 and ASTM.",
         deliverable={"quantities": {"q_allow": {"value": 4.0, "unit": "ksf", "expected_unit": "ksf"}}},
     )
     assert res_fnd_ok["passed"] is True
 
-    # 2. lv-cable-sizing: 3-phase single-phase factor-2 trap -> fail; sqrt(3) -> pass
+    # 2. electrical VD: 3-phase single-phase factor-2 trap -> fail; sqrt(3) -> pass
     lv_bad = tmp_path / "lv_bad"
     (lv_bad / "output").mkdir(parents=True)
     trap_vd_pct = (2.0 * 12.9 * 80.0 * 150.0 / 66360.0) / 480.0 * 100.0
@@ -514,7 +517,10 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
                 }]
             }),
         )
-    res_lv_bad = verifier.verify_domain(lv_bad, task_id="lv-cable-sizing")
+    res_lv_bad = verifier.verify_domain(
+        lv_bad,
+        instruction="Size 3-phase feeder cable per NEC / NFPA 70 voltage drop limits.",
+    )
     assert res_lv_bad["passed"] is False
     assert any("sqrt(3)" in e for e in res_lv_bad["blocking_errors"])
 
@@ -537,12 +543,15 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
                 }]
             }),
         )
-    res_lv_ok = verifier.verify_domain(lv_ok, task_id="lv-cable-sizing")
+    res_lv_ok = verifier.verify_domain(
+        lv_ok,
+        instruction="Size 3-phase feeder cable per NEC / NFPA 70 voltage drop limits.",
+    )
     assert res_lv_ok["passed"] is True
 
-    # 3. eor-review-corrections: 1 bid package + unit mismatch -> fail; 2 distinct packages -> pass
+    # 3. structural multi-package: 1 bid package + unit mismatch -> fail; 2 distinct packages -> pass
     eor_bad = tmp_path / "eor_bad"
-    eor_bad_zip = eor_bad / "filesystem" / "dc_structural__eor_revision__blind" / "output" / "submission.zip"
+    eor_bad_zip = eor_bad / "output" / "submission.zip"
     eor_bad_zip.parent.mkdir(parents=True)
     with zipfile.ZipFile(eor_bad_zip, "w") as zf:
         zf.writestr(
@@ -554,14 +563,14 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
         )
     res_eor_bad = verifier.verify_domain(
         eor_bad,
-        task_id="eor-review-corrections",
+        instruction="Structural review corrections per ASCE 7-22 and AISC 360.",
         deliverable={"quantities": {"shear": {"value": 10.0, "unit": "kN", "expected_unit": "mm"}}},
     )
     assert res_eor_bad["passed"] is False
     assert any("unit_consistency" in k or "bid package" in " ".join(res_eor_bad["blocking_errors"]).lower() for k in res_eor_bad)
 
     eor_ok = tmp_path / "eor_ok"
-    eor_ok_zip = eor_ok / "filesystem" / "dc_structural__eor_revision__blind" / "output" / "submission.zip"
+    eor_ok_zip = eor_ok / "output" / "submission.zip"
     eor_ok_zip.parent.mkdir(parents=True)
     with zipfile.ZipFile(eor_ok_zip, "w") as zf:
         zf.writestr(
@@ -574,12 +583,15 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
                 ],
             }),
         )
-    res_eor_ok = verifier.verify_domain(eor_ok, task_id="eor-review-corrections")
+    res_eor_ok = verifier.verify_domain(
+        eor_ok,
+        instruction="Structural review corrections per ASCE 7-22 and AISC 360.",
+    )
     assert res_eor_ok["passed"] is True
 
     # 4. w1b-08/10 verifier.py hunks: dual-zip register lookup, psf unit guard, Al K=21.2 / 1-ph / fail-closed
     fnd_psf = tmp_path / "fnd_psf"
-    fnd_psf_zip = fnd_psf / "dc_structural__foundation_strategy__blind" / "output" / "submission.zip"
+    fnd_psf_zip = fnd_psf / "output" / "submission.zip"
     fnd_psf_zip.parent.mkdir(parents=True)
     psf_pads = [
         {"id": f"P{i}", "system": "spread_footing", "B_ft": 10.0, "L_ft": 10.0, "q_service_ksf": 2500.0, "q_allow_ksf": 4000.0, "pressure_unit": "psf", "settlement_in": 0.4, "bearing_fs": 3.5}
@@ -589,7 +601,10 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
     with zipfile.ZipFile(fnd_psf_zip, "w") as zf:
         zf.writestr("foundation_strategy.json", json.dumps({"pads": psf_pads}))
         zf.writestr("constraint_register.json", json.dumps({"rows": [{"family": "bearing_fs", "value": 3.5}]}))
-    res_fnd_psf = verifier.verify_domain(fnd_psf, task_id="foundation-strategy")
+    res_fnd_psf = verifier.verify_domain(
+        fnd_psf,
+        instruction="Evaluate foundation bearing pressure and settlement per IBC Chapter 18 and ASTM.",
+    )
     assert res_fnd_psf["passed"] is False
     assert not any("without /1000 conversion" in e for e in res_fnd_psf["blocking_errors"])
     assert any("incomplete" in e.lower() or "missing" in e.lower() for e in res_fnd_psf["blocking_errors"])
@@ -627,7 +642,10 @@ def test_p1_2_checks_judge_unit_consistency_and_multi_package_checks(tmp_path: P
                 ]
             }),
         )
-    res_lv_1ph_al = verifier.verify_domain(lv_1ph_al, task_id="lv-cable-sizing")
+    res_lv_1ph_al = verifier.verify_domain(
+        lv_1ph_al,
+        instruction="Size 1-phase and 3-phase feeder cables per NEC / NFPA 70 voltage drop limits.",
+    )
     assert res_lv_1ph_al["passed"] is False
     assert any("1-phase voltage drop factor trap" in e for e in res_lv_1ph_al["blocking_errors"])
     assert any("non-numeric" in e for e in res_lv_1ph_al["blocking_errors"])

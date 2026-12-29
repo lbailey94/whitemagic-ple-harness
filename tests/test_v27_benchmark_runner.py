@@ -386,7 +386,7 @@ def test_summarize_only_metrics_cost_cu_csv_json_and_pareto(tmp_path: Path) -> N
     assert by_id["roof-deck-design"]["p"] == 0.5
     assert by_id["roof-deck-design"]["G"] == 1
     assert by_id["roof-deck-design"]["O_prime"] == 0.8
-    assert by_id["roof-deck-design"]["domain_verifier"]["matched"] is True
+    assert by_id["roof-deck-design"]["domain_verifier"]["matched"] is False
     assert by_id["data-hall-mep-routing"]["p"] is None
     assert by_id["data-hall-mep-routing"]["G"] == 0
     assert by_id["data-hall-mep-routing"]["O_prime"] is None
