@@ -60,6 +60,13 @@ _DEFAULT_SKIP_PAIR_TYPES = frozenset({
     "IFCROOF",
 })
 
+_MEP_SEGMENT_IFC_TYPES = frozenset({
+    "IFCCABLECARRIERSEGMENT",
+    "IFCPIPESEGMENT",
+    "IFCDUCTSEGMENT",
+    "IFCFLOWSEGMENT",
+})
+
 
 @dataclass(frozen=True)
 class EntityAABB:
@@ -620,6 +627,7 @@ def check_aabbs_clashes(
     tol_mm: float = 2.0,
     top_k: int = 5,
     min_vertical_gap_mm: float | None = None,
+    mep_vertical_gap_mm: float | None = None,
     ignore_same_type_pairs: bool = False,
     skip_structural_shell_pairs: bool = True,
     parser_name: str = "aabbs",
@@ -665,7 +673,7 @@ def check_aabbs_clashes(
                         ),
                     )
                 )
-            elif min_vertical_gap_mm is not None and ox > tol_mm and oy > tol_mm:
+            elif ox > tol_mm and oy > tol_mm:
                 # Non-overlapping in Z but overlapping in plan (XY)
                 if b.min_z >= a.max_z - tol_mm:
                     gap = b.min_z - a.max_z
@@ -675,7 +683,7 @@ def check_aabbs_clashes(
                     lo, hi = b, a
                 else:
                     continue
-                if 0.0 <= gap < min_vertical_gap_mm - tol_mm:
+                if min_vertical_gap_mm is not None and 0.0 <= gap < min_vertical_gap_mm - tol_mm:
                     gap_violations.append(
                         ClashCounterexample(
                             id_a=lo.label,
@@ -689,6 +697,28 @@ def check_aabbs_clashes(
                             detail=(
                                 f"plan-overlap vertical gap {gap:.1f} mm < "
                                 f"{min_vertical_gap_mm:.1f} mm"
+                            ),
+                        )
+                    )
+                elif (
+                    mep_vertical_gap_mm is not None
+                    and a.entity_type in _MEP_SEGMENT_IFC_TYPES
+                    and b.entity_type in _MEP_SEGMENT_IFC_TYPES
+                    and tol_mm < gap < mep_vertical_gap_mm - tol_mm
+                ):
+                    gap_violations.append(
+                        ClashCounterexample(
+                            id_a=lo.label,
+                            id_b=hi.label,
+                            entity_type_a=lo.entity_type,
+                            entity_type_b=hi.entity_type,
+                            overlap_mm=round(mep_vertical_gap_mm - gap, 2),
+                            overlap_axes_mm=(round(ox, 2), round(oy, 2), round(gap, 2)),
+                            overlap_vol_mm3=0.0,
+                            kind="vertical_gap",
+                            detail=(
+                                f"MEP stacked vertical gap {gap:.1f} mm < "
+                                f"{mep_vertical_gap_mm:.1f} mm"
                             ),
                         )
                     )
@@ -713,6 +743,7 @@ def check_ifc_aabbs(
     tol_mm: float = 2.0,
     top_k: int = 5,
     min_vertical_gap_mm: float | None = None,
+    mep_vertical_gap_mm: float | None = None,
     ignore_same_type_pairs: bool = False,
     skip_structural_shell_pairs: bool = True,
 ) -> IFCClashReport:
@@ -743,6 +774,7 @@ def check_ifc_aabbs(
         tol_mm=tol_mm,
         top_k=top_k,
         min_vertical_gap_mm=min_vertical_gap_mm,
+        mep_vertical_gap_mm=mep_vertical_gap_mm,
         ignore_same_type_pairs=ignore_same_type_pairs,
         skip_structural_shell_pairs=skip_structural_shell_pairs,
         parser_name=parser,

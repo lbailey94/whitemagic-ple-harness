@@ -46,9 +46,10 @@ TASK_SPEC: dict[str, Any] = {
         "sprinkler", "diffuser", "ventilation",
     ],
     "fatal_traps": [
-        "Check IFC 3D entity bounding boxes for hard spatial clashes and missing clearances.",
-        "Ensure Python BIM/routing scripts parse cleanly with zero syntax errors.",
-        "Keep airflow/hydronic/thermal units consistent (CFM vs L/s, GPM vs L/min, BTU/h vs kW vs tons).",
+        "Check IFC 3D entity bounding boxes for BOTH cross-service AND same-service hard clashes (> 2 mm), trimming branch segments at trunk faces so T-junctions never overlap.",
+        "Maintain >= 300 mm vertical access clearance between stacked overhead MEP runs and >= 2600 mm minimum clear headroom below overhead distribution (or route under-floor).",
+        "Ensure Python BIM/routing scripts parse cleanly with zero syntax errors and run deterministically.",
+        "Keep airflow/hydronic/thermal units consistent (CFM vs L/s, GPM vs L/min, BTU/h vs kW vs tons) and include insulation thickness in pipe clash geometry.",
         "Eliminate all Excel formula errors and NaN/Inf cells in schedules and takeoffs.",
     ],
 }
@@ -73,30 +74,58 @@ def verify_deliverables(root_dir: Path | str, final_message: str = "") -> dict[s
         directives.append("Produce required IFC/schedule/script deliverables before finishing.")
         return make_result(TASK_SPEC, checks, blocking, directives)
 
-    # 1. IFC 3D spatial clash detection via cgr_oracle
+    # 1. IFC 3D spatial clash & stacked MEP vertical-clearance detection via cgr_oracle
     ifc_files = iter_by_ext(artifacts, ".ifc")
     clash_errors: list[str] = []
+    gap_errors: list[str] = []
     if ifc_files:
         with tempfile.TemporaryDirectory(prefix="wm_ifc_chk_") as tmpd:
             for idx, (name, data) in enumerate(ifc_files):
                 tmp_ifc = Path(tmpd) / f"model_{idx}.ifc"
                 tmp_ifc.write_bytes(data)
                 try:
-                    rep = check_ifc_aabbs(tmp_ifc)
+                    rep = check_ifc_aabbs(tmp_ifc, tol_mm=2.0, top_k=5, mep_vertical_gap_mm=300.0)
                 except Exception as exc:
                     clash_errors.append(f"IFC parse error on {name}: {exc}")
                     continue
-                if rep is not None and getattr(rep, "clashes", None):
-                    n_clashes = len(rep.clashes)
-                    clash_errors.append(f"IFC hard clash(es) detected in {name}: {n_clashes} overlapping pair(s).")
+                if rep is not None and getattr(rep, "top_clashes", None):
+                    n_clashes = int(getattr(rep, "total_clashes", len(rep.top_clashes)))
+                    samples = "; ".join(
+                        f"{c.id_a} x {c.id_b} (overlap={c.overlap_mm}mm)"
+                        for c in rep.top_clashes[:3]
+                    )
+                    clash_errors.append(
+                        f"IFC hard clash(es) detected in {name}: {n_clashes} overlapping pair(s) [{samples}]."
+                    )
+                if rep is not None and getattr(rep, "top_gap_violations", None):
+                    n_gaps = int(getattr(rep, "total_vertical_gap_violations", len(rep.top_gap_violations)))
+                    gsamples = "; ".join(
+                        f"{g.id_a} x {g.id_b} ({g.detail})"
+                        for g in rep.top_gap_violations[:3]
+                    )
+                    gap_errors.append(
+                        f"IFC MEP stacked vertical clearance violation(s) in {name}: {n_gaps} pair(s) [{gsamples}]."
+                    )
     checks.append({
         "name": "ifc_spatial_clash",
         "passed": len(clash_errors) == 0,
-        "detail": f"{len(ifc_files)} IFC file(s) checked; {len(clash_errors)} issue(s)",
+        "detail": f"{len(ifc_files)} IFC file(s) checked; {len(clash_errors)} clash issue(s)",
+    })
+    checks.append({
+        "name": "ifc_mep_vertical_clearance",
+        "passed": len(gap_errors) == 0,
+        "detail": f"{len(ifc_files)} IFC file(s) checked; {len(gap_errors)} vertical-gap issue(s)",
     })
     blocking.extend(clash_errors)
+    blocking.extend(gap_errors)
     if clash_errors:
-        directives.append("Resolve IFC 3D bounding-box clashes and re-export clash-free geometry.")
+        directives.append(
+            "Resolve all IFC 3D bounding-box clashes (> 2 mm), including same-service trunk-to-branch overlaps at T-junctions, and re-export."
+        )
+    if gap_errors:
+        directives.append(
+            "Increase vertical tier spacing between stacked overhead MEP runs to >= 300 mm clear (or offset horizontally)."
+        )
 
     # 2. Python script AST syntax sanity
     py_files = iter_by_ext(artifacts, ".py")

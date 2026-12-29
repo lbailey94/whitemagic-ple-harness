@@ -34,13 +34,23 @@ UNIT_NUMBER_RE = re.compile(
 )
 
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", "node_modules"})
+_INPUT_DIRS = frozenset({
+    "input",
+    "inputs",
+    "project",
+    "library",
+    "templates",
+    "template",
+    "reference",
+    "canary",
+})
 
 
 def collect_artifacts(root_dir: Path | str, max_zip_members: int = 200) -> dict[str, bytes]:
     """Collect candidate deliverable files from ``root_dir`` and any ``submission.zip``.
 
-    Returns a mapping from logical relative path (e.g. ``output/calc.xlsx`` or
-    ``submission.zip::calc.xlsx``) to raw bytes.
+    Skips read-only input/template/reference folders so baseline files cannot
+    trigger false-positive SSOT, placeholder, or clash errors.
     """
     root = Path(root_dir)
     out: dict[str, bytes] = {}
@@ -53,11 +63,20 @@ def collect_artifacts(root_dir: Path | str, max_zip_members: int = 200) -> dict[
     if not root.is_dir():
         return out
 
+    output_dir = root / "output"
+    has_output_files = output_dir.is_dir() and any(
+        p.is_file() and not any(part in _SKIP_DIRS for part in p.parts)
+        for p in output_dir.rglob("*")
+    )
+
     zip_paths: list[Path] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if any(part in _SKIP_DIRS for part in path.parts):
+        rel_parts = path.relative_to(root).parts
+        if any(part in _SKIP_DIRS or part.lower() in _INPUT_DIRS for part in rel_parts):
+            continue
+        if has_output_files and rel_parts[0].lower() != "output" and path.suffix.lower() != ".zip":
             continue
         rel = path.relative_to(root).as_posix()
         if path.suffix.lower() == ".zip" and zipfile.is_zipfile(path):

@@ -49,7 +49,8 @@ TASK_SPEC: dict[str, Any] = {
     "fatal_traps": [
         "Do not mix ASD and LRFD load factors or resistance factors in the same check.",
         "Keep force/stress units explicit (psf vs ksf, lb vs kip, plf vs klf, in vs ft).",
-        "Verify governing scenario / argmax row matches the true maximum demand or DCR.",
+        "Verify governing scenario / argmax row matches the true maximum demand or DCR across all scenarios.",
+        "In constraint registers, write one atomic requirement per row (single governing document, single clause/table, exact numerical value with units) covering loads, capacities, deflection, constructability, and safety.",
         "Eliminate all Excel formula errors (#REF!, #DIV/0!, #VALUE!, #N/A) and NaN/Inf cells.",
     ],
 }
@@ -108,25 +109,29 @@ def verify_deliverables(root_dir: Path | str, final_message: str = "") -> dict[s
 
     # 3. Workbook argmax / governing scenario consistency via cgr_oracle
     argmax_issues: list[str] = []
-    for name, _data in iter_by_ext(artifacts, ".xlsx"):
+    for name, raw_xlsx in iter_by_ext(artifacts, ".xlsx"):
         sheets = parsed_books.get(name, {})
         if not sheets:
             continue
         try:
-            rep = check_workbook_argmax(sheets)
+            rep = check_workbook_argmax(raw_xlsx)
         except Exception:
             continue
-        if rep is not None and getattr(rep, "counterexamples", None):
-            for cx in rep.counterexamples[:3]:
-                argmax_issues.append(f"Governing argmax mismatch in {name}: {cx}")
+        mismatches = getattr(rep, "mismatches", None) or ()
+        for mx in mismatches[:4]:
+            argmax_issues.append(
+                f"Governing argmax mismatch in {name} ({mx.row_id}): "
+                f"reported '{mx.reported_label}' ({mx.reported_value}) matches "
+                f"'{mx.expected_label}' ({mx.expected_value}) [{mx.metric}]."
+            )
     checks.append({
         "name": "governing_argmax_consistency",
         "passed": len(argmax_issues) == 0,
-        "detail": f"{len(argmax_issues)} argmax counterexample(s)",
+        "detail": f"{len(argmax_issues)} argmax mismatch(es)",
     })
     blocking.extend(argmax_issues)
     if argmax_issues:
-        directives.append("Recompute governing scenario/maximum demand summaries so they match argmax across all rows.")
+        directives.append("Recompute governing scenario/maximum demand summaries so they match argmax across all rows and scenario tables.")
 
     # 4. Placeholder & leaked spreadsheet error tokens
     ph_errs, ph_dirs = scan_text_placeholders(artifacts, final_message)
