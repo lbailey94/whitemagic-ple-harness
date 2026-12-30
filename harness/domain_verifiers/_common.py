@@ -13,9 +13,10 @@ import io
 import json
 import math
 import re
+import subprocess
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from harness.xlsx_utils import extract_xlsx_sheets, is_nonfinite_cell
 
@@ -34,13 +35,23 @@ UNIT_NUMBER_RE = re.compile(
 )
 
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv", "node_modules"})
+_INPUT_DIRS = frozenset({
+    "input",
+    "inputs",
+    "project",
+    "library",
+    "templates",
+    "template",
+    "reference",
+    "canary",
+})
 
 
 def collect_artifacts(root_dir: Path | str, max_zip_members: int = 200) -> dict[str, bytes]:
     """Collect candidate deliverable files from ``root_dir`` and any ``submission.zip``.
 
-    Returns a mapping from logical relative path (e.g. ``output/calc.xlsx`` or
-    ``submission.zip::calc.xlsx``) to raw bytes.
+    Skips read-only input/template/reference folders so baseline files cannot
+    trigger false-positive SSOT, placeholder, or clash errors.
     """
     root = Path(root_dir)
     out: dict[str, bytes] = {}
@@ -53,11 +64,20 @@ def collect_artifacts(root_dir: Path | str, max_zip_members: int = 200) -> dict[
     if not root.is_dir():
         return out
 
+    output_dir = root / "output"
+    has_output_files = output_dir.is_dir() and any(
+        p.is_file() and not any(part in _SKIP_DIRS for part in p.parts)
+        for p in output_dir.rglob("*")
+    )
+
     zip_paths: list[Path] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if any(part in _SKIP_DIRS for part in path.parts):
+        rel_parts = path.relative_to(root).parts
+        if any(part in _SKIP_DIRS or part.lower() in _INPUT_DIRS for part in rel_parts):
+            continue
+        if has_output_files and rel_parts[0].lower() != "output" and path.suffix.lower() != ".zip":
             continue
         rel = path.relative_to(root).as_posix()
         if path.suffix.lower() == ".zip" and zipfile.is_zipfile(path):
@@ -237,3 +257,172 @@ def make_result(
 def is_finite_num(value: Any) -> bool:
     f = to_float(value)
     return f is not None and math.isfinite(f)
+
+
+_SPEC_TEXT_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".csv"})
+_SPEC_ARCHIVE_DIRS = frozenset({"90_archive", "archive", "superseded", "old"})
+
+
+def _extract_pdf_text_bounded(pdf_path: Path, max_chars: int = 12_000, timeout_s: float = 5.0) -> str:
+    """Extract plain text from a PDF via pdftotext (shell=False), pypdf, or fitz. Never raises."""
+    try:
+        proc = subprocess.run(
+            ["pdftotext", "-layout", str(pdf_path), "-"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout[:max_chars]
+    except Exception:
+        pass
+    try:
+        import pypdf  # type: ignore[import-not-found]
+
+        reader = pypdf.PdfReader(str(pdf_path))
+        chunks: list[str] = []
+        used = 0
+        for page in reader.pages[:20]:
+            txt = page.extract_text() or ""
+            if txt:
+                chunks.append(txt)
+                used += len(txt)
+                if used >= max_chars:
+                    break
+        if chunks:
+            return "\n".join(chunks)[:max_chars]
+    except Exception:
+        pass
+    try:
+        import fitz  # type: ignore[import-not-found]
+
+        doc = fitz.open(str(pdf_path))
+        chunks = []
+        used = 0
+        for page in list(doc)[:20]:
+            txt = page.get_text("text") or ""
+            if txt:
+                chunks.append(txt)
+                used += len(txt)
+                if used >= max_chars:
+                    break
+        doc.close()
+        if chunks:
+            return "\n".join(chunks)[:max_chars]
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_xlsx_text_bounded(xlsx_path: Path, max_chars: int = 10_000, max_rows: int = 80) -> str:
+    """Extract bounded plain text from an input XLSX workbook. Never raises."""
+    try:
+        data = xlsx_path.read_bytes()
+        sheets, _ = extract_xlsx_sheets(data, xlsx_path.name)
+    except Exception:
+        return ""
+    lines: list[str] = []
+    used = 0
+    for sname, rows in sheets.items():
+        lines.append(f"[SHEET: {sname}]")
+        for row in rows[:max_rows]:
+            vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+            if not vals:
+                continue
+            line = " | ".join(vals)
+            lines.append(line)
+            used += len(line) + 1
+            if used >= max_chars:
+                return "\n".join(lines)[:max_chars]
+    return "\n".join(lines)[:max_chars]
+
+
+def collect_workspace_spec_text(
+    workspace: Path | str,
+    exclude_paths: Iterable[Path | str] | None = None,
+    max_files: int = 16,
+    max_total_chars: int = 80_000,
+) -> str:
+    """Collect bounded domain-general specification text from workspace input files.
+
+    Scans `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.csv`, `.pdf` (via `pdftotext`
+    with `shell=False` and 5s timeout, fallback to `pypdf`/`fitz`), and `.xlsx`.
+    Skips VCS/cache directories, archived/superseded subdirectories, `output/`,
+    and any paths explicitly listed in `exclude_paths`.
+    """
+    root = Path(workspace)
+    if not root.is_dir():
+        return ""
+
+    excl_resolved: set[Path] = set()
+    for ep in exclude_paths or ():
+        try:
+            excl_resolved.add(Path(ep).resolve())
+        except OSError:
+            continue
+
+    candidates: list[tuple[int, Path]] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        try:
+            rel_parts = p.relative_to(root).parts
+        except ValueError:
+            continue
+        lower_parts = {part.lower() for part in rel_parts}
+        if lower_parts & _SKIP_DIRS or lower_parts & _SPEC_ARCHIVE_DIRS:
+            continue
+        if "output" in lower_parts or "tests" in lower_parts or "library" in lower_parts:
+            continue
+        if excl_resolved:
+            try:
+                rp = p.resolve()
+                if rp in excl_resolved or any(er in rp.parents for er in excl_resolved):
+                    continue
+            except OSError:
+                continue
+        suf = p.suffix.lower()
+        if suf not in _SPEC_TEXT_EXTS and suf not in (".pdf", ".xlsx"):
+            continue
+        if p.stat().st_size > 5_000_000:
+            continue
+        # Prioritize top-level instruction/task/spec markdown, then PDFs/XLSX/other specs
+        fname_low = p.name.lower()
+        if fname_low in ("instruction.md", "task.md", "requirements.md", "spec.md", "basis.md", "readme.md"):
+            prio = 0
+        elif suf == ".pdf":
+            prio = 1
+        elif suf == ".xlsx":
+            prio = 2
+        else:
+            prio = 3
+        candidates.append((prio, p))
+
+    candidates.sort(key=lambda item: (item[0], item[1].as_posix()))
+
+    parts: list[str] = []
+    total_chars = 0
+    files_read = 0
+    per_file_cap = min(15_000, max(2_000, max_total_chars // 4))
+    for _, path in candidates:
+        if files_read >= max_files or total_chars >= max_total_chars:
+            break
+        remaining = max_total_chars - total_chars
+        cap = min(per_file_cap, remaining)
+        suf = path.suffix.lower()
+        if suf == ".pdf":
+            txt = _extract_pdf_text_bounded(path, max_chars=cap, timeout_s=5.0)
+        elif suf == ".xlsx":
+            txt = _extract_xlsx_text_bounded(path, max_chars=cap)
+        else:
+            try:
+                txt = path.read_text(encoding="utf-8", errors="replace")[:cap]
+            except OSError:
+                continue
+        if txt and txt.strip():
+            parts.append(txt)
+            total_chars += len(txt)
+            files_read += 1
+
+    return "\n\n".join(parts)[:max_total_chars]

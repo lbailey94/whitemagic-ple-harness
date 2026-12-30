@@ -1313,7 +1313,13 @@ class EngineeringVerifier:
                 "governing_standards": [],
             }
         root_path = Path(root_dir)
-        raw = entry.module.verify_deliverables(root_path, final_message=final_message)
+        import inspect
+
+        _vfn = entry.module.verify_deliverables
+        if "instruction" in inspect.signature(_vfn).parameters:
+            raw = _vfn(root_path, final_message=final_message, instruction=instruction)
+        else:
+            raw = _vfn(root_path, final_message=final_message)
         payload: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
         res = normalize_domain_result(payload, task_id=entry.task_id, entry=entry)
         repair_directives: list[str] = []

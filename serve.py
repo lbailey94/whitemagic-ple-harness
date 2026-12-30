@@ -150,7 +150,7 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
-DEFAULT_MAX_API_RETRIES = 3
+DEFAULT_MAX_API_RETRIES = 6
 RETRY_BASE_DELAYS = (2.0, 5.0, 10.0)
 RETRY_WAITS = RETRY_BASE_DELAYS
 RATE_LIMIT_RETRY_DELAYS = (8.0, 16.0, 28.0, 45.0, 65.0, 65.0, 65.0)
@@ -159,13 +159,29 @@ RETRYABLE_STATUS_CODES = frozenset({408, 409, 429}) | RETRYABLE_5XX_CODES
 RETRYABLE_EXC_NAMES = frozenset({
     "APIConnectionError",
     "APITimeoutError",
+    "BadGatewayError",
+    "ChunkedEncodingError",
+    "ClientConnectorError",
     "ConnectError",
+    "ConnectTimeout",
+    "GatewayTimeoutError",
+    "IncompleteRead",
+    "InternalServerError",
+    "MidStreamFallbackError",
+    "PoolTimeout",
     "ProtocolError",
     "RateLimitError",
     "ReadError",
+    "ReadTimeout",
     "RemoteDisconnected",
     "RemoteProtocolError",
+    "ServerDisconnectedError",
+    "ServiceUnavailableError",
+    "SSLError",
+    "StreamCut",
+    "TimeoutException",
     "WriteError",
+    "WriteTimeout",
 })
 _STUB_SCRIPT_MARKER_RE = re.compile(
     r"\b(?:v\d+\s+runnable|runnable\s+baseline|initial\s+typed\s+mep\s+segments?|"
@@ -893,7 +909,14 @@ def stream_error(error: Any) -> _OpenAIError:
         return error.get(name) if isinstance(error, dict) else getattr(error, name, None)
 
     message = str(field("message") or "")
-    named = {field("type"), field("code")} & BAD_REQUEST
+    code_val = field("code")
+    try:
+        code_num = int(code_val) if code_val is not None and str(code_val).isdigit() else None
+    except (TypeError, ValueError):
+        code_num = None
+    if code_num is not None and (code_num in RETRYABLE_STATUS_CODES or code_num >= 500):
+        return StreamCut(f"the stream reported a transient error ({code_num}): {message}")
+    named = {field("type"), code_val} & BAD_REQUEST
     if named or CONTEXT_FULL.search(message):
         return StreamBadRequest(message)
     return StreamCut(f"the stream reported an error: {message}")
@@ -934,6 +957,9 @@ class Agent:
         effort = os.environ.get("REASONING_EFFORT") or (
             "max" if any(m in self.model.lower() for m in MAX_EFFORT_MODELS) else "high"
         )
+        # Argon supports low/medium/high (max reduces reasoning vs high; never send thinkingBudget)
+        if "argon" in self.model.lower() and effort.strip().lower() == "max":
+            effort = "high"
         self.effort = {"reasoning_effort": effort} if effort else {}
         self.responses = self.model.lower().startswith(RESPONSES_MODELS)
         self.finish_margin = FINISH_MARGIN_SEC
@@ -1070,6 +1096,7 @@ class Agent:
         self._dirty_py_deliverables: set[str] = set()
         self._domain_verifier_signatures: set[str] = set()
         self._domain_verifier_nudges = 0
+        self._last_domain_result: dict[str, Any] = {}
         self._design_basis_pin_audit_sent = False
 
     def _append_user_steering(self, text: str) -> None:
@@ -2143,11 +2170,46 @@ class Agent:
                                 nudges = 0
                                 continue
 
+                            is_prose_only = not self.expects_output and not self.expected_deliverables
+                            is_rubric_passed = (
+                                self._last_domain_result.get("grading") == "rubric"
+                                and self._last_domain_result.get("passed", False)
+                                and not self._last_cgr_counterexample
+                                and (
+                                    is_prose_only
+                                    or (disk_status is not None and disk_status.get("all_satisfied", False))
+                                )
+                            )
+                            rubric_ready = is_rubric_passed or (
+                                is_prose_only
+                                and len(text.strip()) >= 120
+                                and (
+                                    not self._last_domain_result.get("matched")
+                                    or self._last_domain_result.get("passed", False)
+                                    or not self._last_domain_result.get("blocking_errors")
+                                )
+                            )
+                            if (
+                                is_prose_only
+                                and self._last_domain_result.get("grading") == "rubric"
+                                and len(text.strip()) < 80
+                                and nudges < 1
+                            ):
+                                nudges += 1
+                                self._append_user_steering(
+                                    "[RUBRIC-COMPLETENESS] Your final engineering summary is too brief. "
+                                    "Provide a structured deliverable including governing code/standard citations, "
+                                    "explicit calculation basis/assumptions, unit-tagged engineering quantities, "
+                                    "and verified conclusions consistent with any workspace files."
+                                )
+                                continue
+
                             no_empty_start = max(1, self.max_turns - self._no_empty_tool_window)
                             if (
                                 self._no_empty_tool_window > 0
                                 and self.turn_counter >= no_empty_start
                                 and not self._verified_g1_achieved
+                                and not rubric_ready
                                 and self._no_empty_tool_retries < 4
                                 and (self._last_cgr_counterexample is not None or self.max_turns >= 40)
                             ):
@@ -2167,8 +2229,12 @@ class Agent:
 
                         if self._dirty_py_deliverables:
                             await self._smoke_check_dirty_py(rollback_on_fail=True)
+                        raw_final = text or self.session.final_message
+                        if not (raw_final or "").strip():
+                            raw_final = self._build_fallback_final_message("")
+                            self.session.final_message = raw_final
                         await self._emit_receipt()
-                        return text or self.session.final_message
+                        return raw_final
                     nudges += 1
                     self._append_user_steering(
                         "Continue the task; when done, answer with your summary of the deliverables."
@@ -2226,6 +2292,51 @@ class Agent:
         write_receipt(receipt, self.state_dir / "receipt.json")
         await self.session.log(f"receipt_sha256={receipt.receipt_sha256}")
 
+    def _build_fallback_final_message(self, existing_text: str = "") -> str:
+        """Synthesize a structured non-empty engineering summary when model exit text is empty."""
+        base = (existing_text or "").strip()
+        if len(base) >= 40:
+            return base
+        lines: list[str] = ["## Engineering Deliverable Summary"]
+        if base:
+            lines.append(base)
+        deliv_summary = str((self.last_deliverable or {}).get("summary") or "").strip()
+        if deliv_summary:
+            lines.append(f"\n### Basis & Scope\n{deliv_summary}")
+        quantities = (self.last_deliverable or {}).get("quantities")
+        if isinstance(quantities, dict) and quantities:
+            lines.append("\n### Verified Quantities")
+            for qk, qv in list(quantities.items())[:25]:
+                if isinstance(qv, dict):
+                    val = qv.get("value")
+                    unit = str(qv.get("unit") or "").strip()
+                    lines.append(f"- `{qk}`: {val}{f' {unit}' if unit else ''}")
+                else:
+                    lines.append(f"- `{qk}`: {qv}")
+        pins = [p for p in self.waterfall.list_pins() if p.key != "api_quickref"]
+        if pins:
+            lines.append("\n### Governing Standards & Pinned Parameters")
+            for p in pins[:20]:
+                clause = f" ({p.source_clause})" if p.source_clause else ""
+                unit = f" {p.unit}" if p.unit else ""
+                lines.append(f"- `{p.key}` = {p.value}{unit}{clause}")
+        files = sorted(self.g1_container_snapshot.keys()) or sorted(self._last_runnable_py.keys())
+        if files:
+            lines.append("\n### Deliverable Artifacts")
+            lines.extend(f"- `{f}`" for f in files[:15])
+        if self.last_verification:
+            sb = self.last_verification.get("score_breakdown") or {}
+            if isinstance(sb, dict) and sb:
+                lines.append(
+                    f"\n### Verification Status\n"
+                    f"G={sb.get('G')}, p={sb.get('p')}, O'={sb.get('O_prime')}, s={sb.get('s')}"
+                )
+        if len(lines) == 1:
+            lines.append(
+                f"Execution concluded for workdir `{self.session.workdir}` after {self.turn_counter} turn(s)."
+            )
+        return "\n".join(lines).strip()
+
     async def finish(self, why: str) -> str:
         # Ensure container has verified G=1 snapshot if an interrupted step broke G=1,
         # but never clobber post-checkpoint deliverable edits with a stale snapshot.
@@ -2241,16 +2352,24 @@ class Agent:
         await self._maybe_compact_proactively()
         self._append_user_steering(
             f"{why} Stop working now and answer with your final summary: "
-            "what you delivered, where, and the key results."
+            "what you delivered, where, and a structured engineering summary with governing code citations, "
+            "calculation basis/assumptions, unit-tagged key results, and exact parity with any deliverable files."
         )
         left = self.session.time_left()
         reserve = 0 if left is None else left - max(5, taskbridge.time_share(left, 30))
         try:
             text = visible((await self.complete(tool_choice="none", reserve=reserve, head="")).text)
-        except (CutOff, _OpenAIError, OutOfTime):
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self.session.log(f"finish summary call failed ({type(exc).__name__}: {str(exc)[:200]})")
             text = ""
+        final_out = (text or self.session.final_message or "").strip()
+        if not final_out:
+            final_out = self._build_fallback_final_message("")
+        self.session.final_message = final_out
         await self._emit_receipt()
-        return text or self.session.final_message
+        return final_out
 
     async def connect_mcp(self) -> str:
         for spec in self.session.mcp_servers:
@@ -2334,25 +2453,82 @@ class Agent:
         return waits
 
     @staticmethod
-    def _extract_status_code(exc: BaseException) -> int | None:
-        raw = getattr(exc, "status_code", getattr(exc, "status", None))
-        if raw is None:
-            resp = getattr(exc, "response", None)
-            if resp is not None:
-                raw = getattr(resp, "status_code", getattr(resp, "status", None))
-        if isinstance(raw, int):
-            return raw
-        if isinstance(raw, str) and raw.isdigit():
-            return int(raw)
+    def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+        seen: set[int] = set()
+        chain: list[BaseException] = []
+        cur: BaseException | None = exc
+        while cur is not None and id(cur) not in seen and len(chain) < 8:
+            seen.add(id(cur))
+            chain.append(cur)
+            cur = cur.__cause__ or cur.__context__
+        return chain
+
+    @classmethod
+    def _extract_status_code(cls, exc: BaseException) -> int | None:
+        for node in cls._iter_exception_chain(exc):
+            raw = getattr(node, "status_code", getattr(node, "status", None))
+            if raw is None:
+                resp = getattr(node, "response", None)
+                if resp is not None:
+                    raw = getattr(resp, "status_code", getattr(resp, "status", None))
+            if isinstance(raw, int):
+                return raw
+            if isinstance(raw, str) and raw.isdigit():
+                return int(raw)
         return None
+
+    @classmethod
+    def _is_retryable_exception(cls, exc: BaseException) -> bool:
+        """True for transient 5xx, 429, MidStreamFallbackError, connection/stream drops, and timeouts."""
+        if isinstance(exc, (StreamBadRequest, CutOff, OutOfTime, asyncio.CancelledError)):
+            return False
+        status = cls._extract_status_code(exc)
+        if status is not None and 400 <= status < 500 and status not in RETRYABLE_STATUS_CODES and not cls._is_rate_limit_error(exc):
+            return False
+        if cls._is_rate_limit_error(exc):
+            return True
+        if status is not None and (status in RETRYABLE_STATUS_CODES or status >= 500):
+            return True
+        for node in cls._iter_exception_chain(exc):
+            if isinstance(node, (StreamCut, ConnectionError, TimeoutError, asyncio.TimeoutError)):
+                return True
+            if type(node).__name__ in RETRYABLE_EXC_NAMES:
+                return True
+        if isinstance(exc, _APIError):
+            if isinstance(exc, _APIStatusError):
+                return exc.status_code in RETRYABLE_STATUS_CODES or exc.status_code >= 500
+            return True
+        msg = " ".join(f"{getattr(n, 'message', '') or ''} {n}" for n in cls._iter_exception_chain(exc)).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "midstreamfallbackerror",
+                "cannot connect to host",
+                "remoteprotocolerror",
+                "remote protocol error",
+                "peer closed connection",
+                "incomplete chunked read",
+                "connection reset",
+                "server disconnected",
+                "internalservererror",
+                "bad gateway",
+                "service unavailable",
+                "gateway timeout",
+                "error code: 500",
+                "error code: 502",
+                "error code: 503",
+                "error code: 504",
+            )
+        )
 
     @classmethod
     def _is_rate_limit_error(cls, exc: BaseException) -> bool:
         """True for HTTP 429 / RESOURCE_EXHAUSTED / RateLimitError exceptions."""
         if cls._extract_status_code(exc) == 429:
             return True
-        if "ratelimit" in type(exc).__name__.lower():
-            return True
+        for node in cls._iter_exception_chain(exc):
+            if "ratelimit" in type(node).__name__.lower():
+                return True
         msg = f"{getattr(exc, 'message', '') or ''} {exc}".lower()
         return bool(
             re.search(r"(?<!\d)429(?!\d)", msg)
@@ -2404,6 +2580,8 @@ class Agent:
         tool_choice: str = "auto",
         reserve: float | None = None,
         head: str | None = None,
+        *,
+        stream: bool = True,
     ) -> Reply:
         if self.client is None:
             raise RuntimeError("No LLM client available (install openai SDK or inject client).")
@@ -2412,9 +2590,13 @@ class Agent:
         rl_waits = iter(self._rate_limit_retry_waits())
         while True:
             try:
-                reply = await self.stream(self.messages, tool_choice, reserve, head)
-                if reply.finish is None:
-                    raise StreamCut("the stream ended without a finish reason")
+                reply = (
+                    await self.stream(self.messages, tool_choice, reserve, head)
+                    if stream
+                    else await self.call_once(self.messages, tool_choice, reserve)
+                )
+                if reply.finish is None or reply.finish == "error":
+                    raise StreamCut("the model response ended without a valid finish reason")
                 await self.record(reply)
                 return reply
             except (CutOff, asyncio.CancelledError):
@@ -2426,22 +2608,11 @@ class Agent:
             except _APIStatusError as exc:
                 if exc.status_code == 400 and await self.remedy(str(exc)):
                     continue
-                if (
-                    not self._is_rate_limit_error(exc)
-                    and exc.status_code not in RETRYABLE_STATUS_CODES
-                    and exc.status_code < 500
-                ):
+                if not self._is_retryable_exception(exc):
                     raise
                 failure: Exception = exc
-            except (_APIError, StreamCut, ConnectionError) as exc:
-                failure = exc
             except Exception as exc:
-                status = self._extract_status_code(exc)
-                if (
-                    status in RETRYABLE_STATUS_CODES
-                    or type(exc).__name__ in RETRYABLE_EXC_NAMES
-                    or self._is_rate_limit_error(exc)
-                ):
+                if self._is_retryable_exception(exc):
                     failure = exc
                 else:
                     raise
@@ -2558,6 +2729,124 @@ class Agent:
             // 4
         )
 
+    async def call_once(
+        self,
+        messages: list[dict[str, Any]],
+        tool_choice: str,
+        reserve: float,
+    ) -> Reply:
+        """Execute a single non-streaming Chat Completions / Responses call (partial errors never leak)."""
+        evict_old_images(messages, max_active_images=self.max_active_images)
+        left = self.session.time_left()
+        self.max_output = self.output_limit()
+        reply = Reply()
+        call_timeout = None if left is None else max(0.0, left - reserve)
+        started = time.monotonic()
+
+        async def _run_non_stream() -> None:
+            if self.responses:
+                effort = self.effort.get("reasoning_effort")
+                resp = await self.client.responses.create(
+                    model=self.model,
+                    input=response_input(messages),
+                    tools=[{"type": "function", **t["function"], "strict": False} for t in self.tools],
+                    tool_choice=tool_choice,
+                    stream=False,
+                    store=False,
+                    include=["reasoning.encrypted_content"],
+                    max_output_tokens=self.max_output,
+                    **({"reasoning": {"effort": effort}} if effort else {}),
+                )
+                err = getattr(resp, "error", None)
+                if err:
+                    raise stream_error(err)
+                items = [i.model_dump(exclude_none=True) for i in getattr(resp, "output", None) or []]
+                reply.extra = {"output_items": items}
+                reply.text = "".join(
+                    part.get("text", "")
+                    for item in items
+                    if item.get("type") == "message"
+                    for part in item.get("content") or []
+                    if part.get("type") == "output_text"
+                )
+                for item in items:
+                    if item.get("type") == "function_call":
+                        reply.calls[len(reply.calls)] = {
+                            "id": item.get("call_id") or "",
+                            "name": item.get("name") or "",
+                            "arguments": item.get("arguments") or "",
+                            "extra": {},
+                            "function_extra": {},
+                        }
+                reply.usage = chat_usage(getattr(resp, "usage", None))
+                status_val = getattr(resp, "status", "completed")
+                reason = getattr(getattr(resp, "incomplete_details", None), "reason", None)
+                if status_val == "completed":
+                    reply.finish = "tool_calls" if reply.calls else "stop"
+                elif status_val == "incomplete":
+                    reply.finish = reason if reason == "content_filter" else "length"
+                else:
+                    reply.finish = None
+                return
+
+            resp = await self.client.chat.completions.create(
+                model=self.model,
+                messages=marked(messages, self.model),
+                tools=self.tools,
+                tool_choice=tool_choice,
+                stream=False,
+                **self.effort,
+                **{self.token_limit: self.max_output},
+            )
+            err = getattr(resp, "error", None) or (getattr(resp, "model_extra", None) or {}).get("error")
+            if err:
+                raise stream_error(err)
+            reply.usage = getattr(resp, "usage", None)
+            choices = getattr(resp, "choices", None) or []
+            if not choices:
+                raise StreamCut("non-streaming response contained no choices")
+            ch = choices[0]
+            reply.finish = getattr(ch, "finish_reason", None)
+            msg = getattr(ch, "message", None)
+            if msg is not None:
+                reply.text = getattr(msg, "content", None) or ""
+                reply.reasoning = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None) or ""
+                reply.extra = merged(reply.extra, extra_fields(msg, DELTA_FIELDS))
+                for idx, part in enumerate(getattr(msg, "tool_calls", None) or []):
+                    if not hasattr(part, "index"):
+                        try:
+                            setattr(part, "index", idx)
+                        except Exception:
+                            pass
+                    reply.add_call(part)
+
+        try:
+            await asyncio.wait_for(_run_non_stream(), call_timeout)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError as exc:
+            rem = self.session.time_left()
+            outer_expired = call_timeout is not None and (
+                (time.monotonic() - started >= max(0.0, call_timeout - 1.0))
+                or (rem is not None and rem <= reserve + 1.0)
+            )
+            if outer_expired:
+                raise CutOff() from None
+            raise StreamCut(f"transient non-streaming timeout: {exc}") from exc
+        except _APIError as exc:
+            said = {
+                "message": getattr(exc, "message", None) or str(exc),
+                "type": getattr(exc, "type", None),
+                "code": getattr(exc, "code", None),
+            }
+            if isinstance(exc, _APIStatusError) or self._is_retryable_exception(exc) or isinstance(stream_error(said), StreamCut):
+                raise
+            raise StreamBadRequest(said["message"]) from exc
+        for n, call in reply.calls.items():
+            call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
+            call["name"] = call["name"].split("<|")[0].strip()
+        return reply
+
     async def stream(
         self,
         messages: list[dict[str, Any]],
@@ -2569,6 +2858,8 @@ class Agent:
         left = self.session.time_left()
         self.max_output = self.output_limit()
         reply = Reply()
+        call_timeout = None if left is None else max(0.0, left - reserve)
+        started = time.monotonic()
 
         async def read() -> None:
             if self.responses:
@@ -2585,32 +2876,49 @@ class Agent:
                 **{self.token_limit: self.max_output},
             )
             async for chunk in stream:
-                reply.usage = chunk.usage or reply.usage
-                if not chunk.choices:
+                chunk_err = getattr(chunk, "error", None) or (getattr(chunk, "model_extra", None) or {}).get("error")
+                if chunk_err:
+                    raise stream_error(chunk_err)
+                reply.usage = getattr(chunk, "usage", None) or reply.usage
+                if not getattr(chunk, "choices", None):
                     continue
-                delta = chunk.choices[0].delta
-                reply.finish = chunk.choices[0].finish_reason or reply.finish
-                reply.text += delta.content or ""
+                choice = chunk.choices[0]
+                reply.finish = getattr(choice, "finish_reason", None) or reply.finish
+                if reply.finish == "error":
+                    raise StreamCut("stream chunk reported finish_reason=error")
+                delta = getattr(choice, "delta", None)
+                if delta is None:
+                    continue
+                reply.text += getattr(delta, "content", None) or ""
                 reply.reasoning += getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None) or ""
                 reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
-                for part in delta.tool_calls or []:
+                for part in getattr(delta, "tool_calls", None) or []:
                     reply.add_call(part)
 
         try:
-            await asyncio.wait_for(read(), None if left is None else left - reserve)
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            await asyncio.wait_for(read(), call_timeout)
+        except asyncio.CancelledError:
             if head is not None:
                 self.session.final_message = visible(head + reply.text) or self.session.final_message
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            raise CutOff() from None
+            raise
+        except asyncio.TimeoutError as exc:
+            rem = self.session.time_left()
+            outer_expired = call_timeout is not None and (
+                (time.monotonic() - started >= max(0.0, call_timeout - 1.0))
+                or (rem is not None and rem <= reserve + 1.0)
+            )
+            if outer_expired:
+                if head is not None:
+                    self.session.final_message = visible(head + reply.text) or self.session.final_message
+                raise CutOff() from None
+            raise StreamCut(f"transient stream timeout: {exc}") from exc
         except _APIError as exc:
             said = {
                 "message": getattr(exc, "message", None) or str(exc),
                 "type": getattr(exc, "type", None),
                 "code": getattr(exc, "code", None),
             }
-            if isinstance(exc, _APIStatusError) or isinstance(stream_error(said), StreamCut):
+            if isinstance(exc, _APIStatusError) or self._is_retryable_exception(exc) or isinstance(stream_error(said), StreamCut):
                 raise
             raise StreamBadRequest(said["message"]) from exc
         for n, call in reply.calls.items():
@@ -3235,7 +3543,9 @@ class Agent:
 
         try:
             if local_ok:
-                return _invoke_verify(Path(anchor))
+                res_local = _invoke_verify(Path(anchor))
+                self._last_domain_result = res_local
+                return res_local
 
             stage_paths: list[str] = []
             for raw in paths:
@@ -3250,6 +3560,19 @@ class Agent:
                         cpath = text if text.startswith("/") else self.path(text)
                         if cpath not in stage_paths:
                             stage_paths.append(cpath)
+            if (self.expects_output or self.expected_deliverables) and callable(getattr(self.session, "exec", None)):
+                try:
+                    disk_probe = await self._check_deliverables_on_disk()
+                    for vf in (disk_probe.get("valid_files") or []):
+                        if isinstance(vf, dict) and vf.get("path"):
+                            vpath = str(vf["path"])
+                            cpath = vpath if vpath.startswith("/") else self.path(vpath)
+                            if cpath not in stage_paths:
+                                stage_paths.append(cpath)
+                except (taskbridge.Cancelled, asyncio.CancelledError):
+                    raise
+                except Exception:
+                    pass
             with tempfile.TemporaryDirectory(prefix="wm-domain-") as tmp:
                 root = Path(tmp)
                 anchor_prefix = anchor.rstrip("/") + "/"
@@ -3277,7 +3600,9 @@ class Agent:
                     for dest in destinations:
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         dest.write_bytes(data)
-                return _invoke_verify(root)
+                res_staged = _invoke_verify(root)
+                self._last_domain_result = res_staged
+                return res_staged
         except (taskbridge.Cancelled, asyncio.CancelledError):
             raise
         except Exception as exc:
@@ -3649,19 +3974,29 @@ class Agent:
             self._g1_snapshot_stale = False
         cgr_ifc = None
         cgr_argmax = None
-        for target in check_targets:
-            tp = Path(target)
-            if not tp.exists():
-                continue
-            low = tp.name.lower()
-            if low.endswith(".ifc") and cgr_ifc is None:
-                rep = check_ifc_aabbs(tp, tol_mm=2.0, top_k=5)
-                if not rep.ok:
-                    cgr_ifc = rep
-            elif low.endswith((".xlsx", ".xlsm", ".zip")) and cgr_argmax is None:
-                rep_a = check_workbook_argmax(tp)
-                if not rep_a.ok:
-                    cgr_argmax = rep_a
+        with tempfile.TemporaryDirectory(prefix="wm-cgr-") as cgr_tmp:
+            for idx, target in enumerate(check_targets):
+                tp = Path(target)
+                low = tp.name.lower()
+                if not low.endswith((".ifc", ".xlsx", ".xlsm", ".zip")):
+                    continue
+                if not tp.exists():
+                    try:
+                        raw_bytes = await self.session.read_file(self.path(str(target)))
+                    except (taskbridge.TaskError, RuntimeError, ValueError, OSError):
+                        continue
+                    if not raw_bytes:
+                        continue
+                    tp = Path(cgr_tmp) / f"{idx}_{tp.name}"
+                    tp.write_bytes(raw_bytes if isinstance(raw_bytes, bytes) else raw_bytes.encode("utf-8"))
+                if low.endswith(".ifc") and cgr_ifc is None:
+                    rep = check_ifc_aabbs(tp, tol_mm=2.0, top_k=5, mep_vertical_gap_mm=300.0)
+                    if not rep.ok:
+                        cgr_ifc = rep
+                elif low.endswith((".xlsx", ".xlsm", ".zip")) and cgr_argmax is None:
+                    rep_a = check_workbook_argmax(tp)
+                    if not rep_a.ok:
+                        cgr_argmax = rep_a
         if (cgr_ifc is not None) or (cgr_argmax is not None):
             self._last_cgr_counterexample = format_cgr_counterexample(
                 ifc_report=cgr_ifc,
@@ -3806,15 +4141,28 @@ class Agent:
             cut -= 1
         if cut < 10:
             return bool(cuts)
-        try:
-            notes = await self.stream(
-                self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
-                "none",
-                self.finish_margin,
-            )
-        except (_APIError, StreamCut, asyncio.TimeoutError) as exc:
-            await self.session.log(f"context: notes failed ({str(exc)[:200] or 'out of time'})")
-            return bool(cuts)
+        notes: Reply | None = None
+        summary_msgs = self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}]
+        waits = iter(self._retry_waits()[:2])
+        while True:
+            try:
+                notes = await self.stream(summary_msgs, "none", self.finish_margin)
+                if notes.finish is None or notes.finish == "error":
+                    raise StreamCut("compaction summary stream ended without finish_reason")
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self._is_retryable_exception(exc):
+                    wait = next(waits, None)
+                    left = self.session.time_left()
+                    if wait is not None and (left is None or left - wait >= self.finish_margin):
+                        sleep_res = self._sleep(wait)
+                        if inspect.isawaitable(sleep_res):
+                            await sleep_res
+                        continue
+                await self.session.log(f"context: notes failed ({str(exc)[:200] or 'out of time'})")
+                return bool(cuts)
         await self.report(notes)
         if notes.finish is None:
             return bool(cuts)

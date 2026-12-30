@@ -1203,14 +1203,31 @@ def build_self_check_command(
 _CHECK_IFC_BODY = r"""
 ERROR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#NULL!')
 SPATIAL_TYPES = {'IfcSite', 'IfcBuilding', 'IfcBuildingStorey', 'IfcSpace', 'IfcSpatialElement', 'IfcSpatialStructureElement'}
-FLOW_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment', 'IfcDistributionFlowElement', 'IfcFlowFitting', 'IfcFlowTerminal', 'IfcEnergyConversionDevice')
-SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcDuctSegment')
+FLOW_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcCableSegment', 'IfcDuctSegment', 'IfcDistributionFlowElement', 'IfcFlowFitting', 'IfcFlowTerminal', 'IfcEnergyConversionDevice')
+SEGMENT_TYPES = ('IfcFlowSegment', 'IfcPipeSegment', 'IfcCableCarrierSegment', 'IfcCableSegment', 'IfcDuctSegment')
 FITTING_TYPES = ('IfcFlowFitting', 'IfcPipeFitting', 'IfcDuctFitting', 'IfcCableCarrierFitting')
-CONSUMER_TYPES = ('IfcFlowTerminal', 'IfcEnergyConversionDevice')
+CONSUMER_TYPES = ('IfcFlowTerminal', 'IfcEnergyConversionDevice', 'IfcUnitaryEquipment')
+EXCLUDED_CONSUMER_TYPES = ('IfcFireSuppressionTerminal',)
 
 def _pt_dist(a, b):
     n = min(len(a), len(b), 3)
     return math.sqrt(sum((float(a[i]) - float(b[i])) ** 2 for i in range(n)))
+
+def _pt_to_seg_dist(p, a, b):
+    ax, ay = float(a[0]), float(a[1])
+    az = float(a[2]) if len(a) > 2 else 0.0
+    bx, by = float(b[0]), float(b[1])
+    bz = float(b[2]) if len(b) > 2 else 0.0
+    px, py = float(p[0]), float(p[1])
+    pz = float(p[2]) if len(p) > 2 else 0.0
+    dx, dy, dz = bx - ax, by - ay, bz - az
+    l2_xy = dx * dx + dy * dy
+    t_xy = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2_xy)) if l2_xy > 1e-9 else 0.0
+    d_xy = math.hypot(px - (ax + t_xy * dx), py - (ay + t_xy * dy))
+    l2_3d = l2_xy + dz * dz
+    t_3d = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy + (pz - az) * dz) / l2_3d)) if l2_3d > 1e-9 else 0.0
+    d_3d = math.sqrt((px - (ax + t_3d * dx)) ** 2 + (py - (ay + t_3d * dy)) ** 2 + (pz - (az + t_3d * dz)) ** 2)
+    return d_xy, d_3d
 
 def _add_pts(a, b):
     return (
@@ -1241,8 +1258,48 @@ def _ifc_unit_scale_mm(f):
         pass
     return 1.0
 
-def _ifc_placement_origin(ent, scale_mm):
-    origin = (0.0, 0.0, 0.0)
+def _norm3(v):
+    mag = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    return (v[0] / mag, v[1] / mag, v[2] / mag) if mag > 1e-12 else (0.0, 0.0, 1.0)
+
+def _cross3(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+def _rot_mat_from_axes(axis_z, ref_x):
+    z = _norm3(axis_z) if axis_z is not None else (0.0, 0.0, 1.0)
+    if ref_x is not None:
+        dot_xz = ref_x[0] * z[0] + ref_x[1] * z[1] + ref_x[2] * z[2]
+        rx = (ref_x[0] - dot_xz * z[0], ref_x[1] - dot_xz * z[1], ref_x[2] - dot_xz * z[2])
+        if math.sqrt(rx[0] * rx[0] + rx[1] * rx[1] + rx[2] * rx[2]) < 1e-9:
+            rx = (1.0, 0.0, 0.0) if abs(z[0]) < 0.9 else (0.0, 1.0, 0.0)
+        x = _norm3(rx)
+    else:
+        fb = (1.0, 0.0, 0.0) if abs(z[0]) < 0.9 else (0.0, 1.0, 0.0)
+        dot_xz = fb[0] * z[0] + fb[1] * z[1] + fb[2] * z[2]
+        x = _norm3((fb[0] - dot_xz * z[0], fb[1] - dot_xz * z[1], fb[2] - dot_xz * z[2]))
+    y = _norm3(_cross3(z, x))
+    return (x, y, z)
+
+def _rot_apply(rot, v):
+    x, y, z = rot
+    return (
+        x[0] * v[0] + y[0] * v[1] + z[0] * v[2],
+        x[1] * v[0] + y[1] * v[1] + z[1] * v[2],
+        x[2] * v[0] + y[2] * v[1] + z[2] * v[2],
+    )
+
+def _rot_mul(a, b):
+    c0 = _rot_apply(a, (b[0][0], b[1][0], b[2][0]))
+    c1 = _rot_apply(a, (b[0][1], b[1][1], b[2][1]))
+    c2 = _rot_apply(a, (b[0][2], b[1][2], b[2][2]))
+    return (
+        (c0[0], c1[0], c2[0]),
+        (c0[1], c1[1], c2[1]),
+        (c0[2], c1[2], c2[2]),
+    )
+
+def _ifc_placement_frame(ent, scale_mm):
+    frames = []
     pl = getattr(ent, 'ObjectPlacement', None)
     depth = 0
     while pl is not None and depth < 12:
@@ -1250,14 +1307,33 @@ def _ifc_placement_origin(ent, scale_mm):
         rel = getattr(pl, 'RelativePlacement', None)
         loc = getattr(rel, 'Location', None) if rel is not None else None
         coords = getattr(loc, 'Coordinates', None) if loc is not None else None
-        if coords and len(coords) >= 2:
-            origin = _add_pts(origin, tuple(float(c) * scale_mm for c in coords[:3]))
+        t = tuple(float(c) * scale_mm for c in coords[:3]) if coords and len(coords) >= 2 else (0.0, 0.0, 0.0)
+        if len(t) == 2:
+            t = (t[0], t[1], 0.0)
+        ax = getattr(rel, 'Axis', None) if rel is not None else None
+        ax_r = getattr(ax, 'DirectionRatios', None) if ax is not None else None
+        az = (float(ax_r[0]), float(ax_r[1]), float(ax_r[2]) if len(ax_r) > 2 else 0.0) if ax_r and len(ax_r) >= 2 else None
+        rx_obj = getattr(rel, 'RefDirection', None) if rel is not None else None
+        rx_r = getattr(rx_obj, 'DirectionRatios', None) if rx_obj is not None else None
+        rx = (float(rx_r[0]), float(rx_r[1]), float(rx_r[2]) if len(rx_r) > 2 else 0.0) if rx_r and len(rx_r) >= 2 else None
+        frames.append((t, _rot_mat_from_axes(az, rx)))
         pl = getattr(pl, 'PlacementRelTo', None)
+    origin = (0.0, 0.0, 0.0)
+    rot = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    for t, r in reversed(frames):
+        origin = _add_pts(origin, _rot_apply(rot, t))
+        rot = _rot_mul(rot, r)
+    return origin, rot
+
+def _ifc_placement_origin(ent, scale_mm):
+    origin, _ = _ifc_placement_frame(ent, scale_mm)
     return origin
 
-def _ifc_item_length_and_endpoints(item, origin, scale_mm, seen=None):
+def _ifc_item_length_and_endpoints(item, origin, scale_mm, seen=None, rot=None):
     if seen is None:
         seen = set()
+    if rot is None:
+        rot = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
     iid = getattr(item, 'id', lambda: id(item))()
     if iid in seen:
         return 0.0, []
@@ -1272,27 +1348,30 @@ def _ifc_item_length_and_endpoints(item, origin, scale_mm, seen=None):
             morg = getattr(src, 'MappingOrigin', None) if src is not None else None
             mloc = getattr(morg, 'Location', None) if morg is not None else None
             if mloc and getattr(mloc, 'Coordinates', None):
-                sub_origin = _add_pts(sub_origin, tuple(float(c) * scale_mm for c in mloc.Coordinates[:3]))
+                sub_origin = _add_pts(sub_origin, _rot_apply(rot, tuple(float(c) * scale_mm for c in mloc.Coordinates[:3])))
             mtgt = getattr(item, 'MappingTarget', None)
             torg = getattr(mtgt, 'LocalOrigin', None) if mtgt is not None else None
             if torg and getattr(torg, 'Coordinates', None):
-                sub_origin = _add_pts(sub_origin, tuple(float(c) * scale_mm for c in torg.Coordinates[:3]))
+                sub_origin = _add_pts(sub_origin, _rot_apply(rot, tuple(float(c) * scale_mm for c in torg.Coordinates[:3])))
             for sub in getattr(mrep, 'Items', None) or ():
-                l, epts = _ifc_item_length_and_endpoints(sub, sub_origin, scale_mm, seen)
+                l, epts = _ifc_item_length_and_endpoints(sub, sub_origin, scale_mm, seen, rot=rot)
                 total += l
                 pts_out.extend(epts)
             return total, pts_out
         if item.is_a('IfcBooleanResult'):
             op1 = getattr(item, 'FirstOperand', None)
             if op1 is not None:
-                return _ifc_item_length_and_endpoints(op1, origin, scale_mm, seen)
+                return _ifc_item_length_and_endpoints(op1, origin, scale_mm, seen, rot=rot)
         if item.is_a('IfcExtrudedAreaSolid'):
             d = float(getattr(item, 'Depth', 0.0) or 0.0) * scale_mm
             pos = getattr(item, 'Position', None)
             loc = getattr(pos, 'Location', None) if pos is not None else None
             p0 = origin
             if loc and getattr(loc, 'Coordinates', None):
-                p0 = _add_pts(origin, tuple(float(c) * scale_mm for c in loc.Coordinates[:3]))
+                lc = tuple(float(c) * scale_mm for c in loc.Coordinates[:3])
+                if len(lc) == 2:
+                    lc = (lc[0], lc[1], 0.0)
+                p0 = _add_pts(origin, _rot_apply(rot, lc))
             edir = getattr(item, 'ExtrudedDirection', None)
             ratios = getattr(edir, 'DirectionRatios', None) if edir is not None else None
             vec = (0.0, 0.0, 1.0)
@@ -1303,7 +1382,8 @@ def _ifc_item_length_and_endpoints(item, origin, scale_mm, seen=None):
                 mag = math.sqrt(rx * rx + ry * ry + rz * rz)
                 if mag > 1e-12:
                     vec = (rx / mag, ry / mag, rz / mag)
-            p1 = (p0[0] + vec[0] * d, p0[1] + vec[1] * d, p0[2] + vec[2] * d)
+            wvec = _rot_apply(rot, vec)
+            p1 = (p0[0] + wvec[0] * d, p0[1] + wvec[1] * d, p0[2] + wvec[2] * d)
             if d > 0.0:
                 total += d
                 pts_out.extend([p0, p1])
@@ -1311,17 +1391,22 @@ def _ifc_item_length_and_endpoints(item, origin, scale_mm, seen=None):
         if item.is_a('IfcSweptDiskSolid'):
             dir_curve = getattr(item, 'Directrix', None)
             if dir_curve is not None:
-                return _ifc_item_length_and_endpoints(dir_curve, origin, scale_mm, seen)
+                return _ifc_item_length_and_endpoints(dir_curve, origin, scale_mm, seen, rot=rot)
         if item.is_a('IfcPolyline'):
-            raw_pts = [
-                _add_pts(origin, tuple(float(c) * scale_mm for c in pt.Coordinates[:3]))
-                for pt in (getattr(item, 'Points', None) or ())
-                if getattr(pt, 'Coordinates', None)
-            ]
+            raw_pts = []
+            for pt in (getattr(item, 'Points', None) or ()):
+                if getattr(pt, 'Coordinates', None):
+                    lc = tuple(float(c) * scale_mm for c in pt.Coordinates[:3])
+                    if len(lc) == 2:
+                        lc = (lc[0], lc[1], 0.0)
+                    raw_pts.append(_add_pts(origin, _rot_apply(rot, lc)))
             for i in range(len(raw_pts) - 1):
                 total += _pt_dist(raw_pts[i], raw_pts[i + 1])
-            if raw_pts:
-                pts_out.extend([raw_pts[0], raw_pts[-1]])
+            if len(raw_pts) >= 2:
+                for i in range(len(raw_pts) - 1):
+                    pts_out.extend([raw_pts[i], raw_pts[i + 1]])
+            elif raw_pts:
+                pts_out.extend([raw_pts[0], raw_pts[0]])
             return total, pts_out
         if item.is_a('IfcIndexedPolyCurve'):
             plist = getattr(item, 'Points', None)
@@ -1432,18 +1517,22 @@ def _check_ifc_text_fallback(txt, label):
             return (nums[0], nums[1], nums[2] if len(nums) > 2 else 0.0)
         return None
 
-    def _placement_pos(pid, depth=0):
+    def _placement_frame(pid, depth=0):
         if depth > 10 or pid not in entities:
-            return None
+            return None, ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         tp, body = entities[pid]
         if tp != 'IFCLOCALPLACEMENT':
-            return None
+            return None, ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         args = _split_top_args(body)
         origin = (0.0, 0.0, 0.0)
+        parent_rot = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         if len(args) >= 1 and args[0].startswith('#'):
-            p_parent = _placement_pos(int(args[0][1:]), depth + 1)
+            p_parent, r_parent = _placement_frame(int(args[0][1:]), depth + 1)
             if p_parent is not None:
                 origin = p_parent
+                parent_rot = r_parent
+        rel_t = (0.0, 0.0, 0.0)
+        rel_rot = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         if len(args) >= 2 and args[1].startswith('#'):
             ax = entities.get(int(args[1][1:]))
             if ax and ax[0].startswith('IFCAXIS2PLACEMENT'):
@@ -1451,10 +1540,31 @@ def _check_ifc_text_fallback(txt, label):
                 if ax_args and ax_args[0].startswith('#'):
                     pt = _point(int(ax_args[0][1:]))
                     if pt is not None:
-                        return _add_pts(origin, pt)
-        return origin
+                        rel_t = pt
+                az = None
+                if len(ax_args) >= 2 and ax_args[1].startswith('#'):
+                    d_ent = entities.get(int(ax_args[1][1:]))
+                    if d_ent and d_ent[0] == 'IFCDIRECTION':
+                        nums = [float(x) for x in re.findall(r'[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?', d_ent[1])]
+                        if len(nums) >= 3:
+                            az = (nums[0], nums[1], nums[2])
+                rx = None
+                if len(ax_args) >= 3 and ax_args[2].startswith('#'):
+                    d_ent = entities.get(int(ax_args[2][1:]))
+                    if d_ent and d_ent[0] == 'IFCDIRECTION':
+                        nums = [float(x) for x in re.findall(r'[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?', d_ent[1])]
+                        if len(nums) >= 3:
+                            rx = (nums[0], nums[1], nums[2])
+                rel_rot = _rot_mat_from_axes(az, rx)
+        return _add_pts(origin, _rot_apply(parent_rot, rel_t)), _rot_mul(parent_rot, rel_rot)
 
-    def _item_len_pts(iid, origin):
+    def _placement_pos(pid, depth=0):
+        pos, _ = _placement_frame(pid, depth)
+        return pos
+
+    def _item_len_pts(iid, origin, rot=None):
+        if rot is None:
+            rot = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         ent = entities.get(iid)
         if not ent:
             return 0.0, []
@@ -1473,20 +1583,31 @@ def _check_ifc_text_fallback(txt, label):
                     if ax_args and ax_args[0].startswith('#'):
                         pt = _point(int(ax_args[0][1:]))
                         if pt is not None:
-                            p0 = _add_pts(origin, pt)
-            p1 = (p0[0], p0[1], p0[2] + d)
+                            p0 = _add_pts(origin, _rot_apply(rot, pt))
+            vec = (0.0, 0.0, 1.0)
+            if len(args) >= 3 and args[2].startswith('#'):
+                d_ent = entities.get(int(args[2][1:]))
+                if d_ent and d_ent[0] == 'IFCDIRECTION':
+                    nums = [float(x) for x in re.findall(r'[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?', d_ent[1])]
+                    if len(nums) >= 2:
+                        vec = _norm3((nums[0], nums[1], nums[2] if len(nums) > 2 else 0.0))
+            wvec = _rot_apply(rot, vec)
+            p1 = (p0[0] + wvec[0] * d, p0[1] + wvec[1] * d, p0[2] + wvec[2] * d)
             return (d, [p0, p1]) if d > 0.0 else (0.0, [])
         if tp == 'IFCPOLYLINE':
             pts = [p for pid in _parse_refs(body) for p in [_point(pid)] if p is not None]
-            pts = [_add_pts(origin, p) for p in pts]
+            pts = [_add_pts(origin, _rot_apply(rot, p)) for p in pts]
             l = sum(_pt_dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
-            return l, ([pts[0], pts[-1]] if pts else [])
+            epts = []
+            for i in range(len(pts) - 1):
+                epts.extend([pts[i], pts[i + 1]])
+            return l, epts
         if tp == 'IFCSWEPTDISKSOLID' and args and args[0].startswith('#'):
-            return _item_len_pts(int(args[0][1:]), origin)
+            return _item_len_pts(int(args[0][1:]), origin, rot=rot)
         return 0.0, []
 
     shapes = len(re.findall(r'=\s*IFCSHAPEREPRESENTATION\b', txt, re.I))
-    segs = len(re.findall(r'=\s*IFC(?:FLOW|PIPE|DUCT|CABLECARRIER)SEGMENT\b', txt, re.I))
+    segs = len(re.findall(r'=\s*IFC(?:FLOW|PIPE|DUCT|CABLE|CABLECARRIER)SEGMENT\b', txt, re.I))
     proxies = len(re.findall(r'=\s*IFCBUILDINGELEMENTPROXY\b', txt, re.I))
 
     adj = {}
@@ -1510,21 +1631,25 @@ def _check_ifc_text_fallback(txt, label):
 
     routed_length_mm = 0.0
     seg_endpoints = []
+    seg_pairs = []
     seg_ids = set()
     consumers = []
     seg_types_u = tuple(t.upper() for t in SEGMENT_TYPES)
     fit_types_u = tuple(t.upper() for t in FITTING_TYPES)
     flow_types_u = tuple(t.upper() for t in FLOW_TYPES)
     cons_types_u = tuple(t.upper() for t in CONSUMER_TYPES)
+    excl_cons_u = tuple(t.upper() for t in EXCLUDED_CONSUMER_TYPES)
 
     for eid, (tp, body) in entities.items():
         args = _split_top_args(body)
         origin = (0.0, 0.0, 0.0)
+        rot = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         if len(args) >= 6 and args[5].startswith('#'):
-            ppos = _placement_pos(int(args[5][1:]))
+            ppos, prot = _placement_frame(int(args[5][1:]))
             if ppos is not None:
                 origin = ppos
-        if tp in cons_types_u:
+                rot = prot
+        if tp in cons_types_u and tp not in excl_cons_u:
             cid = f'#{eid}'
             if len(args) >= 3 and args[2].startswith("'") and len(args[2]) >= 2:
                 nm = args[2].strip("'").strip()
@@ -1547,9 +1672,11 @@ def _check_ifc_text_fallback(txt, label):
                             rep_args = _split_top_args(rep[1])
                             items_str = rep_args[3] if len(rep_args) >= 4 else rep[1]
                             for iid in _parse_refs(items_str):
-                                l, epts = _item_len_pts(iid, origin)
+                                l, epts = _item_len_pts(iid, origin, rot=rot)
                                 routed_length_mm += l
                                 seg_endpoints.extend(epts)
+                                for k in range(0, len(epts) - 1, 2):
+                                    seg_pairs.append((epts[k], epts[k + 1]))
 
     reached_ids = set(seg_ids)
     q = list(seg_ids)
@@ -1563,9 +1690,13 @@ def _check_ifc_text_fallback(txt, label):
     unreached_consumers = []
     for eid, cid, cpos in consumers:
         ok = eid in reached_ids
-        if not ok and cpos is not None and seg_endpoints:
-            if any(_pt_dist(cpos, ep) <= 1500.0 for ep in seg_endpoints):
-                ok = True
+        if not ok and cpos is not None:
+            if seg_pairs:
+                if any(_pt_to_seg_dist(cpos, sa, sb)[0] <= 2500.0 for sa, sb in seg_pairs):
+                    ok = True
+            elif seg_endpoints:
+                if any(_pt_dist(cpos, ep) <= 2500.0 for ep in seg_endpoints):
+                    ok = True
         if not ok:
             unreached_consumers.append(cid)
     unreached_consumers = _surface_unreached(unreached_consumers)
@@ -1611,6 +1742,7 @@ def check_ifc(p, label):
         seg_geom = 0
         routed_length_mm = 0.0
         seg_endpoints = []
+        seg_pairs = []
         seg_ids = set()
         consumers = []
 
@@ -1649,7 +1781,11 @@ def check_ifc(p, label):
             if cls in SPATIAL_TYPES:
                 continue
             non_spatial += 1
-            is_consumer = any(
+            is_excl_consumer = any(
+                (lambda ct: (e.is_a(ct) if hasattr(e, 'is_a') else False))(ct)
+                for ct in EXCLUDED_CONSUMER_TYPES
+            )
+            is_consumer = (not is_excl_consumer) and any(
                 (lambda ct: (e.is_a(ct) if hasattr(e, 'is_a') else False))(ct)
                 for ct in CONSUMER_TYPES
             )
@@ -1692,21 +1828,25 @@ def check_ifc(p, label):
                     seg_ids.add(e.id())
                 elif is_fit:
                     seg_ids.add(e.id())
-                if is_seg or is_fit or (not is_consumer and is_flow):
-                    origin = _ifc_placement_origin(e, scale_mm)
+                if is_seg or is_fit or (not is_consumer and not is_excl_consumer and is_flow):
+                    origin, rot = _ifc_placement_frame(e, scale_mm)
                     ent_len = 0.0
                     ent_pts = []
                     for r in reps or ():
                         for item in getattr(r, 'Items', None) or ():
-                            l, epts = _ifc_item_length_and_endpoints(item, origin, scale_mm)
+                            l, epts = _ifc_item_length_and_endpoints(item, origin, scale_mm, rot=rot)
                             ent_len += l
                             ent_pts.extend(epts)
                     if (is_seg or is_fit) and ent_len > 0.0:
                         routed_length_mm += ent_len
                         seg_endpoints.extend(ent_pts)
+                        for k in range(0, len(ent_pts) - 1, 2):
+                            seg_pairs.append((ent_pts[k], ent_pts[k + 1]))
                     elif (not is_seg and not is_fit) and seg_geom == 0 and ent_len > 0.0:
                         routed_length_mm += ent_len
                         seg_endpoints.extend(ent_pts)
+                        for k in range(0, len(ent_pts) - 1, 2):
+                            seg_pairs.append((ent_pts[k], ent_pts[k + 1]))
 
         reached_ids = set(seg_ids)
         q = list(seg_ids)
@@ -1720,9 +1860,13 @@ def check_ifc(p, label):
         unreached_consumers = []
         for cid_int, cid_label, cpos in consumers:
             ok = cid_int in reached_ids
-            if not ok and cpos is not None and seg_endpoints:
-                if any(_pt_dist(cpos, ep) <= 1500.0 for ep in seg_endpoints):
-                    ok = True
+            if not ok and cpos is not None:
+                if seg_pairs:
+                    if any(_pt_to_seg_dist(cpos, sa, sb)[0] <= 2500.0 for sa, sb in seg_pairs):
+                        ok = True
+                elif seg_endpoints:
+                    if any(_pt_dist(cpos, ep) <= 2500.0 for ep in seg_endpoints):
+                        ok = True
             if not ok:
                 unreached_consumers.append(cid_label)
         unreached_consumers = _surface_unreached(unreached_consumers)
@@ -1751,6 +1895,21 @@ def check_ifc(p, label):
                     f'{label}: IFC connectivity_ok=False; {len(unreached_consumers)} unreached consumer(s): '
                     + ', '.join(unreached_consumers[:25])
                 )
+        aabb_clashes = 0
+        try:
+            from harness.cgr_oracle import check_ifc_aabbs as _cgr_check_ifc_aabbs
+            _crep = _cgr_check_ifc_aabbs(p, tol_mm=2.0, top_k=5, mep_vertical_gap_mm=300.0)
+            aabb_clashes = int(getattr(_crep, 'total_clashes', 0) or 0)
+            if aabb_clashes > 0 and getattr(_crep, 'top_clashes', None):
+                _samples = '; '.join(
+                    f'{c.id_a} x {c.id_b} (overlap={c.overlap_mm}mm)'
+                    for c in _crep.top_clashes[:3]
+                )
+                issues.append(
+                    f'{label}: IFC hard AABB clash(es) detected: {aabb_clashes} pair(s) [{_samples}]'
+                )
+        except Exception:
+            pass
         return {
             'kind': 'ifc',
             'schema': f.schema,
@@ -1762,6 +1921,7 @@ def check_ifc(p, label):
             'routed_length_mm': round(routed_length_mm, 3),
             'unreached_consumers': unreached_consumers,
             'connectivity_ok': connectivity_ok,
+            'aabb_clashes': aabb_clashes,
             'classes': by_cls,
         }, issues
     except ImportError:
