@@ -167,3 +167,121 @@ def test_openai_and_native_proxy_forwarding_and_guards() -> None:
         srv.server_close()
         up.shutdown()
         up.server_close()
+
+
+def test_retry_on_transient_429_and_503_with_backoff() -> None:
+    attempts: list[int] = []
+    sleeps: list[float] = []
+    statuses = [503, 429, 200]
+
+    class _FlakyUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            idx = len(attempts)
+            code = statuses[min(idx, len(statuses) - 1)]
+            attempts.append(code)
+            if code == 200:
+                payload = {"id": "ok-after-retry", "model": "gemini-4-hydrogen", "choices": []}
+            else:
+                payload = {"error": {"code": code, "message": "transient overload"}}
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            if code == 429:
+                self.send_header("Retry-After", "2")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    up = HTTPServer(("127.0.0.1", 0), _FlakyUpstream)
+    up_url = f"http://127.0.0.1:{up.server_address[1]}"
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+
+    srv = proxy.make_proxy_server(
+        host="127.0.0.1",
+        port=0,
+        proxy_key="test-proxy-key",
+        gemini_api_key="test-ai-studio-key",
+        upstream=up_url,
+        max_retries=4,
+        base_backoff_sec=0.5,
+        max_backoff_sec=5.0,
+        sleep_fn=sleeps.append,
+    )
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        code, data = _no_proxy_open(urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={"Authorization": "Bearer test-proxy-key", "Content-Type": "application/json"},
+            method="POST",
+        ))
+        assert code == 200
+        assert data["id"] == "ok-after-retry"
+        assert attempts == [503, 429, 200]
+        assert len(sleeps) == 2
+        assert sleeps[1] == 2.0  # honored Retry-After header
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        up.shutdown()
+        up.server_close()
+
+
+def test_non_retryable_400_returns_immediately() -> None:
+    attempts = 0
+    sleeps: list[float] = []
+
+    class _BadReqUpstream(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal attempts
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            attempts += 1
+            raw = json.dumps({"error": {"message": "bad request"}}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    up = HTTPServer(("127.0.0.1", 0), _BadReqUpstream)
+    up_url = f"http://127.0.0.1:{up.server_address[1]}"
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+
+    srv = proxy.make_proxy_server(
+        host="127.0.0.1",
+        port=0,
+        proxy_key="test-proxy-key",
+        gemini_api_key="test-ai-studio-key",
+        upstream=up_url,
+        max_retries=3,
+        sleep_fn=sleeps.append,
+    )
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        code, _ = _no_proxy_open(urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={"Authorization": "Bearer test-proxy-key", "Content-Type": "application/json"},
+            method="POST",
+        ))
+        assert code == 400
+        assert attempts == 1
+        assert sleeps == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        up.shutdown()
+        up.server_close()

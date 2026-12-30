@@ -29,11 +29,16 @@ Pure stdlib Python — zero Vertex SDK, zero LiteLLM dependency.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+import email.utils
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import random
 import re
+import sys
+import time
 from typing import Any, Mapping
 import urllib.error
 import urllib.parse
@@ -42,6 +47,10 @@ import urllib.request
 DEFAULT_UPSTREAM = "https://generativelanguage.googleapis.com"
 ALLOWED_UPSTREAM_HOST = "generativelanguage.googleapis.com"
 JUDGE_SUFFIX = "-judge"
+RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+DEFAULT_MAX_RETRIES = 6
+DEFAULT_BASE_BACKOFF_SEC = 1.5
+DEFAULT_MAX_BACKOFF_SEC = 30.0
 
 ALLOWED_GEMINI_MODELS = frozenset({
     "gemini-4-argon",
@@ -232,6 +241,46 @@ def _build_opener(upstream: str) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener()
 
 
+def _parse_retry_after(header_val: str | None, max_backoff_sec: float) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) clamped to max_backoff_sec."""
+    if not header_val:
+        return None
+    raw = header_val.strip()
+    try:
+        delay = float(raw)
+        if delay >= 0:
+            return min(delay, max_backoff_sec)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is not None:
+            delay = dt.timestamp() - time.time()
+            return max(0.0, min(delay, max_backoff_sec))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _compute_backoff_sec(
+    attempt: int,
+    *,
+    base_backoff_sec: float,
+    max_backoff_sec: float,
+    retry_after: str | None = None,
+) -> float:
+    parsed = _parse_retry_after(retry_after, max_backoff_sec)
+    if parsed is not None:
+        return parsed
+    raw = min(max_backoff_sec, base_backoff_sec * (2 ** attempt))
+    jitter = 0.85 + 0.30 * random.random()
+    return min(max_backoff_sec, raw * jitter)
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
 def make_proxy_server(
     *,
     host: str,
@@ -240,6 +289,10 @@ def make_proxy_server(
     gemini_api_key: str,
     upstream: str = DEFAULT_UPSTREAM,
     timeout_sec: float = 1800.0,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    base_backoff_sec: float = DEFAULT_BASE_BACKOFF_SEC,
+    max_backoff_sec: float = DEFAULT_MAX_BACKOFF_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer instance (easy to unit-test)."""
     upstream_base = upstream.rstrip("/")
@@ -271,38 +324,73 @@ def make_proxy_server(
             *,
             stream: bool,
         ) -> None:
-            req = urllib.request.Request(target_url, data=body_bytes, headers=headers, method="POST")
-            try:
-                with opener.open(req, timeout=timeout_sec) as resp:
-                    ctype = resp.headers.get("Content-Type") or "application/json"
-                    if stream:
-                        self.send_response(resp.status)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        while True:
-                            chunk = resp.read(4096)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                    else:
-                        data = resp.read()
-                        self.send_response(resp.status)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Content-Length", str(len(data)))
-                        self.end_headers()
-                        self.wfile.write(data)
-            except urllib.error.HTTPError as exc:
-                data = exc.read()
-                self.send_response(exc.code)
-                self.send_header("Content-Type", exc.headers.get("Content-Type") or "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                self._send_json(502, {"error": {"message": f"upstream error: {type(exc).__name__}"}})
+            attempts = max(0, int(max_retries)) + 1
+            for attempt in range(attempts):
+                req = urllib.request.Request(target_url, data=body_bytes, headers=headers, method="POST")
+                try:
+                    with opener.open(req, timeout=timeout_sec) as resp:
+                        ctype = resp.headers.get("Content-Type") or "application/json"
+                        if stream:
+                            self.send_response(resp.status)
+                            self.send_header("Content-Type", ctype)
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            while True:
+                                chunk = resp.read(4096)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                        else:
+                            data = resp.read()
+                            self.send_response(resp.status)
+                            self.send_header("Content-Type", ctype)
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+                        return
+                except urllib.error.HTTPError as exc:
+                    data = exc.read()
+                    code = int(exc.code)
+                    if code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                        delay = _compute_backoff_sec(
+                            attempt,
+                            base_backoff_sec=base_backoff_sec,
+                            max_backoff_sec=max_backoff_sec,
+                            retry_after=exc.headers.get("Retry-After") if exc.headers else None,
+                        )
+                        print(
+                            f"ai_studio_model_proxy retry {attempt + 1}/{attempts - 1}: "
+                            f"upstream HTTP {code}, sleeping {delay:.2f}s",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        sleep_fn(delay)
+                        continue
+                    self.send_response(code)
+                    self.send_header("Content-Type", exc.headers.get("Content-Type") or "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    if attempt + 1 < attempts:
+                        delay = _compute_backoff_sec(
+                            attempt,
+                            base_backoff_sec=base_backoff_sec,
+                            max_backoff_sec=max_backoff_sec,
+                        )
+                        print(
+                            f"ai_studio_model_proxy retry {attempt + 1}/{attempts - 1}: "
+                            f"upstream {type(exc).__name__}, sleeping {delay:.2f}s",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        sleep_fn(delay)
+                        continue
+                    self._send_json(502, {"error": {"message": f"upstream error: {type(exc).__name__}"}})
+                    return
 
         def do_GET(self) -> None:  # noqa: N802
             if not self._authorized():
@@ -381,7 +469,7 @@ def make_proxy_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-    return ThreadingHTTPServer((host, port), _ProxyHandler)
+    return _ReusableThreadingHTTPServer((host, port), _ProxyHandler)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -391,6 +479,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=os.environ.get("MODEL_PROXY_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("MODEL_PROXY_PORT", "4000")))
     parser.add_argument("--upstream", default=os.environ.get("GOOGLE_GEMINI_BASE_URL", DEFAULT_UPSTREAM))
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=int(os.environ.get("PROXY_MAX_RETRIES", str(DEFAULT_MAX_RETRIES))),
+    )
+    parser.add_argument(
+        "--base-backoff-sec",
+        type=float,
+        default=float(os.environ.get("PROXY_BASE_BACKOFF_SEC", str(DEFAULT_BASE_BACKOFF_SEC))),
+    )
+    parser.add_argument(
+        "--max-backoff-sec",
+        type=float,
+        default=float(os.environ.get("PROXY_MAX_BACKOFF_SEC", str(DEFAULT_MAX_BACKOFF_SEC))),
+    )
     parser.add_argument("--allow-loopback-upstream", action="store_true")
     parser.add_argument("--check", action="store_true", help="Validate policy/env without binding.")
     args = parser.parse_args(argv)
@@ -413,10 +516,14 @@ def main(argv: list[str] | None = None) -> int:
         proxy_key=os.environ["MODEL_PROXY_KEY"],
         gemini_api_key=os.environ["GEMINI_API_KEY"],
         upstream=args.upstream,
+        max_retries=args.max_retries,
+        base_backoff_sec=args.base_backoff_sec,
+        max_backoff_sec=args.max_backoff_sec,
     )
     print(
         f"ai_studio_model_proxy listening on http://{args.host}:{args.port} "
-        f"(upstream={args.upstream}, vertex=false, claude=false)",
+        f"(upstream={args.upstream}, vertex=false, claude=false, "
+        f"max_retries={args.max_retries})",
         flush=True,
     )
     try:
