@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,18 @@ GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/opena
 GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com"
 ALLOWED_GEMINI_HOST = "generativelanguage.googleapis.com"
 DEFAULT_GEMINI_JUDGE_MODEL = "gemini-4-hydrogen"
+
+DEFAULT_LOCAL_JUDGE_BASE_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_LOCAL_JUDGE_MODEL = "wm-judge-fast"
+SUPPORTED_LOCAL_JUDGE_MODELS = frozenset({
+    "wm-judge-fast",
+    "gemma3:1b",
+    "gemma3:4b",
+    "gemma3:12b",
+    "qwen3:8b",
+    "qwen2.5:7b",
+})
+VALID_JUDGE_MODES = ("ai_studio", "local")
 
 SUPPORTED_GEMINI_JUDGE_MODELS = frozenset({
     "gemini-4-argon",
@@ -88,17 +101,38 @@ def load_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def is_local_or_private_host(host: str) -> bool:
+    """Return True if *host* is loopback, Docker bridge, or RFC1918 private."""
+    h = host.strip().lower().strip("[]")
+    if not h:
+        return False
+    if h in ("127.0.0.1", "localhost", "::1", "host.docker.internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return False
+
+
 def validate_gemini_judge_config(
     values: Mapping[str, str],
     *,
+    mode: str = "ai_studio",
     require_api_key: bool = True,
     allow_loopback_for_test: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
-    """Validate non-Vertex, zero-Claude Gemini judge settings fail-closed."""
+    """Validate non-Vertex, zero-Claude judge settings fail-closed."""
     errors: list[str] = []
+    if mode not in VALID_JUDGE_MODES:
+        errors.append(f"Unsupported judge mode {mode!r}; expected one of {VALID_JUDGE_MODES}")
+        return {"JUDGE_BASE_URL": "", "JUDGE_MODEL": "", "JUDGE_API_KEY": ""}, errors
 
-    base_url = (values.get("JUDGE_BASE_URL") or GEMINI_OPENAI_BASE_URL).strip().rstrip("/")
-    model = (values.get("JUDGE_MODEL") or DEFAULT_GEMINI_JUDGE_MODEL).strip()
+    default_url = GEMINI_OPENAI_BASE_URL if mode == "ai_studio" else DEFAULT_LOCAL_JUDGE_BASE_URL
+    default_model = DEFAULT_GEMINI_JUDGE_MODEL if mode == "ai_studio" else DEFAULT_LOCAL_JUDGE_MODEL
+
+    base_url = (values.get("JUDGE_BASE_URL") or default_url).strip().rstrip("/")
+    model = (values.get("JUDGE_MODEL") or default_model).strip()
     api_key = (values.get("JUDGE_API_KEY") or values.get("GEMINI_API_KEY") or "").strip()
 
     # Hard policy lock: reject Vertex/Anthropic env vars in source mapping.
@@ -122,19 +156,25 @@ def validate_gemini_judge_config(
         for bad in FORBIDDEN_HOST_SUBSTRINGS:
             if bad in host:
                 errors.append(f"Policy violation: forbidden judge host {host!r}")
-        is_loopback = host in ("127.0.0.1", "localhost", "::1")
-        if host != ALLOWED_GEMINI_HOST and not (allow_loopback_for_test and is_loopback):
-            errors.append(
-                f"JUDGE_BASE_URL host must be {ALLOWED_GEMINI_HOST!r} (got {host!r})"
-            )
-        if host == ALLOWED_GEMINI_HOST and parts.scheme != "https":
-            errors.append("JUDGE_BASE_URL must use https:// for generativelanguage.googleapis.com")
-        if host == ALLOWED_GEMINI_HOST and parts.path.rstrip("/") != "/v1beta/openai":
-            errors.append(
-                f"JUDGE_BASE_URL path for AI Studio OpenAI compat must be /v1beta/openai (got {parts.path!r})"
-            )
+        if mode == "ai_studio":
+            is_loopback = host in ("127.0.0.1", "localhost", "::1")
+            if host != ALLOWED_GEMINI_HOST and not (allow_loopback_for_test and is_loopback):
+                errors.append(
+                    f"JUDGE_BASE_URL host must be {ALLOWED_GEMINI_HOST!r} (got {host!r})"
+                )
+            if host == ALLOWED_GEMINI_HOST and parts.scheme != "https":
+                errors.append("JUDGE_BASE_URL must use https:// for generativelanguage.googleapis.com")
+            if host == ALLOWED_GEMINI_HOST and parts.path.rstrip("/") != "/v1beta/openai":
+                errors.append(
+                    f"JUDGE_BASE_URL path for AI Studio OpenAI compat must be /v1beta/openai (got {parts.path!r})"
+                )
+        else:
+            if not is_local_or_private_host(host):
+                errors.append(
+                    f"JUDGE_BASE_URL host for --mode local must be loopback or private IP (got {host!r})"
+                )
 
-    # Validate model ID (zero Claude/Grok, supported Gemini API IDs).
+    # Validate model ID (zero Claude/Grok, bare IDs only).
     model_low = model.lower()
     if not model:
         errors.append("JUDGE_MODEL must be non-empty")
@@ -142,20 +182,24 @@ def validate_gemini_judge_config(
         if bad in model_low:
             errors.append(f"Policy violation: forbidden judge model {model!r}")
             break
-    if model_low.startswith("vertex") or "/" in model:
+    if model_low.startswith("vertex") or "/" in model or any(ch in model for ch in " \t\r\n\x00"):
         errors.append(
-            f"JUDGE_MODEL must be a bare AI Studio model ID (e.g. {DEFAULT_GEMINI_JUDGE_MODEL}), got {model!r}"
+            f"JUDGE_MODEL must be a bare model ID (e.g. {default_model}), got {model!r}"
         )
-    elif model not in SUPPORTED_GEMINI_JUDGE_MODELS:
+    elif mode == "ai_studio" and model not in SUPPORTED_GEMINI_JUDGE_MODELS:
         errors.append(
             f"JUDGE_MODEL {model!r} is not in supported Gemini API set: "
             f"{', '.join(sorted(SUPPORTED_GEMINI_JUDGE_MODELS))}"
         )
 
     # Validate key without ever echoing its value.
-    if require_api_key and not api_key:
-        errors.append("Missing JUDGE_API_KEY (or GEMINI_API_KEY) for non-Vertex AI Studio endpoint")
-    elif api_key and re.match(r"^sk-ant-", api_key):
+    if mode == "ai_studio":
+        if require_api_key and not api_key:
+            errors.append("Missing JUDGE_API_KEY (or GEMINI_API_KEY) for non-Vertex AI Studio endpoint")
+    else:
+        if not api_key:
+            api_key = "local-no-key"
+    if api_key and re.match(r"^sk-ant-", api_key):
         errors.append("Policy violation: JUDGE_API_KEY appears to be an Anthropic key")
 
     resolved = {
@@ -169,14 +213,17 @@ def validate_gemini_judge_config(
 def build_sanitized_env(
     base_env: Mapping[str, str],
     resolved_judge: Mapping[str, str],
+    *,
+    mode: str = "ai_studio",
 ) -> dict[str, str]:
     """Return a copy of ``base_env`` stripped of Vertex/proxy/Anthropic vars."""
     clean = {k: v for k, v in base_env.items() if k not in STRIPPED_ENV_KEYS}
     clean["JUDGE_BASE_URL"] = resolved_judge["JUDGE_BASE_URL"]
     clean["JUDGE_MODEL"] = resolved_judge["JUDGE_MODEL"]
     clean["JUDGE_API_KEY"] = resolved_judge["JUDGE_API_KEY"]
-    clean["GEMINI_API_KEY"] = resolved_judge["JUDGE_API_KEY"]
-    clean["GOOGLE_GEMINI_BASE_URL"] = GEMINI_NATIVE_BASE_URL
+    if mode == "ai_studio":
+        clean["GEMINI_API_KEY"] = resolved_judge["JUDGE_API_KEY"]
+        clean["GOOGLE_GEMINI_BASE_URL"] = GEMINI_NATIVE_BASE_URL
     return clean
 
 
@@ -184,18 +231,29 @@ def build_eval_commands(
     *,
     entry_dir: Path,
     env_file: Path,
-    judge_model: str = DEFAULT_GEMINI_JUDGE_MODEL,
+    judge_model: str | None = None,
+    mode: str = "ai_studio",
+    judge_base_url: str | None = None,
     run_dir: Path | None = None,
     tasks: str | None = None,
 ) -> dict[str, str]:
     """Build exact non-Vertex eval/regrade/artifacts shell invocations."""
+    if mode not in VALID_JUDGE_MODES:
+        raise ValueError(f"Unsupported mode: {mode!r}")
+    resolved_model = judge_model or (
+        DEFAULT_GEMINI_JUDGE_MODEL if mode == "ai_studio" else DEFAULT_LOCAL_JUDGE_MODEL
+    )
+    resolved_base = (
+        judge_base_url
+        or (GEMINI_OPENAI_BASE_URL if mode == "ai_studio" else DEFAULT_LOCAL_JUDGE_BASE_URL)
+    ).rstrip("/")
     q_entry = shlex.quote(str(entry_dir))
     q_env = shlex.quote(str(env_file))
     prefix = (
         "env -u VERTEXAI_PROJECT -u GOOGLE_APPLICATION_CREDENTIALS "
         "-u MODEL_PROXY_URL -u MODEL_PROXY_KEY -u ANTHROPIC_API_KEY "
-        f"JUDGE_BASE_URL={shlex.quote(GEMINI_OPENAI_BASE_URL)} "
-        f"JUDGE_MODEL={shlex.quote(judge_model)}"
+        f"JUDGE_BASE_URL={shlex.quote(resolved_base)} "
+        f"JUDGE_MODEL={shlex.quote(resolved_model)}"
     )
     run_cmd = f"{prefix} uv run python eval/run.py {q_entry} --env-file {q_env}"
     if tasks:
@@ -209,8 +267,25 @@ def build_eval_commands(
     return cmds
 
 
-def render_env_template(judge_model: str = DEFAULT_GEMINI_JUDGE_MODEL) -> str:
+def render_env_template(
+    judge_model: str | None = None,
+    *,
+    mode: str = "ai_studio",
+    judge_base_url: str | None = None,
+) -> str:
     """Render a secret-free external env-file template (never writes local.env)."""
+    if mode == "local":
+        model = judge_model or DEFAULT_LOCAL_JUDGE_MODEL
+        base = (judge_base_url or DEFAULT_LOCAL_JUDGE_BASE_URL).rstrip("/")
+        return (
+            "# PLE #080 Local OpenAI-Compat Judge Env Template (--mode local)\n"
+            "# Copy OUTSIDE git repos (e.g. ~/.config/ple/local-judge.env, chmod 600).\n"
+            "# NEVER add VERTEXAI_PROJECT, ANTHROPIC_API_KEY, or MODEL_PROXY_URL.\n"
+            f"JUDGE_BASE_URL={base}\n"
+            "JUDGE_API_KEY=ollama\n"
+            f"JUDGE_MODEL={model}\n"
+        )
+    model = judge_model or DEFAULT_GEMINI_JUDGE_MODEL
     return (
         "# PLE #080 Non-Vertex, Zero-Claude Gemini Judge Env Template\n"
         "# Copy OUTSIDE git repos (e.g. ~/.config/ple/gemini-judge.env, chmod 600).\n"
@@ -218,7 +293,7 @@ def render_env_template(judge_model: str = DEFAULT_GEMINI_JUDGE_MODEL) -> str:
         f"GEMINI_API_KEY=<YOUR_AI_STUDIO_GEMINI_API_KEY>\n"
         f"JUDGE_BASE_URL={GEMINI_OPENAI_BASE_URL}\n"
         f"JUDGE_API_KEY=<YOUR_AI_STUDIO_GEMINI_API_KEY>\n"
-        f"JUDGE_MODEL={judge_model}\n"
+        f"JUDGE_MODEL={model}\n"
         "# HF_TOKEN=<OPTIONAL_HF_READ_TOKEN>\n"
     )
 
@@ -245,13 +320,24 @@ def _post_chat_completion(
         return int(resp.status), json.loads(resp.read().decode("utf-8"))
 
 
-def run_mock_transport_smoke(model: str = DEFAULT_GEMINI_JUDGE_MODEL) -> dict[str, Any]:
+def run_mock_transport_smoke(
+    model: str | None = None,
+    *,
+    mode: str = "ai_studio",
+) -> dict[str, Any]:
     """Offline $0 smoke test verifying rubric & checks-judge OpenAI-compat payloads."""
+    if mode not in VALID_JUDGE_MODES:
+        raise ValueError(f"Unsupported mode: {mode!r}")
+    resolved_model = model or (
+        DEFAULT_GEMINI_JUDGE_MODEL if mode == "ai_studio" else DEFAULT_LOCAL_JUDGE_MODEL
+    )
+    base_path = "/v1beta/openai" if mode == "ai_studio" else "/v1"
+    expected_path = f"{base_path}/chat/completions"
     seen: list[dict[str, Any]] = []
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
-            if self.path != "/v1beta/openai/chat/completions":
+            if self.path != expected_path:
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -285,13 +371,14 @@ def run_mock_transport_smoke(model: str = DEFAULT_GEMINI_JUDGE_MODEL) -> dict[st
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        mock_base = f"http://127.0.0.1:{port}/v1beta/openai"
+        mock_base = f"http://127.0.0.1:{port}{base_path}"
         resolved, errors = validate_gemini_judge_config(
             {
                 "JUDGE_BASE_URL": mock_base,
-                "JUDGE_MODEL": model,
-                "JUDGE_API_KEY": "mock-ai-studio-key",
+                "JUDGE_MODEL": resolved_model,
+                "JUDGE_API_KEY": "mock-judge-key",
             },
+            mode=mode,
             allow_loopback_for_test=True,
         )
         assert not errors, errors
@@ -320,7 +407,7 @@ def run_mock_transport_smoke(model: str = DEFAULT_GEMINI_JUDGE_MODEL) -> dict[st
         )
         return {
             "ok": s1 == 200 and s2 == 200 and len(seen) == 2,
-            "mode": "offline_mock_0usd",
+            "mode": f"offline_mock_0usd_{mode}",
             "vertex_calls": 0,
             "claude_calls": 0,
             "rubric_status": s1,
@@ -335,44 +422,55 @@ def run_mock_transport_smoke(model: str = DEFAULT_GEMINI_JUDGE_MODEL) -> dict[st
     finally:
         server.shutdown()
         server.server_close()
+        thread.join(timeout=2.0)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate & smoke-test a non-Vertex, zero-Claude Gemini judge for PLE #080."
+        description="Validate & smoke-test a non-Vertex, zero-Claude Gemini/local judge for PLE #080."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_tmpl = sub.add_parser("template", help="Print a secret-free external env-file template.")
-    p_tmpl.add_argument("--model", default=DEFAULT_GEMINI_JUDGE_MODEL)
+    p_tmpl.add_argument("--mode", choices=VALID_JUDGE_MODES, default="ai_studio")
+    p_tmpl.add_argument("--model", default=None)
+    p_tmpl.add_argument("--base-url", default=None)
 
     p_val = sub.add_parser("validate", help="Validate an env file or current env fail-closed.")
+    p_val.add_argument("--mode", choices=VALID_JUDGE_MODES, default="ai_studio")
     p_val.add_argument("--env-file", type=Path, default=None)
     p_val.add_argument("--allow-missing-key", action="store_true")
 
     p_smoke = sub.add_parser("smoke", help="Run offline $0 OpenAI-compat transport smoke test.")
-    p_smoke.add_argument("--model", default=DEFAULT_GEMINI_JUDGE_MODEL)
+    p_smoke.add_argument("--mode", choices=VALID_JUDGE_MODES, default="ai_studio")
+    p_smoke.add_argument("--model", default=None)
 
     p_cmds = sub.add_parser("commands", help="Print sanitized eval/run.py commands.")
+    p_cmds.add_argument("--mode", choices=VALID_JUDGE_MODES, default="ai_studio")
     p_cmds.add_argument("--entry-dir", type=Path, required=True)
     p_cmds.add_argument("--env-file", type=Path, required=True)
-    p_cmds.add_argument("--model", default=DEFAULT_GEMINI_JUDGE_MODEL)
+    p_cmds.add_argument("--model", default=None)
+    p_cmds.add_argument("--base-url", default=None)
     p_cmds.add_argument("--run-dir", type=Path, default=None)
     p_cmds.add_argument("--tasks", type=str, default=None)
 
     args = parser.parse_args(argv)
     if args.cmd == "template":
-        print(render_env_template(args.model), end="")
+        print(
+            render_env_template(args.model, mode=args.mode, judge_base_url=args.base_url),
+            end="",
+        )
         return 0
     if args.cmd == "validate":
         values = dict(os.environ)
         if args.env_file is not None:
             values.update(load_env_file(args.env_file))
         resolved, errors = validate_gemini_judge_config(
-            values, require_api_key=not args.allow_missing_key
+            values, mode=args.mode, require_api_key=not args.allow_missing_key
         )
         out = {
             "ok": not errors,
+            "mode": args.mode,
             "judge_base_url": resolved["JUDGE_BASE_URL"],
             "judge_model": resolved["JUDGE_MODEL"],
             "api_key_present": bool(resolved["JUDGE_API_KEY"]),
@@ -381,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0 if not errors else 1
     if args.cmd == "smoke":
-        res = run_mock_transport_smoke(args.model)
+        res = run_mock_transport_smoke(args.model, mode=args.mode)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
     if args.cmd == "commands":
@@ -389,6 +487,8 @@ def main(argv: list[str] | None = None) -> int:
             entry_dir=args.entry_dir,
             env_file=args.env_file,
             judge_model=args.model,
+            mode=args.mode,
+            judge_base_url=args.base_url,
             run_dir=args.run_dir,
             tasks=args.tasks,
         )

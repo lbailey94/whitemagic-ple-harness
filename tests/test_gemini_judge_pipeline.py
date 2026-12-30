@@ -109,12 +109,9 @@ def test_load_env_file_does_not_leak_vertex_local_env(tmp_path: Path) -> None:
     not (REAL_PLE_REPO / "eval" / "run.py").is_file(),
     reason="Sibling google-research-ple repo absent",
 )
-def test_parity_with_real_eval_run_judge_helpers() -> None:
+def test_parity_with_real_eval_run_judge_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     # Import kit + eval/run.py without invoking Harbor, Docker, or any network call.
-    added_path = False
-    if str(REAL_PLE_REPO) not in sys.path:
-        sys.path.insert(0, str(REAL_PLE_REPO))
-        added_path = True
+    monkeypatch.syspath_prepend(str(REAL_PLE_REPO))
     spec = importlib.util.spec_from_file_location("ple_eval_run", REAL_PLE_REPO / "eval" / "run.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -145,5 +142,80 @@ def test_parity_with_real_eval_run_judge_helpers() -> None:
         assert container_env["JUDGE_BASE_URL"] == gjp.GEMINI_OPENAI_BASE_URL
     finally:
         sys.modules.pop("ple_eval_run", None)
-        if added_path and str(REAL_PLE_REPO) in sys.path:
-            sys.path.remove(str(REAL_PLE_REPO))
+
+
+def test_local_mode_allows_ollama_and_docker_bridge_and_blocks_forbidden() -> None:
+    # Ollama loopback
+    resolved, errors = gjp.validate_gemini_judge_config(
+        {
+            "JUDGE_BASE_URL": "http://127.0.0.1:11434/v1",
+            "JUDGE_MODEL": "wm-judge-fast",
+        },
+        mode="local",
+    )
+    assert errors == []
+    assert resolved["JUDGE_BASE_URL"] == "http://127.0.0.1:11434/v1"
+    assert resolved["JUDGE_MODEL"] == "wm-judge-fast"
+
+    # Docker bridge IP
+    _, bridge_errors = gjp.validate_gemini_judge_config(
+        {
+            "JUDGE_BASE_URL": "http://172.17.0.1:11434/v1",
+            "JUDGE_MODEL": "gemma3:1b",
+        },
+        mode="local",
+    )
+    assert bridge_errors == []
+
+    # Public host must fail in --mode local
+    _, public_errors = gjp.validate_gemini_judge_config(
+        {
+            "JUDGE_BASE_URL": "https://example.com/v1",
+            "JUDGE_MODEL": "wm-judge-fast",
+        },
+        mode="local",
+    )
+    assert any("loopback or private IP" in e for e in public_errors)
+
+    # Forbidden models/hosts/vars still fail closed in --mode local
+    _, policy_errors = gjp.validate_gemini_judge_config(
+        {
+            "VERTEXAI_PROJECT": "proj",
+            "MODEL_PROXY_URL": "http://127.0.0.1:4000",
+            "JUDGE_BASE_URL": "http://127.0.0.1:11434/v1",
+            "JUDGE_MODEL": "claude-opus-5-5",
+        },
+        mode="local",
+    )
+    joined = "\n".join(policy_errors)
+    assert "VERTEXAI_PROJECT" in joined
+    assert "MODEL_PROXY_URL" in joined
+    assert "forbidden judge model" in joined
+
+
+def test_local_mode_sanitized_env_commands_and_smoke() -> None:
+    resolved, errors = gjp.validate_gemini_judge_config(
+        {
+            "JUDGE_BASE_URL": "http://127.0.0.1:11434/v1",
+            "JUDGE_MODEL": "wm-judge-fast",
+        },
+        mode="local",
+    )
+    assert errors == []
+    clean = gjp.build_sanitized_env({"PATH": "/usr/bin", "VERTEXAI_PROJECT": "x"}, resolved, mode="local")
+    assert "VERTEXAI_PROJECT" not in clean
+    assert "GOOGLE_GEMINI_BASE_URL" not in clean
+    assert clean["JUDGE_BASE_URL"] == "http://127.0.0.1:11434/v1"
+
+    cmds = gjp.build_eval_commands(
+        entry_dir=Path("/tmp/entry"),
+        env_file=Path("/tmp/local.env"),
+        mode="local",
+        judge_model="wm-judge-fast",
+    )
+    assert "http://127.0.0.1:11434/v1" in cmds["eval_run"]
+    assert "wm-judge-fast" in cmds["eval_run"]
+
+    smoke = gjp.run_mock_transport_smoke("wm-judge-fast", mode="local")
+    assert smoke["ok"] is True
+    assert smoke["mode"] == "offline_mock_0usd_local"
