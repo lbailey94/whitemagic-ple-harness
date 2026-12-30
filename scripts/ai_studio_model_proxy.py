@@ -48,9 +48,17 @@ DEFAULT_UPSTREAM = "https://generativelanguage.googleapis.com"
 ALLOWED_UPSTREAM_HOST = "generativelanguage.googleapis.com"
 JUDGE_SUFFIX = "-judge"
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
-DEFAULT_MAX_RETRIES = 6
+DEFAULT_MAX_RETRIES = 2
 DEFAULT_BASE_BACKOFF_SEC = 1.5
 DEFAULT_MAX_BACKOFF_SEC = 30.0
+RPD_RETRY_DELAY_THRESHOLD_SEC = 3600.0
+RPD_EXHAUSTION_MARKERS = (
+    "generaterequestsperdayperprojectpermodel",
+    "perdayperprojectpermodel",
+    "requestsperday",
+    "daily quota",
+)
+_RETRY_DELAY_JSON_RE = re.compile(r'"retryDelay"\s*:\s*"([0-9]+(?:\.[0-9]+)?)s"', re.IGNORECASE)
 
 ALLOWED_GEMINI_MODELS = frozenset({
     "gemini-4-argon",
@@ -59,6 +67,9 @@ ALLOWED_GEMINI_MODELS = frozenset({
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.1-pro-preview",
+    "gemini-helium-low",
+    "gemini-helium-medium",
+    "gemini-helium-high",
 })
 
 FORBIDDEN_ENV_KEYS = (
@@ -241,25 +252,63 @@ def _build_opener(upstream: str) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener()
 
 
-def _parse_retry_after(header_val: str | None, max_backoff_sec: float) -> float | None:
-    """Parse HTTP Retry-After header (seconds or HTTP-date) clamped to max_backoff_sec."""
+def _parse_retry_after_raw(header_val: str | None) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) without clamping."""
     if not header_val:
         return None
     raw = header_val.strip()
     try:
         delay = float(raw)
         if delay >= 0:
-            return min(delay, max_backoff_sec)
+            return delay
     except ValueError:
         pass
     try:
         dt = email.utils.parsedate_to_datetime(raw)
         if dt is not None:
             delay = dt.timestamp() - time.time()
-            return max(0.0, min(delay, max_backoff_sec))
+            return max(0.0, delay)
     except (TypeError, ValueError, OverflowError):
         pass
     return None
+
+
+def _parse_retry_after(header_val: str | None, max_backoff_sec: float) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) clamped to max_backoff_sec."""
+    raw = _parse_retry_after_raw(header_val)
+    if raw is None:
+        return None
+    return min(raw, max_backoff_sec)
+
+
+def is_rpd_exhaustion_error(
+    code: int,
+    body_bytes: bytes,
+    headers: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Detect daily RPD quota exhaustion on HTTP 429 so proxy fails fast with 0 retries."""
+    if int(code) != 429:
+        return False, ""
+    text = body_bytes.decode("utf-8", errors="replace")
+    low = text.lower()
+    for marker in RPD_EXHAUSTION_MARKERS:
+        if marker in low:
+            return True, f"marker:{marker}"
+    for m in _RETRY_DELAY_JSON_RE.finditer(text):
+        try:
+            delay_s = float(m.group(1))
+        except ValueError:
+            continue
+        if delay_s > RPD_RETRY_DELAY_THRESHOLD_SEC:
+            return True, f"retryDelay={delay_s:g}s>{RPD_RETRY_DELAY_THRESHOLD_SEC:.0f}s"
+    if headers is not None:
+        ra_val = headers.get("Retry-After") if hasattr(headers, "get") else None
+        if ra_val is None and hasattr(headers, "get"):
+            ra_val = headers.get("retry-after")
+        ra_secs = _parse_retry_after_raw(str(ra_val) if ra_val is not None else None)
+        if ra_secs is not None and ra_secs > RPD_RETRY_DELAY_THRESHOLD_SEC:
+            return True, f"Retry-After={ra_secs:.1f}s>{RPD_RETRY_DELAY_THRESHOLD_SEC:.0f}s"
+    return False, ""
 
 
 def _compute_backoff_sec(
@@ -353,7 +402,15 @@ def make_proxy_server(
                 except urllib.error.HTTPError as exc:
                     data = exc.read()
                     code = int(exc.code)
-                    if code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+                    is_rpd, rpd_reason = is_rpd_exhaustion_error(code, data, exc.headers)
+                    if is_rpd:
+                        print(
+                            f"ai_studio_model_proxy fail-fast HTTP {code} (no retry): "
+                            f"daily RPD exhaustion ({rpd_reason})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    elif code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
                         delay = _compute_backoff_sec(
                             attempt,
                             base_backoff_sec=base_backoff_sec,

@@ -154,6 +154,14 @@ DEFAULT_MAX_API_RETRIES = 6
 RETRY_BASE_DELAYS = (2.0, 5.0, 10.0)
 RETRY_WAITS = RETRY_BASE_DELAYS
 RATE_LIMIT_RETRY_DELAYS = (8.0, 16.0, 28.0, 45.0, 65.0, 65.0, 65.0)
+RPD_RETRY_DELAY_THRESHOLD_SEC = 3600.0
+RPD_EXHAUSTION_MARKERS = (
+    "generaterequestsperdayperprojectpermodel",
+    "perdayperprojectpermodel",
+    "requestsperday",
+    "daily quota",
+)
+_RETRY_DELAY_JSON_RE = re.compile(r"""['"]retryDelay['"]\s*:\s*['"]([0-9]+(?:\.[0-9]+)?)s['"]""", re.IGNORECASE)
 RETRYABLE_5XX_CODES = frozenset({500, 502, 503, 504, 520, 522, 524, 530})
 RETRYABLE_STATUS_CODES = frozenset({408, 409, 429}) | RETRYABLE_5XX_CODES
 RETRYABLE_EXC_NAMES = frozenset({
@@ -2485,6 +2493,8 @@ class Agent:
         status = cls._extract_status_code(exc)
         if status is not None and 400 <= status < 500 and status not in RETRYABLE_STATUS_CODES and not cls._is_rate_limit_error(exc):
             return False
+        if cls._is_rpd_exhaustion_error(exc):
+            return False
         if cls._is_rate_limit_error(exc):
             return True
         if status is not None and (status in RETRYABLE_STATUS_CODES or status >= 500):
@@ -2535,6 +2545,41 @@ class Agent:
             or "resource_exhausted" in msg
             or "ratelimiterror" in msg
         )
+
+    @classmethod
+    def _is_rpd_exhaustion_error(cls, exc: BaseException) -> bool:
+        """True for HTTP 429 daily RPD exhaustion (must fail-fast with 0 retries)."""
+        if not cls._is_rate_limit_error(exc):
+            return False
+        parts: list[str] = []
+        for node in cls._iter_exception_chain(exc):
+            for attr in ("message", "body"):
+                val = getattr(node, attr, None)
+                if val is not None:
+                    parts.append(str(val))
+            parts.append(str(node))
+            resp = getattr(node, "response", None)
+            if resp is not None:
+                try:
+                    txt = getattr(resp, "text", None)
+                    if isinstance(txt, str) and txt:
+                        parts.append(txt)
+                except Exception:
+                    pass
+        blob = " ".join(parts)
+        low = blob.lower()
+        if any(marker in low for marker in RPD_EXHAUSTION_MARKERS):
+            return True
+        for m in _RETRY_DELAY_JSON_RE.finditer(blob):
+            try:
+                if float(m.group(1)) > RPD_RETRY_DELAY_THRESHOLD_SEC:
+                    return True
+            except ValueError:
+                continue
+        retry_after = cls._extract_retry_after(exc)
+        if retry_after is not None and retry_after > RPD_RETRY_DELAY_THRESHOLD_SEC:
+            return True
+        return False
 
     @staticmethod
     def _extract_retry_after(exc: BaseException) -> float | None:
