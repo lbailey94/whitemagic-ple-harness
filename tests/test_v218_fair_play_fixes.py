@@ -270,6 +270,76 @@ def test_parse_mep_spatial_constraints_natural_prose() -> None:
     assert c["min_stack_headroom_mm"] == 300.0
 
 
+def _make_minimal_pdf_bytes(text: str) -> bytes:
+    """Create a valid minimal single-page PDF containing plain ASCII text."""
+    esc = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 72 720 Td ({esc}) Tj ET\n".encode("latin-1")
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(stream)} >> stream\n".encode("latin-1") + stream + b"endstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("latin-1"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+    buf.extend(
+        f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
+    )
+    return bytes(buf)
+
+
+def test_collect_workspace_spec_text_pdf_xlsx_md(tmp_path: Path, monkeypatch) -> None:
+    from harness.domain_verifiers import _common
+
+    proj = tmp_path / "project"
+    arch = proj / "90_archive"
+    out = tmp_path / "output"
+    proj.mkdir()
+    arch.mkdir()
+    out.mkdir()
+
+    (tmp_path / "task.md").write_text("Task requires H01..H03 and row coverage >= 85%.\n", encoding="utf-8")
+    (proj / "criteria.xlsx").write_bytes(_make_minimal_xlsx_bytes({"Criteria": [["Param", "Limit"], ["max_deflection", 0.55]]}))
+    (proj / "design_criteria.pdf").write_bytes(_make_minimal_pdf_bytes("Max parapet height <= 42 in."))
+    (arch / "old.md").write_text("SUPERSEDED_SENTINEL_999\n", encoding="utf-8")
+    (out / "draft.md").write_text("OUTPUT_SENTINEL_888\n", encoding="utf-8")
+
+    # Mock pdftotext if absent, otherwise run real pdftotext too
+    import shutil
+
+    real_text = _common.collect_workspace_spec_text(tmp_path, exclude_paths=[tmp_path / "output"])
+    assert "H01..H03" in real_text
+    assert "max_deflection" in real_text
+    assert "SUPERSEDED_SENTINEL_999" not in real_text
+    assert "OUTPUT_SENTINEL_888" not in real_text
+    if shutil.which("pdftotext"):
+        assert "parapet height <= 42" in real_text
+    else:
+        class _FakeProc:
+            returncode = 0
+            stdout = "Max parapet height <= 42 in."
+
+        monkeypatch.setattr(_common.subprocess, "run", lambda *a, **kw: _FakeProc())
+        mocked_text = _common.collect_workspace_spec_text(tmp_path, exclude_paths=[tmp_path / "output"])
+        assert "parapet height <= 42" in mocked_text
+
+    # Feed into structural verifier: PDF/XLSX/MD specs catch violations without instruction= arg
+    bad_reg = _make_minimal_xlsx_bytes({"Register": [["ID", "Limit"], ["H01", "10"], ["H02", "20"]]})
+    (out / "constraint_register.xlsx").write_bytes(bad_reg)
+    (out / "design.json").write_text(json.dumps([{"id": "C1", "deflection_in": 0.62, "parapet_height_in": 48.0}]), encoding="utf-8")
+    res = discipline_structural.verify_deliverables(tmp_path)
+    assert res["passed"] is False
+    assert any("recall=" in e for e in res["blocking_errors"])
+
+
 def test_structural_reported_vs_rederived_and_dcr_argmax(tmp_path: Path) -> None:
     bad_rows = [{
         "id": "LINE-A",

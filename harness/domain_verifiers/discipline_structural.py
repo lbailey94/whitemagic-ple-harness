@@ -14,6 +14,7 @@ from harness.cgr_oracle import check_workbook_argmax
 from harness.domain_verifiers._common import (
     collect_artifacts,
     collect_prose_corpus,
+    collect_workspace_spec_text,
     iter_by_ext,
     make_result,
     parse_structured_tables,
@@ -180,24 +181,13 @@ _IGNORED_ID_PREFIXES = frozenset({
 
 
 def _load_spec_corpus(root_dir: Path | str, instruction: str = "") -> str:
-    """Collect task instruction and readable input spec text for dynamic constraint parsing."""
+    """Collect task instruction and workspace input spec text (MD/TXT/JSON/CSV/PDF/XLSX)."""
     parts: list[str] = []
     if instruction and instruction.strip():
         parts.append(instruction)
-    root = Path(root_dir)
-    if root.is_dir():
-        for name in ("instruction.md", "README.md", "spec.md", "requirements.md", "basis.md"):
-            p = root / name
-            if p.is_file() and p.stat().st_size <= 500_000:
-                parts.append(p.read_text(encoding="utf-8", errors="replace"))
-        for sub in _INPUT_SUBDIRS:
-            sd = root / sub
-            if not sd.is_dir():
-                continue
-            for p in sorted(sd.rglob("*")):
-                if p.is_file() and p.suffix.lower() in (".md", ".txt", ".json", ".yaml", ".yml", ".csv"):
-                    if p.stat().st_size <= 500_000:
-                        parts.append(p.read_text(encoding="utf-8", errors="replace"))
+    ws_text = collect_workspace_spec_text(root_dir, max_files=16, max_total_chars=80_000)
+    if ws_text:
+        parts.append(ws_text)
     return "\n\n".join(parts)
 
 
