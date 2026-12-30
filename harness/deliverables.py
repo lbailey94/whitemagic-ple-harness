@@ -1895,6 +1895,21 @@ def check_ifc(p, label):
                     f'{label}: IFC connectivity_ok=False; {len(unreached_consumers)} unreached consumer(s): '
                     + ', '.join(unreached_consumers[:25])
                 )
+        aabb_clashes = 0
+        try:
+            from harness.cgr_oracle import check_ifc_aabbs as _cgr_check_ifc_aabbs
+            _crep = _cgr_check_ifc_aabbs(p, tol_mm=2.0, top_k=5, mep_vertical_gap_mm=300.0)
+            aabb_clashes = int(getattr(_crep, 'total_clashes', 0) or 0)
+            if aabb_clashes > 0 and getattr(_crep, 'top_clashes', None):
+                _samples = '; '.join(
+                    f'{c.id_a} x {c.id_b} (overlap={c.overlap_mm}mm)'
+                    for c in _crep.top_clashes[:3]
+                )
+                issues.append(
+                    f'{label}: IFC hard AABB clash(es) detected: {aabb_clashes} pair(s) [{_samples}]'
+                )
+        except Exception:
+            pass
         return {
             'kind': 'ifc',
             'schema': f.schema,
@@ -1906,6 +1921,7 @@ def check_ifc(p, label):
             'routed_length_mm': round(routed_length_mm, 3),
             'unreached_consumers': unreached_consumers,
             'connectivity_ok': connectivity_ok,
+            'aabb_clashes': aabb_clashes,
             'classes': by_cls,
         }, issues
     except ImportError:

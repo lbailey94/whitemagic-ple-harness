@@ -500,6 +500,39 @@ def _item_world_points(
                         for sub_id in _step_refs(mr_args[3]):
                             out.extend(_item_world_points(sub_id, comb, entities, cache))
                         return out
+    if itype == "IFCSWEPTDISKSOLID" and len(iargs) >= 2:
+        directrix_id = _step_ref(iargs[0])
+        radius = _step_float(iargs[1])
+        pts_d: list[Vec3] = []
+        if directrix_id is not None and directrix_id in entities:
+            dtype, dargs = entities[directrix_id]
+            if dtype == "IFCPOLYLINE" and dargs:
+                for rid in _step_refs(dargs[0]):
+                    if rid in entities and entities[rid][0] == "IFCCARTESIANPOINT":
+                        coords = _step_tuple_floats(entities[rid][1][0])
+                        if len(coords) >= 2:
+                            z = coords[2] if len(coords) >= 3 else 0.0
+                            wp = _mat4_apply(parent_mat, (coords[0], coords[1], z))
+                            if radius > 0.0:
+                                pts_d.append((wp[0] - radius, wp[1] - radius, wp[2] - radius))
+                                pts_d.append((wp[0] + radius, wp[1] + radius, wp[2] + radius))
+                            else:
+                                pts_d.append(wp)
+        return pts_d
+    if itype in ("IFCPOLYGONALFACESET", "IFCTRIANGULATEDFACESET") and len(iargs) >= 1:
+        plist_id = _step_ref(iargs[0])
+        if plist_id is not None and plist_id in entities and entities[plist_id][0] == "IFCCARTESIANPOINTLIST3D":
+            pl_args = entities[plist_id][1]
+            if pl_args:
+                nums = [float(m) for m in _STEP_NUM_RE.findall(pl_args[0])]
+                pts_f: list[Vec3] = []
+                for k in range(0, len(nums) - 2, 3):
+                    pts_f.append(_mat4_apply(parent_mat, (nums[k], nums[k + 1], nums[k + 2])))
+                return pts_f
+    if itype in ("IFCBOOLEANRESULT", "IFCBOOLEANCLIPPINGRESULT") and len(iargs) >= 2:
+        op1 = _step_ref(iargs[1])
+        if op1 is not None:
+            return _item_world_points(op1, parent_mat, entities, cache)
     return []
 
 
@@ -634,14 +667,18 @@ def check_aabbs_clashes(
     parser_name: str = "aabbs",
 ) -> IFCClashReport:
     """Enumerate minimal-core 3D AABB overlaps and optional vertical-gap violations."""
-    n = len(boxes)
+    # Sort-and-sweep along X axis for fast exact AABB broad-phase (O(n log n + k))
+    ordered = sorted(boxes, key=lambda bx: bx.min_x)
+    n = len(ordered)
     clashes: list[ClashCounterexample] = []
     gap_violations: list[ClashCounterexample] = []
 
     for i in range(n):
-        a = boxes[i]
+        a = ordered[i]
         for j in range(i + 1, n):
-            b = boxes[j]
+            b = ordered[j]
+            if b.min_x > a.max_x - tol_mm:
+                break
             if ignore_same_type_pairs and a.entity_type == b.entity_type:
                 continue
             if (
@@ -677,10 +714,10 @@ def check_aabbs_clashes(
             elif ox > tol_mm and oy > tol_mm:
                 # Non-overlapping in Z but overlapping in plan (XY)
                 if b.min_z >= a.max_z - tol_mm:
-                    gap = b.min_z - a.max_z
+                    gap = max(0.0, b.min_z - a.max_z)
                     lo, hi = a, b
                 elif a.min_z >= b.max_z - tol_mm:
-                    gap = a.min_z - b.max_z
+                    gap = max(0.0, a.min_z - b.max_z)
                     lo, hi = b, a
                 else:
                     continue
@@ -780,6 +817,352 @@ def check_ifc_aabbs(
         skip_structural_shell_pairs=skip_structural_shell_pairs,
         parser_name=parser,
     )
+
+
+# ---------------------------------------------------------------------------
+# Generic MEP spatial constraint parsing & deterministic checks (Fair-Play)
+# ---------------------------------------------------------------------------
+
+_MEP_OVERHEAD_IFC_TYPES = frozenset({
+    "IFCFIRESUPPRESSIONTERMINAL",
+    "IFCAIRTERMINAL",
+    "IFCCABLECARRIERSEGMENT",
+    "IFCCABLESEGMENT",
+    "IFCPIPESEGMENT",
+    "IFCDUCTSEGMENT",
+    "IFCFLOWSEGMENT",
+})
+
+_MEP_CONSUMER_IFC_TYPES = frozenset({
+    "IFCAIRTERMINAL",
+    "IFCUNITARYEQUIPMENT",
+    "IFCELECTRICDISTRIBUTIONBOARD",
+    "IFCELECTRICAPPLIANCE",
+    "IFCDISTRIBUTIONCONTROLELEMENT",
+    "IFCFURNITURE",
+    "IFCSYSTEMFURNITUREELEMENT",
+})
+
+_STRUCTURAL_OBSTACLE_IFC_TYPES = frozenset({
+    "IFCWALL",
+    "IFCWALLSTANDARDCASE",
+    "IFCSLAB",
+    "IFCCOLUMN",
+    "IFCBEAM",
+    "IFCROOF",
+})
+
+
+@dataclass(frozen=True)
+class SpatialCheckIssue:
+    """Single discipline-general MEP spatial constraint violation."""
+
+    check: str
+    entity_or_zone: str
+    measured: float
+    required: float
+    unit: str
+    message: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SpatialCheckReport:
+    """Aggregate report for a generic MEP spatial constraint check."""
+
+    ok: bool
+    checked_count: int
+    issues: list[SpatialCheckIssue] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "checked_count": self.checked_count,
+            "issues": [i.to_dict() for i in self.issues],
+        }
+
+
+def _unit_to_mm(val: float, unit: str | None) -> float:
+    u = (unit or "mm").strip().lower()
+    if u in ("m", "meter", "meters", "metre", "metres"):
+        return val * 1000.0
+    if u in ("cm",):
+        return val * 10.0
+    if u in ("ft", "foot", "feet"):
+        return val * 304.8
+    if u in ("in", "inch", "inches"):
+        return val * 25.4
+    return val
+
+
+def parse_mep_spatial_constraints(text: str) -> dict[str, Any]:
+    """Dynamically extract generic MEP spatial limits from instruction/spec text.
+
+    Returns a dict with any detected keys (all distances normalized to mm):
+      - ``entry_points_mm``: list[tuple[float, float]]
+      - ``max_feed_dist_mm``: float | None
+      - ``min_row_coverage``: float | None (0..1)
+      - ``min_clear_height_mm``: float | None
+      - ``min_stack_headroom_mm``: float | None
+    """
+    src = text or ""
+    entry_points: list[tuple[float, float]] = []
+    seen_pts: set[tuple[float, float]] = set()
+    for m in re.finditer(
+        r"(?:service\s*[-_]?\s*entry|feed\s*[-_]?\s*point|entry\s*[-_]?\s*point|"
+        r"main\s+feed|utility\s+entry|riser\s+entry|fed\s+(?:from|near|within))"
+        r"[^.\n]{0,120}?\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)"
+        r"(?:\s*,\s*[-+]?\d+(?:\.\d+)?)?\s*\)\s*(mm|cm|m|ft)?",
+        src,
+        re.IGNORECASE,
+    ):
+        x = _unit_to_mm(float(m.group(1)), m.group(3))
+        y = _unit_to_mm(float(m.group(2)), m.group(3))
+        pt = (round(x, 2), round(y, 2))
+        if pt not in seen_pts:
+            seen_pts.add(pt)
+            entry_points.append(pt)
+
+    max_feed_dist_mm: float | None = None
+    m_fd = re.search(
+        r"(?:within|max(?:imum)?\s+feed\s+dist(?:ance)?|feed\s+dist(?:ance)?\s*(?:<=|<|of|:))"
+        r"\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\b",
+        src,
+        re.IGNORECASE,
+    )
+    if m_fd:
+        max_feed_dist_mm = _unit_to_mm(float(m_fd.group(1)), m_fd.group(2))
+
+    min_row_coverage: float | None = None
+    m_cov = re.search(
+        r"(?:row|rack|zone|aisle)?\s*coverage\s*(?:>=|>|at\s+least|:|of)?\s*"
+        r"(\d+(?:\.\d+)?)\s*(%|pct)?",
+        src,
+        re.IGNORECASE,
+    )
+    if m_cov:
+        raw = float(m_cov.group(1))
+        if m_cov.group(2) or raw > 1.0:
+            if 1.0 < raw <= 100.0:
+                min_row_coverage = raw / 100.0
+        elif 0.0 < raw <= 1.0:
+            min_row_coverage = raw
+
+    min_clear_height_mm: float | None = None
+    m_ch = re.search(
+        r"(?:clear[_\s-]*height|headroom|clear\s+elevation|min[_\s-]*clear[_\s-]*z)"
+        r"\s*(?:>=|>|at\s+least|:|=|of)?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\b",
+        src,
+        re.IGNORECASE,
+    )
+    if m_ch:
+        min_clear_height_mm = _unit_to_mm(float(m_ch.group(1)), m_ch.group(2))
+
+    min_stack_headroom_mm: float | None = None
+    m_sh = re.search(
+        r"(?:stack[_\s-]*(?:headroom|clearance)|vertical[_\s-]*(?:clearance|gap|separation|headroom)|"
+        r"tray[_\s-]*stack[_\s-]*headroom)"
+        r"\s*(?:>=|>|at\s+least|:|=|of)?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\b",
+        src,
+        re.IGNORECASE,
+    )
+    if m_sh:
+        min_stack_headroom_mm = _unit_to_mm(float(m_sh.group(1)), m_sh.group(2))
+
+    return {
+        "entry_points_mm": entry_points,
+        "max_feed_dist_mm": max_feed_dist_mm,
+        "min_row_coverage": min_row_coverage,
+        "min_clear_height_mm": min_clear_height_mm,
+        "min_stack_headroom_mm": min_stack_headroom_mm,
+    }
+
+
+def _point_to_aabb_xy_dist(px: float, py: float, b: EntityAABB) -> float:
+    dx = max(b.min_x - px, 0.0, px - b.max_x)
+    dy = max(b.min_y - py, 0.0, py - b.max_y)
+    return math.hypot(dx, dy)
+
+
+def _aabb_xy_dist(a: EntityAABB, b: EntityAABB) -> float:
+    dx = max(a.min_x - b.max_x, 0.0, b.min_x - a.max_x)
+    dy = max(a.min_y - b.max_y, 0.0, b.min_y - a.max_y)
+    return math.hypot(dx, dy)
+
+
+def check_ifc_service_entry(
+    boxes: Sequence[EntityAABB],
+    entry_points_mm: Sequence[tuple[float, float]],
+    *,
+    max_dist_mm: float = 2500.0,
+) -> SpatialCheckReport:
+    """Verify every MEP distribution segment system originates within max_dist_mm of an entry point."""
+    if not entry_points_mm or not boxes:
+        return SpatialCheckReport(ok=True, checked_count=0, issues=[])
+
+    by_sys: dict[str, list[EntityAABB]] = {}
+    for b in boxes:
+        if b.entity_type in _MEP_SEGMENT_IFC_TYPES:
+            by_sys.setdefault(b.entity_type, []).append(b)
+    if not by_sys:
+        return SpatialCheckReport(ok=True, checked_count=0, issues=[])
+
+    issues: list[SpatialCheckIssue] = []
+    checked = 0
+    for sys_type, segs in sorted(by_sys.items()):
+        checked += 1
+        best_dist = min(
+            _point_to_aabb_xy_dist(ex, ey, s)
+            for ex, ey in entry_points_mm
+            for s in segs
+        )
+        if best_dist > max_dist_mm:
+            pts_lbl = ", ".join(f"({ex:g}, {ey:g})" for ex, ey in entry_points_mm[:3])
+            issues.append(
+                SpatialCheckIssue(
+                    check="service_entry_proximity",
+                    entity_or_zone=sys_type,
+                    measured=round(best_dist, 1),
+                    required=round(max_dist_mm, 1),
+                    unit="mm",
+                    message=(
+                        f"{sys_type} nearest segment is {best_dist:.1f} mm from service entry "
+                        f"[{pts_lbl}] (exceeds max {max_dist_mm:.1f} mm)."
+                    ),
+                )
+            )
+    return SpatialCheckReport(ok=len(issues) == 0, checked_count=checked, issues=issues)
+
+
+_ROW_GROUP_RE = re.compile(r"\b(?:ROW|RACK|AISLE|ZONE|BAY)[-_ ]?([A-Z]|\d+)(?=\d|[-_ ]|$)", re.IGNORECASE)
+
+
+def _group_consumer_row(label: str) -> str | None:
+    m = _ROW_GROUP_RE.search(label or "")
+    if m:
+        return f"ROW-{m.group(1).upper()}"
+    return None
+
+
+def check_ifc_row_coverage(
+    boxes: Sequence[EntityAABB],
+    *,
+    min_coverage: float = 0.80,
+    prox_mm: float = 2500.0,
+) -> SpatialCheckReport:
+    """Check fraction of each consumer row's XY span covered by each MEP segment system."""
+    if not boxes:
+        return SpatialCheckReport(ok=True, checked_count=0, issues=[])
+
+    by_sys: dict[str, list[EntityAABB]] = {}
+    rows: dict[str, list[EntityAABB]] = {}
+    for b in boxes:
+        if b.entity_type in _MEP_SEGMENT_IFC_TYPES:
+            by_sys.setdefault(b.entity_type, []).append(b)
+        if b.entity_type in _MEP_CONSUMER_IFC_TYPES or _group_consumer_row(b.label):
+            if b.entity_type not in _STRUCTURAL_OBSTACLE_IFC_TYPES and b.entity_type not in _MEP_SEGMENT_IFC_TYPES:
+                rk = _group_consumer_row(b.label)
+                if rk:
+                    rows.setdefault(rk, []).append(b)
+
+    if not by_sys or not rows:
+        return SpatialCheckReport(ok=True, checked_count=0, issues=[])
+
+    issues: list[SpatialCheckIssue] = []
+    checked = 0
+    for sys_type, segs in sorted(by_sys.items()):
+        for row_id, members in sorted(rows.items()):
+            checked += 1
+            r_min_x = min(m.min_x for m in members)
+            r_max_x = max(m.max_x for m in members)
+            r_min_y = min(m.min_y for m in members)
+            r_max_y = max(m.max_y for m in members)
+            span_x = r_max_x - r_min_x
+            span_y = r_max_y - r_min_y
+            use_x = span_x >= span_y
+            r_lo = r_min_x if use_x else r_min_y
+            r_hi = r_max_x if use_x else r_max_y
+            total_span = r_hi - r_lo
+            if total_span <= 1e-3:
+                covered_ratio = 1.0 if any(_aabb_xy_dist(m, s) <= prox_mm for m in members for s in segs) else 0.0
+            else:
+                # Merge projected covered intervals along row's dominant axis
+                intervals: list[tuple[float, float]] = []
+                for s in segs:
+                    if not any(_aabb_xy_dist(m, s) <= prox_mm for m in members):
+                        continue
+                    s_lo = max(r_lo, s.min_x if use_x else s.min_y)
+                    s_hi = min(r_hi, s.max_x if use_x else s.max_y)
+                    if s_hi > s_lo:
+                        intervals.append((s_lo, s_hi))
+                if not intervals:
+                    covered_ratio = 0.0
+                else:
+                    intervals.sort()
+                    cur_lo, cur_hi = intervals[0]
+                    covered = 0.0
+                    for ilo, ihi in intervals[1:]:
+                        if ilo <= cur_hi:
+                            cur_hi = max(cur_hi, ihi)
+                        else:
+                            covered += cur_hi - cur_lo
+                            cur_lo, cur_hi = ilo, ihi
+                    covered += cur_hi - cur_lo
+                    covered_ratio = min(1.0, covered / total_span)
+            if covered_ratio < min_coverage - 1e-6:
+                issues.append(
+                    SpatialCheckIssue(
+                        check="row_coverage",
+                        entity_or_zone=f"{sys_type}:{row_id}",
+                        measured=round(covered_ratio, 4),
+                        required=round(min_coverage, 4),
+                        unit="ratio",
+                        message=(
+                            f"{sys_type} coverage on {row_id} is {covered_ratio:.3f} "
+                            f"< required {min_coverage:.3f}."
+                        ),
+                    )
+                )
+    return SpatialCheckReport(ok=len(issues) == 0, checked_count=checked, issues=issues)
+
+
+def check_ifc_clear_height(
+    boxes: Sequence[EntityAABB],
+    *,
+    min_clear_height_mm: float,
+    floor_z_mm: float = 0.0,
+    ignore_underfloor_z_mm: float = 100.0,
+) -> SpatialCheckReport:
+    """Flag overhead MEP runs/terminals whose bottom elevation intrudes below min_clear_height_mm."""
+    if not boxes or min_clear_height_mm <= 0.0:
+        return SpatialCheckReport(ok=True, checked_count=0, issues=[])
+
+    issues: list[SpatialCheckIssue] = []
+    checked = 0
+    for b in boxes:
+        if b.entity_type not in _MEP_OVERHEAD_IFC_TYPES:
+            continue
+        rel_z = b.min_z - floor_z_mm
+        if rel_z <= ignore_underfloor_z_mm:
+            continue
+        checked += 1
+        if rel_z < min_clear_height_mm - 1.0:
+            issues.append(
+                SpatialCheckIssue(
+                    check="clear_height",
+                    entity_or_zone=f"{b.label} [{b.entity_type}]",
+                    measured=round(rel_z, 1),
+                    required=round(min_clear_height_mm, 1),
+                    unit="mm",
+                    message=(
+                        f"Overhead element {b.label} [{b.entity_type}] bottom Z={rel_z:.1f} mm "
+                        f"< required clear height {min_clear_height_mm:.1f} mm."
+                    ),
+                )
+            )
+    return SpatialCheckReport(ok=len(issues) == 0, checked_count=checked, issues=issues)
 
 
 # ---------------------------------------------------------------------------
@@ -1109,7 +1492,11 @@ def check_scenario_argmax(
                 for mc, (_, max_val) in scen_max.items():
                     mc_norm = _norm_header(mc)
                     mc_tokens = set(mc_norm.split("_")) - {"max", "min", "demand", "value", "plf", "psf", "kpa", "kn", "kip", "mm", "in", "ft"}
-                    if sc_tokens and mc_tokens and (sc_tokens & mc_tokens):
+                    is_dcr_pair = (
+                        any(t in sc_norm for t in ("dcr", "util", "ratio"))
+                        and any(t in mc_norm for t in ("dcr", "util", "ratio"))
+                    )
+                    if is_dcr_pair or (sc_tokens and mc_tokens and (sc_tokens & mc_tokens)):
                         candidate_cols.append((sc, mc))
 
         for sum_col, scen_col in candidate_cols:
