@@ -259,6 +259,17 @@ def test_structural_geometric_code_limits_and_deflection_gate(tmp_path: Path) ->
     assert res_ok["passed"] is True
 
 
+def test_parse_mep_spatial_constraints_natural_prose() -> None:
+    prose = (
+        "- **Connectivity** — every row served along ≥ 80 % of its length by all three services (within 2500 mm across the row).\n"
+        "- **Code compliance** — 2600 mm min headroom; 300 mm separation between tray and busway on at least one axis."
+    )
+    c = parse_mep_spatial_constraints(prose)
+    assert c["min_row_coverage"] == 0.80
+    assert c["min_clear_height_mm"] == 2600.0
+    assert c["min_stack_headroom_mm"] == 300.0
+
+
 def test_structural_reported_vs_rederived_and_dcr_argmax(tmp_path: Path) -> None:
     bad_rows = [{
         "id": "LINE-A",

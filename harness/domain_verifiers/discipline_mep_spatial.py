@@ -149,6 +149,11 @@ def verify_deliverables(
     entry_errors: list[str] = []
     coverage_errors: list[str] = []
     clear_height_errors: list[str] = []
+    missing_ifc_note = ""
+    if not ifc_files:
+        py_files_early = iter_by_ext(artifacts, ".py")
+        if py_files_early and any(b"ifc" in data.lower() for _, data in py_files_early):
+            missing_ifc_note = " (generator .py present without exported .ifc)"
     input_struct_boxes = _load_input_structural_boxes(root_dir) if ifc_files else []
     if ifc_files:
         with tempfile.TemporaryDirectory(prefix="wm_ifc_chk_") as tmpd:
@@ -223,7 +228,7 @@ def verify_deliverables(
     checks.append({
         "name": "ifc_spatial_clash",
         "passed": len(clash_errors) == 0,
-        "detail": f"{len(ifc_files)} IFC file(s) checked; {len(clash_errors)} clash issue(s)",
+        "detail": f"{len(ifc_files)} IFC file(s) checked{missing_ifc_note}; {len(clash_errors)} clash issue(s)",
     })
     checks.append({
         "name": "ifc_mep_vertical_clearance",

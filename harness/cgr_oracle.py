@@ -937,39 +937,55 @@ def parse_mep_spatial_constraints(text: str) -> dict[str, Any]:
 
     min_row_coverage: float | None = None
     m_cov = re.search(
-        r"(?:row|rack|zone|aisle)?\s*coverage\s*(?:>=|>|at\s+least|:|of)?\s*"
-        r"(\d+(?:\.\d+)?)\s*(%|pct)?",
+        r"(?:row|rack|zone|aisle|served\s+along|coverage)[^.\n]{0,45}?"
+        r"(?:>=|≥|>|at\s+least|:|of)?\s*(\d+(?:\.\d+)?)\s*(%|pct)(?=\s|[.,;):]|$)",
         src,
         re.IGNORECASE,
     )
     if m_cov:
         raw = float(m_cov.group(1))
-        if m_cov.group(2) or raw > 1.0:
-            if 1.0 < raw <= 100.0:
-                min_row_coverage = raw / 100.0
-        elif 0.0 < raw <= 1.0:
-            min_row_coverage = raw
+        if 1.0 < raw <= 100.0:
+            min_row_coverage = raw / 100.0
+    if min_row_coverage is None:
+        m_cov2 = re.search(
+            r"(?:row|rack|zone|aisle)?\s*coverage\s*(?:>=|≥|>|at\s+least|:|of)?\s*"
+            r"(0\.\d+|1\.0)\b",
+            src,
+            re.IGNORECASE,
+        )
+        if m_cov2:
+            raw = float(m_cov2.group(1))
+            if 0.0 < raw <= 1.0:
+                min_row_coverage = raw
 
     min_clear_height_mm: float | None = None
     m_ch = re.search(
-        r"(?:clear[_\s-]*height|headroom|clear\s+elevation|min[_\s-]*clear[_\s-]*z)"
-        r"\s*(?:>=|>|at\s+least|:|=|of)?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\b",
+        r"(?:(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\s+(?:min(?:imum)?\s+)?(?:clear[_\s-]*height|headroom|clear\s+elevation))|"
+        r"(?:(?:clear[_\s-]*height|headroom|clear\s+elevation|min[_\s-]*clear[_\s-]*z)"
+        r"\s*(?:>=|≥|>|at\s+least|:|=|of)?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\b)",
         src,
         re.IGNORECASE,
     )
     if m_ch:
-        min_clear_height_mm = _unit_to_mm(float(m_ch.group(1)), m_ch.group(2))
+        if m_ch.group(1):
+            min_clear_height_mm = _unit_to_mm(float(m_ch.group(1)), m_ch.group(2))
+        else:
+            min_clear_height_mm = _unit_to_mm(float(m_ch.group(3)), m_ch.group(4))
 
     min_stack_headroom_mm: float | None = None
     m_sh = re.search(
-        r"(?:stack[_\s-]*(?:headroom|clearance)|vertical[_\s-]*(?:clearance|gap|separation|headroom)|"
+        r"(?:(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\s+(?:min(?:imum)?\s+)?(?:vertical\s+)?(?:separation|clearance|stack[_\s-]*headroom))|"
+        r"(?:(?:stack[_\s-]*(?:headroom|clearance)|vertical[_\s-]*(?:clearance|gap|separation|headroom)|"
         r"tray[_\s-]*stack[_\s-]*headroom)"
-        r"\s*(?:>=|>|at\s+least|:|=|of)?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\b",
+        r"\s*(?:>=|≥|>|at\s+least|:|=|of)?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft)\b)",
         src,
         re.IGNORECASE,
     )
     if m_sh:
-        min_stack_headroom_mm = _unit_to_mm(float(m_sh.group(1)), m_sh.group(2))
+        if m_sh.group(1):
+            min_stack_headroom_mm = _unit_to_mm(float(m_sh.group(1)), m_sh.group(2))
+        else:
+            min_stack_headroom_mm = _unit_to_mm(float(m_sh.group(3)), m_sh.group(4))
 
     return {
         "entry_points_mm": entry_points,

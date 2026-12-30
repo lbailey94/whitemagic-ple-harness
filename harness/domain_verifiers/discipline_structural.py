@@ -558,6 +558,93 @@ def _check_reported_vs_rederived_agreement(
     return errors, directives
 
 
+def _check_design_basis_vs_tables(
+    tables: list[tuple[str, list[dict[str, Any]]]],
+    prose_corpus: str,
+) -> tuple[list[str], list[str]]:
+    """Cross-check explicit prose deflection/drift limits against workbook tables (fair-play).
+
+    Catches cases where a narrative states a limit (e.g. 'deflection <= 1.60 in') or
+    a rounded/gross uplift value while a workbook cell disagrees or exceeds the limit.
+    """
+    errors: list[str] = []
+    directives: list[str] = []
+    if not prose_corpus or not tables:
+        return errors, directives
+
+    # 1. Cross-check prose `max ... deflection ... <= X in` against all deflection columns
+    defl_prose_caps: list[float] = []
+    for m in re.finditer(
+        r"(?:deflection|drift)[^.\n]{0,60}?(?:<=|≤|<)\s*(\d+(?:\.\d+)?)\s*(?:in|inch|inches|mm)\b",
+        prose_corpus,
+        re.IGNORECASE,
+    ):
+        defl_prose_caps.append(float(m.group(1)))
+    if defl_prose_caps:
+        cap = min(defl_prose_caps)
+        for src, rows in tables:
+            if not rows:
+                continue
+            hdr_map = {h: _norm_col(h) for h in rows[0].keys()}
+            id_col = next((h for h, nh in hdr_map.items() if any(t in nh for t in ("id", "scenario", "zone", "member", "name"))), next(iter(hdr_map)))
+            for h, nh in hdr_map.items():
+                if any(t in nh for t in ("deflection", "drift")) and not any(x in nh for x in ("allow", "limit", "cap")):
+                    for r_idx, row in enumerate(rows, 2):
+                        dv = to_float(row.get(h))
+                        if dv is not None and math.isfinite(dv) and dv > cap * (1.0 + 1e-4):
+                            lbl = str(row.get(id_col) or f"R{r_idx}")
+                            errors.append(
+                                f"Deflection/drift exceeds narrative limit in {src}[{lbl}]: "
+                                f"{h}={dv:g} > stated limit {cap:g}."
+                            )
+                            directives.append(
+                                f"Reconcile deflection/drift in {src} ({lbl}) so {dv:g} <= {cap:g}."
+                            )
+
+    # 2. Cross-check prose `net uplift ... X psf` / `qh ...` consistency when uplift_demand_psf is present
+    has_net_uplift_prose = bool(
+        re.search(r"(?:LRFD|ASD)?\s*net\s+uplift|0\.(?:9|6)\s*\*?\s*(?:D|dead)", prose_corpus, re.IGNORECASE)
+    )
+    if has_net_uplift_prose:
+        # Check if prose explicitly mentions dead load D_perm = X psf and gross uplift = Y psf
+        m_d = re.search(
+            r"(?:D[_\s-]*perm|permanent\s+dead(?:\s+load)?|dead\s+load\s+\(deck[^)]*\))\s*(?:=|:|of)\s*(\d+(?:\.\d+)?)\s*psf",
+            prose_corpus,
+            re.IGNORECASE,
+        )
+        m_f = re.search(r"\b(0\.9|0\.6)\s*\*?\s*(?:D|dead)", prose_corpus, re.IGNORECASE)
+        if m_d and m_f:
+            d_val = float(m_d.group(1))
+            factor = float(m_f.group(1))
+            # Check prose `Zone N ... gross ... = G psf` vs reported table uplift_demand
+            for src, rows in tables:
+                if not rows:
+                    continue
+                hdr_map = {h: _norm_col(h) for h in rows[0].keys()}
+                up_col = next((h for h, nh in hdr_map.items() if "uplift" in nh and "demand" in nh), None)
+                id_col = next((h for h, nh in hdr_map.items() if any(t in nh for t in ("zone", "id", "item", "name"))), next(iter(hdr_map)))
+                if not up_col:
+                    continue
+                for r_idx, row in enumerate(rows, 2):
+                    uv = to_float(row.get(up_col))
+                    if uv is None or uv <= 0.0:
+                        continue
+                    gross_pat = re.escape(f"{uv:g}")
+                    if re.search(rf"(?:gross|unfactored|qh\s*\([^)]+\))[^.\n]{{0,80}}{gross_pat}\s*psf", prose_corpus, re.IGNORECASE):
+                        lbl = str(row.get(id_col) or f"R{r_idx}")
+                        expected_net = round(uv - factor * d_val, 2)
+                        if expected_net > 0.0:
+                            errors.append(
+                                f"Gross-vs-net uplift mismatch in {src}[{lbl}]: "
+                                f"{up_col}={uv:g} psf matches gross pressure without deducting {factor}*{d_val:g} ({expected_net:g} psf net)."
+                            )
+                            directives.append(
+                                f"Deduct {factor}*D_perm ({factor * d_val:.2f} psf) from gross uplift in {src} ({lbl})."
+                            )
+
+    return errors, directives
+
+
 def verify_deliverables(
     root_dir: Path | str,
     final_message: str = "",
@@ -704,5 +791,14 @@ def verify_deliverables(
     })
     blocking.extend(agree_errs)
     directives.extend(agree_dirs)
+
+    basis_errs, basis_dirs = _check_design_basis_vs_tables(all_tables, corpus)
+    checks.append({
+        "name": "design_basis_table_consistency",
+        "passed": len(basis_errs) == 0,
+        "detail": f"{len(basis_errs)} narrative-vs-table mismatch(es)",
+    })
+    blocking.extend(basis_errs)
+    directives.extend(basis_dirs)
 
     return make_result(TASK_SPEC, checks, blocking, directives)
