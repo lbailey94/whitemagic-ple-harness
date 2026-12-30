@@ -48,8 +48,9 @@ TASK_SPEC: dict[str, Any] = {
     ],
     "fatal_traps": [
         "Do not mix ASD and LRFD load factors or resistance factors in the same check.",
+        "For uplift load combinations (0.9D + 1.0W LRFD or 0.6D + 0.6W ASD), distinguish gross aerodynamic uplift pressure from net uplift demand after subtracting factored permanent dead load (excluding suspended/non-permanent equipment loads when specified).",
         "Keep force/stress units explicit (psf vs ksf, lb vs kip, plf vs klf, in vs ft).",
-        "Verify governing scenario / argmax row matches the true maximum demand or DCR across all scenarios.",
+        "Verify governing scenario / argmax row matches the true maximum demand or DCR across all scenarios, including DCR-based comparisons (not only raw shear magnitude).",
         "In constraint registers, write one atomic requirement per row (single governing document, single clause/table, exact numerical value with units) covering loads, capacities, deflection, constructability, and safety.",
         "Eliminate all Excel formula errors (#REF!, #DIV/0!, #VALUE!, #N/A) and NaN/Inf cells.",
     ],
@@ -57,6 +58,116 @@ TASK_SPEC: dict[str, Any] = {
 
 _DCR_KEYS = ("dcr", "utilization", "ratio", "demand_capacity", "uc")
 _ASD_LRFD_RE = re.compile(r"\b(ASD|LRFD)\b")
+_GROSS_UPLIFT_TEXT_RE = re.compile(
+    r"(?:gross\s+uplift|qh\s*\(\s*gcp\s*-\s*gcpi\s*\)|external\s+pressure\s+uplift)",
+    re.IGNORECASE,
+)
+
+
+def _check_uplift_and_dcr_consistency(
+    parsed_books: dict[str, dict[str, list[list[Any]]]],
+    prose_corpus: str,
+) -> tuple[list[str], list[str]]:
+    """Verify general uplift net-vs-gross sanity and summary DCR <= 1 / ratio consistency."""
+    errors: list[str] = []
+    directives: list[str] = []
+
+    for fname, sheets in parsed_books.items():
+        for sname, rows in sheets.items():
+            if len(rows) < 2:
+                continue
+            headers = [str(h or "").strip() for h in rows[0]]
+            norm_hdrs = [re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_") for h in headers]
+
+            # 1. Check any demand/capacity pair in structural summary tables
+            demand_cols: dict[str, int] = {}
+            cap_cols: dict[str, int] = {}
+            for idx, nh in enumerate(norm_hdrs):
+                if nh.endswith("_demand") or "_demand_" in nh:
+                    stem = re.sub(r"_?demand(?:_[a-z]+)?$", "", nh)
+                    if stem:
+                        demand_cols[stem] = idx
+                elif nh.endswith("_capacity") or "_capacity_" in nh:
+                    stem = re.sub(r"_?capacity(?:_[a-z]+)?$", "", nh)
+                    if stem:
+                        cap_cols[stem] = idx
+            id_col = next(
+                (i for i, nh in enumerate(norm_hdrs) if any(t in nh for t in ("zone", "member", "id", "item", "name"))),
+                0,
+            )
+
+            # 2. Check if uplift_demand matches gross uplift values mentioned alongside 0.9*dead or 0.6*dead
+            up_dem_idx = demand_cols.get("uplift")
+            if up_dem_idx is None:
+                up_dem_idx = next(
+                    (i for i, nh in enumerate(norm_hdrs) if "uplift" in nh and ("net" in nh or "demand" in nh)),
+                    None,
+                )
+            if up_dem_idx is not None:
+                has_dead_deduction = bool(
+                    re.search(r"(?:0\.9|0\.6)\s*\*?\s*\(?\s*(?:D|w_?deck|dead|roofing)", prose_corpus, re.IGNORECASE)
+                )
+                for r_idx, row in enumerate(rows[1:], 2):
+                    if up_dem_idx >= len(row):
+                        continue
+                    uv = to_float(row[up_dem_idx])
+                    if uv is None or uv <= 0.0:
+                        continue
+                    # Check if a raw/gross aerodynamic uplift value matching uv is explicitly described as gross qh(GCp-GCpi)
+                    # without dead-load deduction in net demand reporting
+                    if has_dead_deduction:
+                        # Look for explicit table/prose pattern where net uplift equals gross qh(GCp-GCpi) value verbatim
+                        # e.g., "-74.2 psf" or "74.2 psf" right next to "Zone 2" / "GCp - GCpi" while 0.9*D was pinned
+                        uv_pat = re.escape(f"{uv:g}")
+                        for m in re.finditer(
+                            rf"(?:net\s+(?:design\s+)?uplift|qh\s*\(\s*GCp\s*-\s*GCpi\s*\)|external\s+pressure)[^.\n]{{0,140}}-?{uv_pat}\s*psf",
+                            prose_corpus,
+                            re.IGNORECASE,
+                        ):
+                            snippet = m.group(0)
+                            if (
+                                "gross" in snippet.lower()
+                                or "gcp" in snippet.lower()
+                                or "resisted by" in prose_corpus[m.end():m.end() + 200].lower()
+                                or "net uplift" in snippet.lower()
+                            ):
+                                if re.search(r"-\s*" + uv_pat, snippet) or "qh" in snippet.lower() or "gcp" in snippet.lower() or "gross" in snippet.lower():
+                                    row_lbl = str(row[id_col]) if id_col < len(row) and row[id_col] is not None else f"R{r_idx}"
+                                    errors.append(
+                                        f"Potential gross-vs-net uplift trap in {fname}[{sname}!{row_lbl}]: "
+                                        f"reported uplift demand {uv:g} matches gross aerodynamic uplift without subtracting factored permanent dead load (e.g. 0.9*D_perm)."
+                                    )
+                                    directives.append(
+                                        "For uplift demand in summary tables, subtract factored permanent dead load (e.g. 0.9*(w_deck + w_roofing), excluding non-permanent MEP loads) from gross aerodynamic uplift qh*(GCp - GCpi) rather than reporting gross wind pressure."
+                                    )
+                                    break
+                            if directives:
+                                break
+                        if errors:
+                            break
+
+            # 3. Check demand > capacity in summary sheets
+            for stem, d_idx in demand_cols.items():
+                c_idx = cap_cols.get(stem)
+                if c_idx is None:
+                    continue
+                for r_idx, row in enumerate(rows[1:], 2):
+                    if d_idx >= len(row) or c_idx >= len(row):
+                        continue
+                    dv = to_float(row[d_idx])
+                    cv = to_float(row[c_idx])
+                    if dv is None or cv is None or cv <= 0.0:
+                        continue
+                    if dv > cv * 1.001:
+                        row_lbl = str(row[id_col]) if id_col < len(row) and row[id_col] is not None else f"R{r_idx}"
+                        errors.append(
+                            f"Demand exceeds capacity in {fname}[{sname}!{row_lbl}] for '{stem}': "
+                            f"demand={dv:g} > capacity={cv:g}."
+                        )
+                        directives.append(
+                            f"Increase capacity or reduce demand for '{stem}' in {sname} ({row_lbl}) so DCR <= 1.0."
+                        )
+    return errors, directives
 
 
 def verify_deliverables(root_dir: Path | str, final_message: str = "") -> dict[str, Any]:
@@ -143,8 +254,18 @@ def verify_deliverables(root_dir: Path | str, final_message: str = "") -> dict[s
     blocking.extend(ph_errs)
     directives.extend(ph_dirs)
 
-    # 5. Design basis awareness (ASD/LRFD explicitly named when mentioned)
+    # 5. Uplift gross-vs-net & summary demand/capacity consistency
     corpus = collect_prose_corpus(artifacts, final_message)
+    up_errs, up_dirs = _check_uplift_and_dcr_consistency(parsed_books, corpus)
+    checks.append({
+        "name": "uplift_and_dcr_consistency",
+        "passed": len(up_errs) == 0,
+        "detail": f"{len(up_errs)} uplift/DCR issue(s)",
+    })
+    blocking.extend(up_errs)
+    directives.extend(up_dirs)
+
+    # 6. Design basis awareness (ASD/LRFD explicitly named when mentioned)
     basis_tokens = sorted(set(_ASD_LRFD_RE.findall(corpus)))
     checks.append({
         "name": "design_basis_clarity",

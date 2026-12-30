@@ -46,8 +46,9 @@ TASK_SPEC: dict[str, Any] = {
         "sprinkler", "diffuser", "ventilation",
     ],
     "fatal_traps": [
-        "Check IFC 3D entity bounding boxes for BOTH cross-service AND same-service hard clashes (> 2 mm), trimming branch segments at trunk faces so T-junctions never overlap.",
-        "Maintain >= 300 mm vertical access clearance between stacked overhead MEP runs and >= 2600 mm minimum clear headroom below overhead distribution (or route under-floor).",
+        "Check IFC 3D entity bounding boxes for BOTH cross-service AND same-service hard clashes (> 2 mm), trimming branch segments at trunk faces so T-junctions never overlap; verify all-pair clashes including architectural/structural columns, walls, slabs, and containment roofs.",
+        "Simultaneously verify 3D clash-freedom AND network connectivity after every routing adjustment (service-entry feed continuity, row/branch coverage >= 80%, and terminal/equipment proximity reachability).",
+        "Maintain >= 300 mm vertical access clearance between stacked overhead MEP runs and >= 2600 mm minimum clear headroom below overhead distribution (or route under-floor, checking slab clear envelope).",
         "Ensure Python BIM/routing scripts parse cleanly with zero syntax errors and run deterministically.",
         "Keep airflow/hydronic/thermal units consistent (CFM vs L/s, GPM vs L/min, BTU/h vs kW vs tons) and include insulation thickness in pipe clash geometry.",
         "Eliminate all Excel formula errors and NaN/Inf cells in schedules and takeoffs.",
