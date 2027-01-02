@@ -160,7 +160,17 @@ def test_proxy_default_max_retries_is_2_for_transient_503() -> None:
 
 
 def test_proxy_helium_allowlist_and_claude_grok_rejected() -> None:
-    for model in ("gemini-helium-low", "gemini-helium-medium", "gemini-helium-high"):
+    live_models = (
+        "gemini-4-helium",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+    )
+    for model in live_models:
+        assert model in proxy.ALLOWED_GEMINI_MODELS
         norm, is_judge, err = proxy.normalize_model(model)
         assert err is None
         assert norm == model
@@ -169,6 +179,35 @@ def test_proxy_helium_allowlist_and_claude_grok_rejected() -> None:
         norm_pref, _, err_pref = proxy.normalize_model(f"google-cloud/{model}")
         assert err_pref is None
         assert norm_pref == model
+
+    for alias, exp_openai, exp_native in (
+        ("gemini-helium-low", "low", "LOW"),
+        ("gemini-helium-medium", "medium", "MEDIUM"),
+        ("gemini-helium-high", "high", "HIGH"),
+    ):
+        assert alias not in proxy.ALLOWED_GEMINI_MODELS
+        norm, is_judge, err = proxy.normalize_model(alias)
+        assert err is None
+        assert norm == "gemini-4-helium"
+        assert is_judge is False
+
+        oai, err_oai = proxy.prepare_openai_payload({"model": f"google-cloud/{alias}", "messages": []})
+        assert err_oai is None
+        assert oai["model"] == "gemini-4-helium"
+        assert oai["reasoning_effort"] == exp_openai
+
+        nat_model, nat_body, err_nat = proxy.prepare_native_payload(alias, {"contents": []})
+        assert err_nat is None
+        assert nat_model == "gemini-4-helium"
+        assert nat_body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == exp_native
+
+    # Tiny explicit maxOutputTokens on helium gets raised to HELIUM_MIN_OUTPUT_TOKENS
+    _, nat_floor, err_floor = proxy.prepare_native_payload(
+        "gemini-4-helium",
+        {"contents": [], "generationConfig": {"maxOutputTokens": 16}},
+    )
+    assert err_floor is None
+    assert nat_floor["generationConfig"]["maxOutputTokens"] == proxy.HELIUM_MIN_OUTPUT_TOKENS
 
     for disallowed in ("claude-opus-5-5", "claude-sonnet-4-6", "grok-4.7", "xai/grok-3", "anthropic/claude-3"):
         _, _, err = proxy.normalize_model(disallowed)

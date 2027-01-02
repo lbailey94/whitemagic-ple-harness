@@ -28,12 +28,14 @@ def test_validate_proxy_config_blocks_vertex_and_claude() -> None:
     errs = proxy.validate_proxy_config({
         "VERTEXAI_PROJECT": "proj-x",
         "ANTHROPIC_API_KEY": "sk-ant-123",
+        "XAI_API_KEY": "xai-123",
         "MODEL_PROXY_KEY": "pk",
         "GEMINI_API_KEY": "sk-ant-bad",
     }, upstream="https://us-central1-aiplatform.googleapis.com")
     joined = "\n".join(errs)
     assert "VERTEXAI_PROJECT" in joined
     assert "ANTHROPIC_API_KEY" in joined
+    assert "XAI_API_KEY" in joined
     assert "Anthropic key" in joined
     assert "forbidden upstream host" in joined
 
@@ -91,14 +93,15 @@ def test_openai_and_native_proxy_forwarding_and_guards() -> None:
         code, _ = _no_proxy_open(urllib.request.Request(f"{base}/v1/models"))
         assert code == 401
 
-        # 2. /v1/models lists only Gemini allowlist (zero Claude)
+        # 2. /v1/models lists only verified live Gemini allowlist (zero Claude/Grok/legacy aliases)
         code, data = _no_proxy_open(urllib.request.Request(
             f"{base}/v1/models", headers={"Authorization": "Bearer test-proxy-key"}
         ))
         assert code == 200
         ids = {item["id"] for item in data["data"]}
-        assert "gemini-4-hydrogen" in ids
-        assert not any("claude" in i for i in ids)
+        assert {"gemini-4-hydrogen", "gemini-4-helium", "gemini-helium", "gemini-3.8-flash"}.issubset(ids)
+        assert not (ids & {"gemini-helium-low", "gemini-helium-medium", "gemini-helium-high"})
+        assert not any("claude" in i or "grok" in i for i in ids)
 
         # 3. Harness call sets reasoning_effort=high when omitted
         code, data = _no_proxy_open(urllib.request.Request(
@@ -133,14 +136,57 @@ def test_openai_and_native_proxy_forwarding_and_guards() -> None:
         assert seen[-1]["goog_key"] == "test-ai-studio-key"
         assert seen[-1]["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
 
-        # 6. Claude model & hosted tools rejected with 400
-        code, _ = _no_proxy_open(urllib.request.Request(
+        # 6. Claude/Grok models & hosted tools rejected with 400
+        for bad_model in ("claude-opus-5-5", "grok-4.7"):
+            code, _ = _no_proxy_open(urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({"model": bad_model, "messages": []}).encode(),
+                headers={"Authorization": "Bearer test-proxy-key", "Content-Type": "application/json"},
+                method="POST",
+            ))
+            assert code == 400
+
+        # 6b. gemini-4-helium & legacy alias forwarded with min max_tokens floor
+        code, data = _no_proxy_open(urllib.request.Request(
             f"{base}/v1/chat/completions",
-            data=json.dumps({"model": "claude-opus-5-5", "messages": []}).encode(),
+            data=json.dumps({
+                "model": "google-cloud/gemini-4-helium",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 16,
+            }).encode(),
             headers={"Authorization": "Bearer test-proxy-key", "Content-Type": "application/json"},
             method="POST",
         ))
-        assert code == 400
+        assert code == 200 and data["model"] == "gemini-4-helium"
+        assert seen[-1]["body"]["reasoning_effort"] == "high"
+        assert seen[-1]["body"]["max_tokens"] == 2048
+
+        code, data = _no_proxy_open(urllib.request.Request(
+            f"{base}/v1beta/models/gemini-helium-medium:generateContent",
+            data=json.dumps({
+                "contents": [{"parts": [{"text": "hi"}]}],
+                "generationConfig": {"maxOutputTokens": 16},
+            }).encode(),
+            headers={"x-goog-api-key": "test-proxy-key", "Content-Type": "application/json"},
+            method="POST",
+        ))
+        assert code == 200
+        assert seen[-1]["path"] == "/v1beta/models/gemini-4-helium:generateContent"
+        assert seen[-1]["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
+        assert seen[-1]["body"]["generationConfig"]["maxOutputTokens"] == 2048
+
+        # Preserve larger explicit maxOutputTokens on gemini-4-helium
+        code, _ = _no_proxy_open(urllib.request.Request(
+            f"{base}/v1beta/models/gemini-4-helium:generateContent",
+            data=json.dumps({
+                "contents": [{"parts": [{"text": "hi"}]}],
+                "generationConfig": {"maxOutputTokens": 8192},
+            }).encode(),
+            headers={"x-goog-api-key": "test-proxy-key", "Content-Type": "application/json"},
+            method="POST",
+        ))
+        assert code == 200
+        assert seen[-1]["body"]["generationConfig"]["maxOutputTokens"] == 8192
 
         code, _ = _no_proxy_open(urllib.request.Request(
             f"{base}/v1/chat/completions",

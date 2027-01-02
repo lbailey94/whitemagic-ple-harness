@@ -11,9 +11,15 @@ Vertex AI billing.
 
 Strictly enforces NO_VERTEX=1, NO_CLAUDE=1, NO_GROK=1:
   - Refuses to start if ``VERTEXAI_PROJECT``, ``GOOGLE_APPLICATION_CREDENTIALS``,
-    or ``ANTHROPIC_API_KEY`` is present in the environment.
-  - Serves only the 6 Gemini models in ``GOOGLE_CLOUD`` (rejects Claude, Grok,
-    and unsupported models with HTTP 400).
+    ``ANTHROPIC_API_KEY``, ``CLAUDE_API_KEY``, or ``XAI_API_KEY`` is present in
+    the environment.
+  - Serves only verified live Gemini models in ``ALLOWED_GEMINI_MODELS``
+    (rejects Claude, Grok, and unsupported models with HTTP 400).
+  - Normalizes legacy ``gemini-helium-{low,medium,high}`` aliases to the live
+    ``gemini-4-helium`` model with corresponding default thinking effort.
+  - Enforces a minimum ``maxOutputTokens`` / ``max_tokens`` floor of ``2048``
+    for non-judge Helium requests when a smaller explicit limit is sent, so
+    default thinking tokens cannot silently exhaust tiny output budgets.
   - Forwards OpenAI Chat Completions (``/v1/chat/completions``, incl. SSE
     streaming) and native Gemini (``/v1beta/models/<id>:{generateContent,
     streamGenerateContent}``) directly to ``generativelanguage.googleapis.com``.
@@ -60,23 +66,41 @@ RPD_EXHAUSTION_MARKERS = (
 )
 _RETRY_DELAY_JSON_RE = re.compile(r'"retryDelay"\s*:\s*"([0-9]+(?:\.[0-9]+)?)s"', re.IGNORECASE)
 
+# Verified live non-Claude/non-Grok/non-Vertex Gemini IDs from AI Studio
+# GET /v1beta/models?pageSize=200 (C-095 W4 probe, 2027-01-02T00:20Z).
 ALLOWED_GEMINI_MODELS = frozenset({
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-neon",
     "gemini-4-hydrogen",
+    "gemini-4-helium",
+    "gemini-helium",
     "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
     "gemini-3.1-pro-preview",
-    "gemini-helium-low",
-    "gemini-helium-medium",
-    "gemini-helium-high",
 })
+
+# Legacy plan/proxy aliases that do not exist as direct /v1beta/models IDs.
+# Map cleanly to (canonical_live_id, openai_reasoning_effort, native_thinking_level).
+LEGACY_MODEL_ALIASES: dict[str, tuple[str, str, str]] = {
+    "gemini-helium-low": ("gemini-4-helium", "low", "LOW"),
+    "gemini-helium-medium": ("gemini-4-helium", "medium", "MEDIUM"),
+    "gemini-helium-high": ("gemini-4-helium", "high", "HIGH"),
+}
+
+HELIUM_MODEL_IDS = frozenset({"gemini-4-helium", "gemini-helium"})
+# C-095 W4 smoke probe showed gemini-4-helium default thinking consumed 16/16
+# maxOutputTokens; raise tiny explicit budgets to avoid empty MAX_TOKENS replies.
+HELIUM_MIN_OUTPUT_TOKENS = 2048
 
 FORBIDDEN_ENV_KEYS = (
     "VERTEXAI_PROJECT",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "ANTHROPIC_API_KEY",
     "CLAUDE_API_KEY",
+    "XAI_API_KEY",
 )
 
 FORBIDDEN_HOST_SUBSTRINGS = ("aiplatform.googleapis.com", "vertex", "anthropic.com", "x.ai")
@@ -156,22 +180,35 @@ def validate_proxy_config(
     return errors
 
 
-def normalize_model(raw_model: str) -> tuple[str, bool, str | None]:
-    """Strip optional ``google-cloud/`` or ``-judge`` suffix and enforce Gemini allowlist."""
+def _resolve_model_alias(raw_model: str) -> tuple[str, bool, tuple[str, str] | None, str | None]:
+    """Strip ``google-cloud/`` or ``-judge``, normalize legacy aliases, enforce allowlist."""
     model = raw_model.strip()
     if model.startswith("google-cloud/"):
         model = model.split("/", 1)[1]
     is_judge = model.endswith(JUDGE_SUFFIX)
     if is_judge:
         model = model[: -len(JUDGE_SUFFIX)]
+    alias_effort: tuple[str, str] | None = None
+    if model in LEGACY_MODEL_ALIASES:
+        canonical, openai_effort, native_level = LEGACY_MODEL_ALIASES[model]
+        model = canonical
+        alias_effort = (openai_effort, native_level)
     if model not in ALLOWED_GEMINI_MODELS:
         return (
             model,
             is_judge,
+            None,
             f"Model {raw_model!r} is disallowed (AI Studio Gemini-only allowlist: "
-            f"{', '.join(sorted(ALLOWED_GEMINI_MODELS))})",
+            f"{', '.join(sorted(ALLOWED_GEMINI_MODELS))}; "
+            f"legacy aliases: {', '.join(sorted(LEGACY_MODEL_ALIASES))} -> gemini-4-helium)",
         )
-    return model, is_judge, None
+    return model, is_judge, alias_effort, None
+
+
+def normalize_model(raw_model: str) -> tuple[str, bool, str | None]:
+    """Strip optional ``google-cloud/`` or ``-judge`` suffix and enforce Gemini allowlist."""
+    model, is_judge, _, err = _resolve_model_alias(raw_model)
+    return model, is_judge, err
 
 
 def find_blocked_tool(payload: Mapping[str, Any]) -> str | None:
@@ -199,7 +236,7 @@ def find_blocked_tool(payload: Mapping[str, Any]) -> str | None:
 
 def prepare_openai_payload(body: Mapping[str, Any]) -> tuple[dict[str, Any], str | None]:
     """Normalize an OpenAI Chat Completions request for AI Studio."""
-    model, is_judge, err = normalize_model(str(body.get("model") or ""))
+    model, is_judge, alias_effort, err = _resolve_model_alias(str(body.get("model") or ""))
     if err:
         return {}, err
     blocked = find_blocked_tool(body)
@@ -211,7 +248,12 @@ def prepare_openai_payload(body: Mapping[str, Any]) -> tuple[dict[str, Any], str
         extra = out.get("extra_body")
         has_extra = isinstance(extra, dict) and any(extra.get(k) is not None for k in CHOSEN_EFFORT_KEYS)
         if not has_extra:
-            out["reasoning_effort"] = "high"
+            out["reasoning_effort"] = alias_effort[0] if alias_effort else "high"
+    if not is_judge and model in HELIUM_MODEL_IDS:
+        for tok_key in ("max_tokens", "max_completion_tokens"):
+            val = out.get(tok_key)
+            if isinstance(val, int) and not isinstance(val, bool) and val < HELIUM_MIN_OUTPUT_TOKENS:
+                out[tok_key] = HELIUM_MIN_OUTPUT_TOKENS
     return out, None
 
 
@@ -220,7 +262,7 @@ def prepare_native_payload(
     body: Mapping[str, Any],
 ) -> tuple[str, dict[str, Any], str | None]:
     """Normalize a native Gemini ``generateContent`` request for AI Studio."""
-    model, is_judge, err = normalize_model(raw_model)
+    model, is_judge, alias_effort, err = _resolve_model_alias(raw_model)
     if err:
         return "", {}, err
     blocked = find_blocked_tool(body)
@@ -239,8 +281,13 @@ def prepare_native_payload(
         else:
             think_cfg = dict(think_cfg)
         if "thinkingLevel" not in think_cfg and "thinkingBudget" not in think_cfg:
-            think_cfg["thinkingLevel"] = "HIGH"
+            think_cfg["thinkingLevel"] = alias_effort[1] if alias_effort else "HIGH"
             gen_cfg["thinkingConfig"] = think_cfg
+        if model in HELIUM_MODEL_IDS:
+            max_out = gen_cfg.get("maxOutputTokens")
+            if isinstance(max_out, int) and not isinstance(max_out, bool) and max_out < HELIUM_MIN_OUTPUT_TOKENS:
+                gen_cfg["maxOutputTokens"] = HELIUM_MIN_OUTPUT_TOKENS
+        if gen_cfg:
             out["generationConfig"] = gen_cfg
     return model, out, None
 
