@@ -141,7 +141,7 @@ RESPONSES_ONLY = re.compile(
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 DEFAULT_MAX_TURNS = 120
-DEFAULT_MAX_CONSECUTIVE_IMAGE_TURNS = 4
+DEFAULT_MAX_CONSECUTIVE_IMAGE_TURNS = 1
 DEFAULT_MAX_VIEW_IMAGE_CALLS = 24
 DEFAULT_IMAGE_MAX_DIM = 1600
 MAX_IMAGE_PNG_BYTES = 1_500_000
@@ -150,7 +150,7 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
-DEFAULT_MAX_API_RETRIES = 6
+DEFAULT_MAX_API_RETRIES = 2
 RETRY_BASE_DELAYS = (2.0, 5.0, 10.0)
 RETRY_WAITS = RETRY_BASE_DELAYS
 RATE_LIMIT_RETRY_DELAYS = (8.0, 16.0, 28.0, 45.0, 65.0, 65.0, 65.0)
@@ -2449,10 +2449,10 @@ class Agent:
         return waits
 
     def _rate_limit_retry_waits(self) -> list[float]:
-        """Return jittered (±20%) backoff delays spanning >60s Vertex 429 quota windows."""
+        """Return jittered (±20%) backoff delays bounded by MAX_API_RETRIES."""
         if self.max_api_retries <= 0:
             return []
-        count = max(self.max_api_retries, len(RATE_LIMIT_RETRY_DELAYS))
+        count = min(self.max_api_retries, len(RATE_LIMIT_RETRY_DELAYS))
         waits: list[float] = []
         for idx in range(count):
             base = RATE_LIMIT_RETRY_DELAYS[idx] if idx < len(RATE_LIMIT_RETRY_DELAYS) else RATE_LIMIT_RETRY_DELAYS[-1]

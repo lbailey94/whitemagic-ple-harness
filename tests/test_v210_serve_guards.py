@@ -80,7 +80,7 @@ class RateLimitError(Exception):
 async def test_429_rate_limit_dedicated_jittered_backoff_spans_over_60s(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("MAX_API_RETRIES", "3")
+    monkeypatch.setenv("MAX_API_RETRIES", "5")
     workdir = tmp_path / "ws_429"
     workdir.mkdir()
 

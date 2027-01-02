@@ -379,7 +379,7 @@ class CrystalWaterfall:
         return wf
 
 
-DEFAULT_MAX_ACTIVE_IMAGES = 3
+DEFAULT_MAX_ACTIVE_IMAGES = 1
 
 
 def _extract_image_label(content: list[Any], part_idx: int) -> str:

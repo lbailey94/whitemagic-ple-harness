@@ -143,7 +143,11 @@ def verify_deliverables(
     if not ifc_files:
         py_files_early = iter_by_ext(artifacts, ".py")
         if py_files_early and any(b"ifc" in data.lower() for _, data in py_files_early):
-            missing_ifc_note = " (generator .py present without exported .ifc)"
+            missing_ifc_note = " (generator .py present without exported .ifc — UNVERIFIED)"
+            directives.append(
+                "Execute the IFC routing generator script to export a temporary .ifc and verify zero hard clashes, "
+                "vertical clearance, service-entry connectivity, >= minimum row coverage, and clear-height compliance before submitting."
+            )
     input_struct_boxes = _load_input_structural_boxes(root_dir) if ifc_files else []
     if ifc_files:
         with tempfile.TemporaryDirectory(prefix="wm_ifc_chk_") as tmpd:

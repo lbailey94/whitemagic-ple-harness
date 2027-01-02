@@ -53,6 +53,8 @@ TASK_SPEC: dict[str, Any] = {
         "Keep force/stress units explicit (psf vs ksf, lb vs kip, plf vs klf, in vs ft).",
         "Verify governing scenario / argmax row matches the true maximum demand or DCR across all scenarios, including DCR-based comparisons (not only raw shear magnitude).",
         "In constraint registers, write one atomic requirement per row (single governing document, single clause/table, exact numerical value with units) covering loads, capacities, deflection, constructability, and safety.",
+        "Reconcile summary, shear, reaction, chord, drift, and convergence tables from a single authoritative solver run so cross-sheet reported quantities agree within tolerance.",
+        "Derive effective fastener/embed spacing from member width and count (spacing = width / count) and verify parapet/pier/anchor geometric limits before finalizing schedules.",
         "Eliminate all Excel formula errors (#REF!, #DIV/0!, #VALUE!, #N/A) and NaN/Inf cells.",
     ],
 }
@@ -635,6 +637,125 @@ def _check_design_basis_vs_tables(
     return errors, directives
 
 
+def _check_embed_spacing_derived(
+    tables: list[tuple[str, list[dict[str, Any]]]],
+    spec_corpus: str,
+) -> tuple[list[str], list[str]]:
+    """Derive embed/anchor spacing from width/length and count when no explicit spacing column exists."""
+    limits = _parse_numeric_limits(spec_corpus)
+    max_spacings = [lv for op, lv in limits.get("embed_spacing", []) if op == "max"]
+    if not max_spacings:
+        return [], []
+    cap = min(max_spacings)
+    errors: list[str] = []
+    directives: list[str] = []
+    for src, rows in tables:
+        if not rows:
+            continue
+        hdr_map = {h: _norm_col(h) for h in rows[0].keys()}
+        if any(("embed" in nh or "anchor" in nh) and "spacing" in nh for nh in hdr_map.values()):
+            continue
+        count_col = next((h for h, nh in hdr_map.items() if nh in ("embeds", "embed_count", "anchors", "anchor_count", "n_embeds")), None)
+        width_col = next((h for h, nh in hdr_map.items() if nh in ("width_ft", "length_ft", "width_in", "length_in")), None)
+        if not count_col or not width_col:
+            continue
+        id_col = next((h for h, nh in hdr_map.items() if any(t in nh for t in ("pier", "id", "item", "zone", "name"))), next(iter(hdr_map)))
+        is_ft = _norm_col(width_col).endswith("_ft")
+        cap_in = cap * 12.0 if cap <= 12.0 and "ft" in spec_corpus.lower() and not re.search(r"embed[_\s-]*spacing[^\n]{0,20}\bin", spec_corpus, re.IGNORECASE) else cap
+        for r_idx, row in enumerate(rows, 2):
+            w = to_float(row.get(width_col))
+            n = to_float(row.get(count_col))
+            if w is None or n is None or w <= 0.0 or n <= 0.0:
+                continue
+            w_in = w * 12.0 if is_ft else w
+            spacing_in = w_in / n
+            if spacing_in > cap_in * (1.0 + 1e-4) + 1e-6:
+                lbl = str(row.get(id_col) or f"R{r_idx}")
+                errors.append(
+                    f"Derived embed/anchor spacing exceeds limit in {src}[{lbl}]: "
+                    f"{width_col}={w:g} / {count_col}={n:g} -> {spacing_in:.2f} in > {cap_in:g} in."
+                )
+                directives.append(
+                    f"Increase {count_col} in {src} ({lbl}) so derived spacing <= {cap_in:g} in."
+                )
+    return errors, directives
+
+
+def _check_cross_sheet_convergence_agreement(
+    tables: list[tuple[str, list[dict[str, Any]]]],
+    rel_tol: float = 0.05,
+    abs_tol: float = 1.0,
+) -> tuple[list[str], list[str]]:
+    """Check finest Convergence table row agrees with max shear/reaction in sibling sheets."""
+    errors: list[str] = []
+    directives: list[str] = []
+    conv_tables = [t for t in tables if "convergence" in t[0].lower() and t[1]]
+    if not conv_tables:
+        return errors, directives
+
+    max_unit_shear: float | None = None
+    max_reaction: float | None = None
+    for src, rows in tables:
+        sl = src.lower()
+        if "convergence" in sl or not rows:
+            continue
+        hdr_map = {h: _norm_col(h) for h in rows[0].keys()}
+        for h, nh in hdr_map.items():
+            if "unit_shear" in nh or (nh == "max_shear_plf"):
+                for row in rows:
+                    v = to_float(row.get(h))
+                    if v is not None and math.isfinite(v):
+                        av = abs(v)
+                        max_unit_shear = av if max_unit_shear is None else max(max_unit_shear, av)
+            elif "reaction" in nh and "kip" in nh:
+                for row in rows:
+                    v = to_float(row.get(h))
+                    if v is not None and math.isfinite(v):
+                        av = abs(v)
+                        max_reaction = av if max_reaction is None else max(max_reaction, av)
+
+    for src, rows in conv_tables:
+        hdr_map = {h: _norm_col(h) for h in rows[0].keys()}
+        mesh_col = next((h for h, nh in hdr_map.items() if "mesh" in nh and "size" in nh), None)
+        elem_col = next((h for h, nh in hdr_map.items() if "element" in nh), None)
+        finest = rows[-1]
+        if mesh_col:
+            cands = [(to_float(r.get(mesh_col)), r) for r in rows]
+            cands = [(m, r) for m, r in cands if m is not None and m > 0]
+            if cands:
+                finest = min(cands, key=lambda x: x[0])[1]
+        elif elem_col:
+            cands = [(to_float(r.get(elem_col)), r) for r in rows]
+            cands = [(e, r) for e, r in cands if e is not None and e > 0]
+            if cands:
+                finest = max(cands, key=lambda x: x[0])[1]
+
+        for h, nh in hdr_map.items():
+            fv = to_float(finest.get(h))
+            if fv is None or not math.isfinite(fv):
+                continue
+            afv = abs(fv)
+            if "unit_shear" in nh and max_unit_shear is not None:
+                tol = max(abs_tol, max_unit_shear * rel_tol)
+                if abs(afv - max_unit_shear) > tol:
+                    errors.append(
+                        f"Cross-sheet shear disagreement in {src}: finest {h}={afv:g} vs max sibling unit_shear={max_unit_shear:g}."
+                    )
+                    directives.append(
+                        "Reconcile Convergence table shear values against Diaphragm sheet output from a single solver run."
+                    )
+            elif "reaction" in nh and "kip" in nh and max_reaction is not None:
+                tol = max(abs_tol, max_reaction * rel_tol)
+                if afv > max_reaction + tol:
+                    errors.append(
+                        f"Cross-sheet reaction disagreement in {src}: finest {h}={afv:g} exceeds max sibling reaction={max_reaction:g}."
+                    )
+                    directives.append(
+                        "Reconcile Convergence table reaction values against ShearWalls sheet output from a single solver run."
+                    )
+    return errors, directives
+
+
 def verify_deliverables(
     root_dir: Path | str,
     final_message: str = "",
@@ -790,5 +911,23 @@ def verify_deliverables(
     })
     blocking.extend(basis_errs)
     directives.extend(basis_dirs)
+
+    emb_errs, emb_dirs = _check_embed_spacing_derived(all_tables, spec_corpus)
+    checks.append({
+        "name": "derived_embed_spacing_limit",
+        "passed": len(emb_errs) == 0,
+        "detail": f"{len(emb_errs)} derived embed-spacing violation(s)",
+    })
+    blocking.extend(emb_errs)
+    directives.extend(emb_dirs)
+
+    conv_errs, conv_dirs = _check_cross_sheet_convergence_agreement(all_tables)
+    checks.append({
+        "name": "cross_sheet_convergence_agreement",
+        "passed": len(conv_errs) == 0,
+        "detail": f"{len(conv_errs)} cross-sheet convergence mismatch(es)",
+    })
+    blocking.extend(conv_errs)
+    directives.extend(conv_dirs)
 
     return make_result(TASK_SPEC, checks, blocking, directives)
